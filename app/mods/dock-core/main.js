@@ -113,6 +113,7 @@ var rank = (s) => {
   return i < 0 ? RANK.indexOf("pending") : i;
 };
 var worst = (statuses) => statuses.reduce((a, b) => rank(b) < rank(a) ? b : a);
+var isBusy = (status) => status === "running" || status === "pending";
 var GITLAB = {
   success: "passed",
   failed: "failed",
@@ -143,40 +144,149 @@ function normalizeStatus(provider, raw) {
   if (r.status === "completed") return GITHUB_DONE[r.conclusion] ?? "unknown";
   return r.status === "in_progress" ? "running" : "pending";
 }
+var GITLAB_LABEL = {
+  manual: "manual",
+  scheduled: "scheduled",
+  created: "created",
+  waiting_for_resource: "waiting",
+  preparing: "waiting"
+};
+var GITLAB_PAGE = 100;
+function gitlabJob(j, groupKey) {
+  const status = normalizeStatus("gitlab", j);
+  const allowed = j.allow_failure === true;
+  return {
+    id: j.id,
+    name: j.name,
+    stage: j.stage,
+    group: groupKey,
+    status,
+    label: status === "failed" && allowed ? "allowed to fail" : GITLAB_LABEL[j.status] ?? null,
+    allowFailure: allowed,
+    duration: j.duration ?? null,
+    startedAt: j.started_at ?? null,
+    webUrl: j.web_url ?? null,
+    step: null,
+    logLine: null,
+    bridge: false
+  };
+}
+function gitlabBridge(b, groupKey) {
+  const d = b.downstream_pipeline;
+  const base = gitlabJob(b, groupKey);
+  if (!d) return { ...base, bridge: true };
+  const own = b.pipeline?.project_id;
+  const otherProject = own != null && d.project_id != null && own !== d.project_id;
+  return {
+    ...base,
+    status: normalizeStatus("gitlab", d),
+    webUrl: d.web_url ?? base.webUrl,
+    label: otherProject ? `\u2192 ${d.project_path ?? "downstream"}` : "child pipeline",
+    bridge: true
+  };
+}
+var failure = (id, finishedAt, createdAt, jobs) => ({ key: `${id}|${finishedAt ?? null}`, id, finishedAt: finishedAt ?? null, createdAt: createdAt ?? null, jobs });
 function gitlabPipeline(p, jobs) {
   const list = Array.isArray(jobs) ? jobs : [];
   const byStage = /* @__PURE__ */ new Map();
   const failedJobs = [];
   let lastFail = null;
   for (const j of list) {
-    const status = normalizeStatus("gitlab", j);
+    const status2 = normalizeStatus("gitlab", j);
     if (!byStage.has(j.stage)) byStage.set(j.stage, []);
-    byStage.get(j.stage).push(status);
-    if (status === "failed" && j.allow_failure !== true) {
+    byStage.get(j.stage).push(status2);
+    if (status2 === "failed" && j.allow_failure !== true) {
       failedJobs.push({ name: j.name, stage: j.stage, webUrl: j.web_url, duration: j.duration ?? null });
       if (j.finished_at && (!lastFail || Date.parse(j.finished_at) > Date.parse(lastFail))) lastFail = j.finished_at;
     }
   }
+  const status = normalizeStatus("gitlab", p);
+  const finishedAt = lastFail ?? p.finished_at ?? null;
+  const failures = status === "failed" ? [failure(p.id, finishedAt, p.created_at, failedJobs.map((j) => j.name))] : [];
   return {
     id: p.id,
     number: p.id ?? null,
     // what the UI shows as #<number>
-    status: normalizeStatus("gitlab", p),
+    status,
+    busy: isBusy(status),
     ref: p.ref,
     sha: p.sha,
     webUrl: p.web_url,
     createdAt: p.created_at,
     // The alert key's finish time. The pipelines list endpoint has no finished_at, and updated_at moves on a
     // still-failed pipeline, so it comes from the failed jobs (a retry that fails again moves it); never updated_at.
-    finishedAt: lastFail ?? p.finished_at ?? null,
+    finishedAt,
     stages: [...byStage].map(([name, sts]) => ({ name, status: worst(sts) })),
-    failedJobs
+    failedJobs,
+    failedKeys: failures.map((f) => f.key),
+    failures,
+    jobs: [],
+    groups: [],
+    jobsTruncated: false
   };
 }
+var gitlabGroup = (p) => ({
+  key: `gl:${p.id}`,
+  id: p.id,
+  name: `#${p.id}`,
+  ref: p.ref,
+  event: p.source ?? null,
+  status: normalizeStatus("gitlab", p),
+  webUrl: p.web_url
+});
+function gitlabCommitPipeline(entries) {
+  if (!entries.length) return null;
+  const parts = entries.map((e) => gitlabPipeline(e.pipeline, e.jobs));
+  const base = parts[0];
+  const status = worst(parts.map((x) => x.status));
+  const keyed = status === "failed" ? parts.filter((x) => x.status === "failed") : parts;
+  const finishedAt = latestStamp(keyed.map((x) => x.finishedAt).filter(Boolean));
+  const jobs = entries.flatMap((e) => {
+    const key = `gl:${e.pipeline.id}`;
+    const all = [
+      ...(Array.isArray(e.jobs) ? e.jobs : []).map((j) => gitlabJob(j, key)),
+      ...(Array.isArray(e.bridges) ? e.bridges : []).map((b) => gitlabBridge(b, key))
+    ];
+    return all.sort((a, b) => a.id - b.id);
+  });
+  return {
+    ...base,
+    id: keyed[0].id,
+    status,
+    busy: parts.some((x) => x.busy),
+    failedJobs: parts.flatMap((x) => x.failedJobs),
+    failedKeys: parts.flatMap((x) => x.failedKeys),
+    failures: parts.flatMap((x) => x.failures),
+    finishedAt,
+    jobs,
+    groups: entries.map((e) => gitlabGroup(e.pipeline)),
+    jobsTruncated: entries.some((e) => (e.jobs?.length ?? 0) >= GITLAB_PAGE || (e.bridges?.length ?? 0) >= GITLAB_PAGE)
+  };
+}
+var latestStamp = (stamps) => stamps.reduce((a, b) => Number.isNaN(Date.parse(b)) || a != null && Date.parse(a) >= Date.parse(b) ? a : b, null);
 var secondsBetween = (a, b) => {
   const d = (Date.parse(b) - Date.parse(a)) / 1e3;
   return Number.isFinite(d) ? d : null;
 };
+function githubJob(j, run2) {
+  const steps = Array.isArray(j.steps) ? j.steps : [];
+  const at = steps.findIndex((st) => st.status === "in_progress");
+  return {
+    id: j.id,
+    name: j.name,
+    stage: run2.name,
+    group: `gh:${run2.id}`,
+    status: normalizeStatus("github", j),
+    label: null,
+    allowFailure: false,
+    duration: j.started_at && j.completed_at ? secondsBetween(j.started_at, j.completed_at) : null,
+    startedAt: j.started_at ?? null,
+    webUrl: j.html_url ?? null,
+    step: at < 0 ? null : { index: at + 1, total: steps.length, name: steps[at].name },
+    logLine: null,
+    bridge: false
+  };
+}
 function githubLatest(runsJson, jobsByRunId) {
   const runs = runsJson?.workflow_runs ?? [];
   if (!runs.length) return null;
@@ -185,10 +295,13 @@ function githubLatest(runsJson, jobsByRunId) {
   const same = runs.filter((r) => r.head_sha === newest.head_sha);
   const stages = same.map((r) => ({ name: r.name, status: normalizeStatus("github", r) }));
   const failedJobs = [];
+  const failures = [];
   same.forEach((r, i) => {
     if (stages[i].status !== "failed") return;
+    const names = [];
     for (const j of jobsByRunId?.[r.id]?.jobs ?? []) {
       if (normalizeStatus("github", j) !== "failed") continue;
+      names.push(j.name);
       failedJobs.push({
         name: j.name,
         stage: r.name,
@@ -196,28 +309,95 @@ function githubLatest(runsJson, jobsByRunId) {
         duration: j.started_at && j.completed_at ? secondsBetween(j.started_at, j.completed_at) : null
       });
     }
+    failures.push(failure(r.id, r.updated_at, r.created_at, names));
   });
   const failedRun = same.find((_, i) => stages[i].status === "failed");
   const failedRuns = same.filter((_, i) => stages[i].status === "failed");
   const stamps = (failedRuns.length ? failedRuns : same).map((r) => r.updated_at).filter(Boolean);
-  const finishedAt = stamps.length ? stamps.reduce((a, b) => Date.parse(b) > Date.parse(a) ? b : a) : null;
+  const finishedAt = latestStamp(stamps);
   const times = same.map(time).filter(Boolean);
   const earliest = same.find((r) => time(r) === Math.min(...times)) ?? newest;
+  const newestFirst = [...same].sort((a, b) => time(b) - time(a));
+  const jobs = newestFirst.flatMap((r) => (jobsByRunId?.[r.id]?.jobs ?? []).map((j) => githubJob(j, r)));
+  const groups = newestFirst.map((r) => ({
+    key: `gh:${r.id}`,
+    id: r.id,
+    name: r.name,
+    ref: r.head_branch,
+    event: r.event ?? null,
+    status: normalizeStatus("github", r),
+    webUrl: r.html_url
+  }));
+  const jobsTruncated = same.some((r) => {
+    const e = jobsByRunId?.[r.id];
+    return e != null && (e.total_count ?? 0) > (e.jobs?.length ?? 0);
+  });
   return {
     id: newest.head_sha,
     // the alert identity; the UI shows number
     number: newest.run_number ?? null,
     status: worst(stages.map((s) => s.status)),
+    busy: stages.some((s) => isBusy(s.status)),
     ref: newest.head_branch,
     sha: newest.head_sha,
     webUrl: (failedRun ?? newest).html_url,
     createdAt: earliest.created_at,
     finishedAt,
     stages,
-    failedJobs
+    failedJobs,
+    failedKeys: failures.map((f) => f.key),
+    failures,
+    jobs,
+    groups,
+    jobsTruncated
   };
 }
-var alertKey = (p) => `${p.id}|${p.finishedAt ?? null}`;
+var pick = (o, keys) => {
+  if (!o || typeof o !== "object") return o;
+  const out = {};
+  for (const k of keys) if (k in o) out[k] = o[k];
+  return out;
+};
+var pickAll = (list, f) => Array.isArray(list) ? list.map(f) : list;
+var GITHUB_RUN = [
+  "id",
+  "name",
+  "head_branch",
+  "head_sha",
+  "run_number",
+  "event",
+  "status",
+  "conclusion",
+  "html_url",
+  "created_at",
+  "updated_at"
+];
+var GITHUB_JOB = ["id", "name", "status", "conclusion", "started_at", "completed_at", "html_url"];
+var GITHUB_STEP = ["name", "status", "conclusion", "number"];
+var GITLAB_PIPE = ["id", "status", "ref", "sha", "web_url", "created_at", "updated_at", "finished_at", "source"];
+var GITLAB_JOB = ["id", "name", "stage", "status", "allow_failure", "duration", "started_at", "finished_at", "web_url"];
+var GITLAB_DOWNSTREAM = ["project_id", "status", "web_url", "project_path"];
+function keepGithubRuns(d) {
+  if (!Array.isArray(d?.workflow_runs)) return d;
+  return { workflow_runs: d.workflow_runs.map((r) => pick(r, GITHUB_RUN)) };
+}
+function keepGithubJobs(d) {
+  if (!Array.isArray(d?.jobs)) return d;
+  const job = (j) => {
+    const kept = pick(j, GITHUB_JOB);
+    if (kept && j.steps !== void 0) kept.steps = pickAll(j.steps, (s) => pick(s, GITHUB_STEP));
+    return kept;
+  };
+  return { ..."total_count" in d ? { total_count: d.total_count } : {}, jobs: d.jobs.map(job) };
+}
+var keepGitlabPipelines = (d) => pickAll(d, (p) => pick(p, GITLAB_PIPE));
+var keepGitlabJobs = (d) => pickAll(d, (j) => pick(j, GITLAB_JOB));
+var keepGitlabBridges = (d) => pickAll(d, (b) => {
+  const kept = pick(b, GITLAB_JOB);
+  if (kept && b.pipeline !== void 0) kept.pipeline = pick(b.pipeline, ["project_id"]);
+  if (kept && b.downstream_pipeline !== void 0) kept.downstream_pipeline = pick(b.downstream_pipeline, GITLAB_DOWNSTREAM);
+  return kept;
+});
 var ALERTED_MAX = 20;
 var alertedList = (v) => Array.isArray(v) ? v : v == null ? [] : [v];
 function nextAlerted(prev, key) {
@@ -225,25 +405,39 @@ function nextAlerted(prev, key) {
   list.push(key);
   return list.slice(-ALERTED_MAX);
 }
-function alertFor({ prev, cur, alerted, startedAt, repo, branch }) {
-  if (cur.status !== "failed") return null;
-  const key = alertKey(cur);
-  if (alertedList(alerted).some((k) => k != null && (k === key || String(k) === String(cur.id)))) return null;
-  const refinished = prev?.finishedAt != null && cur.finishedAt != null && prev.finishedAt !== cur.finishedAt;
-  const fresh = prev ? prev.status !== "failed" || prev.id !== cur.id || refinished : Date.parse(cur.createdAt) > startedAt;
-  if (!fresh) return null;
-  const jobs = cur.failedJobs ?? [];
-  const more = jobs.length - 1;
-  const body = jobs.length ? `Pipeline failed: ${jobs[0].name}${more > 0 ? ` (+${more} more)` : ""}` : "Pipeline failed";
-  return { title: `${repo} \xB7 ${branch}`, body };
+var failuresOf = (p) => Array.isArray(p?.failures) ? p.failures : p?.status === "failed" ? [failure(p.id, p.finishedAt, p.createdAt, null)] : [];
+var listed = (p, id) => !Array.isArray(p.groups) || p.groups.some((g) => String(g.id) === String(id));
+function freshFailures({ prev, cur, alerted, startedAt }) {
+  if (cur?.status !== "failed") return [];
+  const seen = alertedList(alerted);
+  const before = prev ? failuresOf(prev) : null;
+  return failuresOf(cur).filter((f) => {
+    if (seen.some((k) => k != null && (k === f.key || String(k) === String(f.id)))) return false;
+    if (!before || prev.sha === cur.sha && !listed(prev, f.id)) return Date.parse(f.createdAt) > startedAt;
+    return !before.some((b) => String(b.id) === String(f.id) && (b.finishedAt == null || f.finishedAt == null || b.finishedAt === f.finishedAt));
+  });
 }
-function ciInterval({ status, upstreamChangedAt, now }) {
+function alertFor(args) {
+  const fresh = freshFailures(args);
+  if (!fresh.length) return null;
+  const jobs = fresh.flatMap((f) => f.jobs ?? (args.cur.failedJobs ?? []).map((j) => j.name));
+  const more = jobs.length - 1;
+  const body = jobs.length ? `Pipeline failed: ${jobs[0]}${more > 0 ? ` (+${more} more)` : ""}` : "Pipeline failed";
+  return { title: `${args.repo} \xB7 ${args.branch}`, body };
+}
+function ciInterval({ status, upstreamChangedAt, now, watched, budgetLow }) {
+  if (watched && !budgetLow && (status === "running" || status === "pending")) return 1e4;
   if (status === "running" || status === "pending") return 3e4;
   if (now - upstreamChangedAt < 12e4) return 15e3;
   return 3e5;
 }
 function gitInterval({ open }) {
   return open ? 15e3 : 6e4;
+}
+function lastLogLine(text, redact = (s) => s) {
+  if (!text) return null;
+  const lines2 = text.slice(-16384).replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\x1b[()][A-Za-z0-9]/g, "").replace(/section_(start|end):\d+:[^\r\n]*/g, "").split("\n").map((l) => l.replace(/\r+$/, "")).map((l) => l.slice(l.lastIndexOf("\r") + 1).replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "").trim()).filter(Boolean);
+  return lines2.length ? redact(lines2[lines2.length - 1]).slice(0, 200) : null;
 }
 
 // src/shared/limiter.js
@@ -266,24 +460,132 @@ function limiter(n) {
   });
 }
 
+// src/shared/ci-budget.js
+function plainInt(v) {
+  return v != null && /^\d+$/.test(String(v).trim()) ? Number(String(v).trim()) : NaN;
+}
+function readLimit(get, provider) {
+  const prefix = provider === "gitlab" ? "ratelimit-" : "x-ratelimit-";
+  const remaining = plainInt(get(`${prefix}remaining`));
+  const limit = plainInt(get(`${prefix}limit`));
+  if (!Number.isFinite(remaining) || !Number.isFinite(limit)) return null;
+  const reset = plainInt(get(`${prefix}reset`));
+  return { remaining, limit, resetAt: Number.isFinite(reset) ? reset * 1e3 : null };
+}
+function pauseFor({ status, remaining, resetAt, retryAfter, now }) {
+  if (status !== 429 && status !== 403) return 0;
+  const wait = plainInt(retryAfter);
+  const after = Number.isFinite(wait) ? wait * 1e3 : null;
+  let ms;
+  if (plainInt(remaining) === 0) ms = resetAt != null ? resetAt - now : after ?? 6e4;
+  else if (status === 429 || after != null) ms = after ?? 6e4;
+  else return 0;
+  return ms > 0 ? ms : 3e4;
+}
+function isLow(b) {
+  return Boolean(b && b.limit > 0 && b.remaining / b.limit < 0.1);
+}
+function cliLimited(text) {
+  return /rate limit|too many requests|\bHTTP 429\b/i.test(String(text ?? ""));
+}
+function bodyLimited(text) {
+  return /rate limit/i.test(String(text ?? ""));
+}
+function lru(max) {
+  const m = /* @__PURE__ */ new Map();
+  return {
+    get(k) {
+      if (!m.has(k)) return void 0;
+      const v = m.get(k);
+      m.delete(k);
+      m.set(k, v);
+      return v;
+    },
+    set(k, v) {
+      m.delete(k);
+      m.set(k, v);
+      if (m.size > max) m.delete(m.keys().next().value);
+    },
+    delete(k) {
+      m.delete(k);
+    },
+    get size() {
+      return m.size;
+    }
+  };
+}
+
 // src/shared/ci-client.js
 var HTTP_LIMIT = 4;
 var TIMEOUT = 15e3;
 var BACKOFF = [3e4, 6e4, 12e4, 3e5];
 var HOSTS_KEY = "dock.git.hosts";
 var RELOGIN = 3e5;
+var COMMIT_GROUPS = 3;
+var LOG_JOBS = 2;
+var TRACE_TAIL = "bytes=-16384";
+var TRACE_TAIL_CHARS = 16384;
+var TRACE_TIMEOUT = 8e3;
 var NOT_LOGGED_IN = /not (been )?authenticated|not logged in|no token|auth login|\b401\b|unauthori[sz]ed/i;
 var MISSING_CLI = /ENOENT|not found|not recognized|no such file/i;
+var ETAGS = 300;
+var TEXT_PAUSE = 6e4;
+var JOBS_CACHE = 100;
+var FINISHED = /* @__PURE__ */ new Set(["passed", "failed", "canceled", "skipped"]);
 var Timeout = class extends Error {
 };
+function finishedStamp(provider, b) {
+  if (!b?.updated_at || b.status === "canceling" || !FINISHED.has(normalizeStatus(provider, b))) return null;
+  return provider === "github" ? `${b.updated_at}|${b.status}|${b.conclusion}` : `${b.updated_at}|${b.status}`;
+}
+function allSettled(provider, jobs) {
+  return jobs.every((j) => j?.status !== "canceling" && (FINISHED.has(normalizeStatus(provider, j)) || provider === "gitlab" && j?.status === "manual"));
+}
+var headerReader = (r) => (name) => {
+  try {
+    return r.headers?.get?.(name);
+  } catch {
+    return void 0;
+  }
+};
+async function bodyText(r) {
+  try {
+    if (typeof r.text === "function") return String(await r.text());
+    return JSON.stringify(await r.json());
+  } catch {
+    return "";
+  }
+}
+function frozenCopy(v) {
+  const freeze = (x) => {
+    if (x && typeof x === "object") {
+      for (const k of Object.keys(x)) freeze(x[k]);
+      Object.freeze(x);
+    }
+    return x;
+  };
+  return freeze(JSON.parse(JSON.stringify(v)));
+}
 function loginHint(provider, host) {
   if (provider === "github") return host === "github.com" ? "gh auth login" : `gh auth login --hostname ${host}`;
   return `glab auth login --hostname ${host}`;
 }
 var firstLine = (s) => String(s ?? "").trim().split(/\r?\n/)[0];
+var pad = (n) => String(n).padStart(2, "0");
+var clock = (ms) => {
+  const d = new Date(ms);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+};
 function createCiClient(io, log) {
   const http = limiter(HTTP_LIMIT);
   const hosts = /* @__PURE__ */ new Map();
+  const etags = lru(ETAGS);
+  const jobsCache = lru(JOBS_CACHE);
+  const remember = (key, stamp, jobs) => jobsCache.set(key, { stamp, jobs: frozenCopy(jobs) });
+  const cachedJobs = (key, stamp) => {
+    const e = stamp ? jobsCache.get(key) : void 0;
+    return e?.stamp === stamp ? e.jobs : void 0;
+  };
   const deadlines = /* @__PURE__ */ new Set();
   const secrets = /* @__PURE__ */ new Set();
   const redact = (s) => {
@@ -291,6 +593,15 @@ function createCiClient(io, log) {
     for (const k of secrets) t = t.split(k).join("***");
     return t;
   };
+  const lastLog = /* @__PURE__ */ new Map();
+  const rangeLogged = /* @__PURE__ */ new Set();
+  const failing = /* @__PURE__ */ new Set();
+  const failedOnce = (key, line) => {
+    if (failing.has(key)) return;
+    failing.add(key);
+    log(line);
+  };
+  const succeeded = (key) => failing.delete(key);
   const rec = (host) => {
     if (!hosts.has(host)) hosts.set(host, {
       want: null,
@@ -304,13 +615,18 @@ function createCiClient(io, log) {
       failures: 0,
       blockedUntil: 0,
       windowEnd: 0,
-      lastError: null
+      lastError: null,
+      budget: null,
+      limitedUntil: 0,
+      headers: void 0,
+      missing: 0,
+      lowLogged: false
     });
     return hosts.get(host);
   };
-  function timed(fn) {
+  function timed(fn, ms = TIMEOUT) {
     const ctl = typeof AbortController === "function" ? new AbortController() : null;
-    const entry = { deadline: io.now() + TIMEOUT, ctl, reject: null };
+    const entry = { deadline: io.now() + ms, ctl, reject: null };
     const timer = new Promise((_, reject) => {
       entry.reject = reject;
     });
@@ -328,7 +644,7 @@ function createCiClient(io, log) {
       }
     }
   }
-  const cli = (cmd, args) => timed(() => io.exec(cmd, args, { timeout: TIMEOUT })).catch((e) => ({ code: -1, stdout: "", stderr: e instanceof Timeout ? "timeout" : String(e?.message ?? e) }));
+  const cli = (cmd, args, ms = TIMEOUT) => timed(() => io.exec(cmd, args, { timeout: ms }), ms).catch((e) => ({ code: -1, stdout: "", stderr: e instanceof Timeout ? "timeout" : String(e?.message ?? e) }));
   async function readToken(host, provider) {
     let token = "";
     if (provider === "github") {
@@ -403,8 +719,8 @@ ${st.stderr ?? ""}`;
     h.blockedUntil = h.windowEnd = now + BACKOFF[Math.min(h.failures, BACKOFF.length) - 1];
     h.lastError = error;
   }
-  function fail(h, error, hostFailure, startedAt, extra = {}) {
-    if (hostFailure) backoff(h, error, startedAt);
+  function fail(h, error, hostFailure, startedAt, extra = {}, opts = {}) {
+    if (hostFailure && !opts.noBackoff) backoff(h, error, startedAt);
     return { ok: false, error: redact(error), hostFailure, ...extra };
   }
   const isBlocked = (h) => io.now() < h.blockedUntil;
@@ -415,122 +731,351 @@ ${st.stderr ?? ""}`;
     h.windowEnd = 0;
     return { ok: true, data };
   };
-  async function viaCli(host, h, method, path, wantJson) {
+  const isLimited = (h) => io.now() < h.limitedUntil;
+  const limitedResult = (h) => ({ ok: false, error: "API limit reached", limited: true, limitedUntil: h.limitedUntil, hostFailure: false });
+  function pause(host, h, ms) {
+    const now = io.now();
+    if (now >= h.limitedUntil) log(`CI: ${host} API limit reached; paused until ${clock(now + ms)}`);
+    h.limitedUntil = Math.max(h.limitedUntil, now + ms);
+  }
+  function noteHeaders(host, h, status, get) {
+    const limit = readLimit(get, h.provider);
+    if (limit) h.budget = limit;
+    if (limit && h.headers !== "seen") {
+      h.headers = "seen";
+      log(`CI: ${host} rate-limit headers seen`);
+    } else if (!limit && h.headers === void 0 && ++h.missing >= 3) {
+      h.headers = "none";
+      log(`CI: ${host} rate-limit headers not readable`);
+    }
+    if (limit) {
+      const low = isLow(limit);
+      if (low && !h.lowLogged) log(`CI: ${host} API budget low (${limit.remaining}/${limit.limit}); slower polling`);
+      h.lowLogged = low;
+    }
+    const ms = pauseFor({
+      status,
+      remaining: get(h.provider === "gitlab" ? "ratelimit-remaining" : "x-ratelimit-remaining"),
+      resetAt: limit?.resetAt ?? null,
+      retryAfter: get("retry-after"),
+      // seconds; pauseFor ignores anything but a plain integer (e.g. a date)
+      now: io.now()
+    });
+    if (ms > 0) pause(host, h, ms);
+    return ms > 0;
+  }
+  async function viaCli(host, h, method, path, wantJson, opts = {}) {
     const cmd = h.provider === "github" ? "gh" : "glab";
     const hostArgs = cmd === "glab" || host !== "github.com" ? ["--hostname", host] : [];
     let startedAt = io.now();
     const r = await http(() => {
+      if (isLimited(h)) return { limited: true };
       if (isBlocked(h)) return null;
       startedAt = io.now();
-      return cli(cmd, ["api", ...hostArgs, ...method === "POST" ? ["-X", "POST"] : [], path]);
+      const extra = Object.entries(opts.headers ?? {}).flatMap(([k, v]) => ["-H", `${k}: ${v}`]);
+      return cli(cmd, ["api", ...hostArgs, ...method === "POST" ? ["-X", "POST"] : [], ...extra, path], opts.timeout);
     });
     if (!r) return blockedResult(h);
+    if (r.limited) return limitedResult(h);
     if (r.code !== 0) {
+      if (cliLimited(`${r.stderr ?? ""}
+${r.stdout ?? ""}`)) {
+        pause(host, h, TEXT_PAUSE);
+        return limitedResult(h);
+      }
       const msg = firstLine(r.stderr || r.stdout) || `${cmd} api exited ${r.code}`;
-      return fail(h, msg, !/\b4\d\d\b/.test(msg), startedAt);
+      const code = /\b(4\d\d)\b/.exec(msg);
+      return fail(h, msg, !code, startedAt, code ? { status: Number(code[1]) } : {}, opts);
     }
+    if (opts.text) return good(h, String(r.stdout ?? ""));
     if (!wantJson) return good(h, null);
     try {
-      return good(h, JSON.parse(String(r.stdout ?? "")));
+      const data = JSON.parse(String(r.stdout ?? ""));
+      return good(h, opts.keep ? opts.keep(data) : data);
     } catch {
-      return fail(h, "bad response", false, startedAt);
+      return fail(h, "bad response", false, startedAt, {}, opts);
     }
   }
-  async function request(host, method, path) {
+  async function request(host, method, path, opts = {}) {
     const h = rec(host);
-    const wantJson = method === "GET";
+    const wantJson = method === "GET" && !opts.text;
     if (!h.provider || !h.token) return { ok: false, error: "not logged in", hint: loginHint(h.provider, host), hostFailure: false };
+    if (isLimited(h)) return limitedResult(h);
     if (isBlocked(h)) return blockedResult(h);
-    if (h.cli) return viaCli(host, h, method, path, wantJson);
+    if (h.cli) return viaCli(host, h, method, path, wantJson, opts);
     let startedAt = io.now();
     const url = baseUrl(host, h.provider) + path;
     const once = () => http(() => {
+      if (isLimited(h)) return { limited: true };
       if (isBlocked(h)) return { blocked: true };
       startedAt = io.now();
       return timed(async (signal) => {
-        const init = { method, headers: headers(h.provider, h.token) };
+        const stored = wantJson ? etags.get(url) : void 0;
+        const conditional = stored ? { "If-None-Match": stored.etag } : {};
+        const init = { method, headers: { ...opts.headers, ...conditional, ...headers(h.provider, h.token) } };
         if (signal) init.signal = signal;
         const r = await io.fetch(url, init);
-        if (!r.ok || !wantJson) return { status: r.status, ok: r.ok, data: null };
+        const get = headerReader(r);
+        if (r.status !== 401 && noteHeaders(host, h, r.status, get)) return { limited: true };
+        if (r.status === 403 && bodyLimited(await bodyText(r))) {
+          pause(host, h, TEXT_PAUSE);
+          return { limited: true };
+        }
+        if (r.status === 304 && stored) return { status: 304, ok: true, data: stored.data, notModified: true };
+        if (!r.ok) return { status: r.status, ok: false, data: null };
+        if (opts.text) {
+          try {
+            return { status: r.status, ok: true, data: String(await r.text()) };
+          } catch {
+            return { status: r.status, ok: false, data: null, bad: true };
+          }
+        }
+        if (!wantJson) return { status: r.status, ok: true, data: null };
         try {
-          return { status: r.status, ok: true, data: await r.json() };
+          const raw = await r.json();
+          const data = opts.keep ? opts.keep(raw) : raw;
+          const etag = get("etag");
+          if (!etag) {
+            etags.delete(url);
+            return { status: r.status, ok: true, data };
+          }
+          const kept = frozenCopy(data);
+          etags.set(url, { etag, data: kept });
+          return { status: r.status, ok: true, data: kept };
         } catch {
           return { status: r.status, ok: false, data: null, bad: true };
         }
-      });
+      }, opts.timeout);
     });
     try {
       let r = await once();
+      if (r.limited) return limitedResult(h);
       if (r.blocked) return blockedResult(h);
       if (r.status === 401) {
         h.token = await readToken(host, h.provider);
         if (h.token) r = await once();
+        if (r.limited) return limitedResult(h);
         if (r.blocked) return blockedResult(h);
         if (!h.token || r.status === 401) {
-          Object.assign(h, { token: null, loginError: "not logged in", loginRetryAt: io.now() + RELOGIN });
-          return fail(h, "not logged in", false, startedAt, { hint: loginHint(h.provider, host) });
+          Object.assign(h, { token: null, budget: null, loginError: "not logged in", loginRetryAt: io.now() + RELOGIN });
+          return fail(h, "not logged in", false, startedAt, { hint: loginHint(h.provider, host) }, opts);
         }
       }
-      if (r.bad) return fail(h, "bad response", false, startedAt);
-      if (!r.ok) return fail(h, `HTTP ${r.status}`, r.status >= 500 || r.status === 429, startedAt);
-      return good(h, r.data);
+      if (r.bad) return fail(h, "bad response", false, startedAt, {}, opts);
+      if (!r.ok) return fail(h, `HTTP ${r.status}`, r.status >= 500, startedAt, { status: r.status }, opts);
+      return { ...good(h, r.data), status: r.status, ...r.notModified ? { notModified: true } : {} };
     } catch (e) {
-      if (e instanceof Timeout) return fail(h, "timeout", true, startedAt);
+      if (e instanceof Timeout) return fail(h, "timeout", true, startedAt, {}, opts);
       h.cli = true;
       log(`CI: fetch to ${host} failed (${redact(e?.cause?.code ?? e?.message ?? e)}); using ${h.provider === "github" ? "gh" : "glab"} api`);
-      return viaCli(host, h, method, path, wantJson);
+      return viaCli(host, h, method, path, wantJson, opts);
     }
   }
-  async function gitlabLatest(host, path, { branch, sha }) {
+  function pollOf(host) {
+    let hit = null;
+    return {
+      req: async (method, path, opts) => {
+        const r = await request(host, method, path, opts);
+        if (r.limited && (!hit || r.limitedUntil > hit.limitedUntil)) hit = r;
+        return r;
+      },
+      get limited() {
+        return hit && { ...hit };
+      }
+    };
+  }
+  function budget(host) {
+    const h = hosts.get(host);
+    if (!h) return null;
+    const limitedUntil = isLimited(h) ? h.limitedUntil : null;
+    const b = h.cli ? null : h.budget;
+    if (!b) return limitedUntil == null ? null : { remaining: null, limit: null, resetAt: null, limitedUntil, low: false };
+    return { remaining: b.remaining, limit: b.limit, resetAt: b.resetAt, limitedUntil, low: isLow(b) };
+  }
+  const dropLinesIfLow = (host, path) => {
+    if (budget(host)?.low) lastLog.delete(`${host}|${path}`);
+  };
+  async function branchOrCommit(req, host, path, branchPath, commitPath, rows, ofHead) {
+    const [b, c] = await Promise.all([
+      req("GET", branchPath),
+      req("GET", commitPath, { noBackoff: true })
+    ]);
+    const found = c.ok ? rows(c.data) : null;
+    if (!found) {
+      if (!c.limited) failedOnce(`commit|${host}|${path}`, `CI: ${host}/${path}: HEAD commit query: ${c.ok ? "bad response" : c.error}`);
+      return b;
+    }
+    succeeded(`commit|${host}|${path}`);
+    const mine = found.filter(ofHead);
+    return mine.length ? { ...c, rows: mine } : b;
+  }
+  async function runsOf(req, host, path, { branch, sha }, branchPath, commitPath, rows, ofHead) {
+    const r = !branch ? await req("GET", commitPath) : !sha ? await req("GET", branchPath) : await branchOrCommit(req, host, path, branchPath, commitPath, rows, ofHead);
+    if (!r.ok) return r;
+    const list = r.rows ?? rows(r.data);
+    return list ? { ok: true, data: list } : { ok: false, error: "bad response", hostFailure: false };
+  }
+  function listOf(r, what, once) {
+    if (!r || r.limited) return null;
+    if (r.ok && Array.isArray(r.data)) {
+      if (once) succeeded(once);
+      return [...r.data].sort((a, b) => a.id - b.id);
+    }
+    const line = `CI: ${what}: ${r.error ?? "bad response"}`;
+    if (once) failedOnce(once, line);
+    else log(line);
+    return null;
+  }
+  async function gitlabLatest(host, path, head, { full = false } = {}) {
+    dropLinesIfLow(host, path);
+    const poll = pollOf(host);
     const enc = encodeURIComponent(path);
-    const q = branch ? `ref=${encodeURIComponent(branch)}` : `sha=${encodeURIComponent(sha)}`;
-    const r = await request(host, "GET", `projects/${enc}/pipelines?${q}&per_page=1&order_by=id&sort=desc`);
+    const pipes = `projects/${enc}/pipelines?`;
+    const sha = encodeURIComponent(head.sha);
+    const listReq = (method, p, opts) => poll.req(method, p, { ...opts, keep: keepGitlabPipelines });
+    const r = await runsOf(
+      listReq,
+      host,
+      path,
+      head,
+      `${pipes}ref=${encodeURIComponent(head.branch)}&per_page=1&order_by=id&sort=desc`,
+      head.branch ? `${pipes}sha=${sha}&order_by=id&sort=desc&per_page=5` : `${pipes}sha=${sha}&per_page=1&order_by=id&sort=desc`,
+      (d) => Array.isArray(d) ? d : null,
+      (p) => p.sha === head.sha
+    );
+    if (poll.limited) return poll.limited;
     if (!r.ok) return r;
-    if (!Array.isArray(r.data)) return { ok: false, error: "bad response", hostFailure: false };
-    const p = r.data[0];
-    if (!p) return { ok: true, pipeline: null };
-    let jobs = null;
-    if (["failed", "running"].includes(normalizeStatus("gitlab", p))) {
-      const j = await request(host, "GET", `projects/${enc}/pipelines/${encodeURIComponent(p.id)}/jobs?per_page=100`);
-      if (j.ok && Array.isArray(j.data)) jobs = [...j.data].sort((a, b) => a.id - b.id);
-      else log(`CI: jobs of ${host}/${path} pipeline ${p.id}: ${j.error ?? "bad response"}`);
+    const kept = [];
+    const refs = /* @__PURE__ */ new Set();
+    for (const p of r.data) {
+      if (refs.has(p.ref) || kept.length >= COMMIT_GROUPS) continue;
+      refs.add(p.ref);
+      kept.push(p);
     }
-    return { ok: true, pipeline: gitlabPipeline(p, jobs) };
-  }
-  async function githubLatestOf(host, path, { branch, sha }) {
-    const repo = path.split("/").map(encodeURIComponent).join("/");
-    const q = branch ? `branch=${encodeURIComponent(branch)}` : `head_sha=${encodeURIComponent(sha)}`;
-    const r = await request(host, "GET", `repos/${repo}/actions/runs?${q}&per_page=20`);
-    if (!r.ok) return r;
-    if (!Array.isArray(r.data?.workflow_runs)) return { ok: false, error: "bad response", hostFailure: false };
-    const first = githubLatest(r.data, {});
-    if (!first) return { ok: true, pipeline: null };
-    const failed = r.data.workflow_runs.filter((x) => x.head_sha === first.id && normalizeStatus("github", x) === "failed");
-    const jobsByRunId = {};
-    await Promise.all(failed.map(async (run2) => {
-      const j = await request(host, "GET", `repos/${repo}/actions/runs/${encodeURIComponent(run2.id)}/jobs`);
-      if (j.ok) jobsByRunId[run2.id] = j.data;
-      else log(`CI: jobs of ${host}/${path} run ${run2.id}: ${j.error}`);
+    const entries = await Promise.all(kept.map(async (p) => {
+      const at = `projects/${enc}/pipelines/${encodeURIComponent(p.id)}`;
+      const wantJobs = full || ["failed", "running"].includes(normalizeStatus("gitlab", p));
+      const key = `gl|${host}|${path}|${p.id}`;
+      const stamp = finishedStamp("gitlab", p);
+      const cached = wantJobs ? cachedJobs(key, stamp) : void 0;
+      const [j, b] = await Promise.all([
+        !wantJobs ? null : cached ? { ok: true, data: cached } : poll.req("GET", `${at}/jobs?per_page=100`, { keep: keepGitlabJobs }),
+        full ? poll.req("GET", `${at}/bridges?per_page=100`, { keep: keepGitlabBridges }) : null
+      ]);
+      const jobs = listOf(j, `jobs of ${host}/${path} pipeline ${p.id}`);
+      const bridges = listOf(b, `bridges of ${host}/${path} pipeline ${p.id}`, `bridges|${host}|${path}|${p.id}`);
+      if (stamp && jobs && !cached && allSettled("gitlab", jobs)) remember(key, stamp, jobs);
+      return { pipeline: p, jobs, bridges };
     }));
-    const canceled = r.data.workflow_runs.filter((x) => x.head_sha === first.id && normalizeStatus("github", x) === "canceled");
-    return { ok: true, pipeline: githubLatest(r.data, jobsByRunId), runIds: failed.map((x) => x.id), canceledRunIds: canceled.map((x) => x.id) };
+    dropLinesIfLow(host, path);
+    if (poll.limited) return poll.limited;
+    const pipeline = gitlabCommitPipeline(entries);
+    if (full && pipeline) await logLines(host, path, pipeline, poll.req);
+    if (poll.limited) return poll.limited;
+    return { ok: true, pipeline };
   }
-  const latest = (host, provider, path, head) => (provider === "github" ? githubLatestOf : gitlabLatest)(host, path, head);
+  async function logLines(host, path, pipeline, req) {
+    if (budget(host)?.low) return;
+    const key = `${host}|${path}`;
+    const prev = lastLog.get(key) ?? /* @__PURE__ */ new Map();
+    const runningJobs = pipeline.jobs.filter((j) => j.status === "running" && !j.bridge);
+    const kept = /* @__PURE__ */ new Map();
+    for (const j of runningJobs) kept.set(j.id, prev.get(j.id) ?? { line: null, busy: false, failLogged: false });
+    lastLog.set(key, kept);
+    const started = (j) => Date.parse(j.startedAt) || 0;
+    const newest = [...runningJobs].sort((a, b) => started(b) - started(a)).slice(0, LOG_JOBS);
+    await Promise.all(newest.map(async (j) => {
+      const e = kept.get(j.id);
+      if (!e.busy) await fetchLogLine(req, host, path, j.id, e);
+      j.logLine = e.line;
+    }));
+  }
+  async function fetchLogLine(req, host, path, jobId, e) {
+    const trace = `projects/${encodeURIComponent(path)}/jobs/${encodeURIComponent(jobId)}/trace`;
+    const opts = { text: true, noBackoff: true, timeout: TRACE_TIMEOUT };
+    e.busy = true;
+    try {
+      let r = await req("GET", trace, { ...opts, headers: { Range: TRACE_TAIL } });
+      if (r.ok && !rangeLogged.has(host)) {
+        const byStatus = r.status === 206 || r.status === 200;
+        if (byStatus || r.status == null) {
+          rangeLogged.add(host);
+          const honoured = byStatus ? r.status === 206 : String(r.data ?? "").length <= TRACE_TAIL_CHARS;
+          log(`CI: ${host} trace Range ${honoured ? "honoured" : "ignored"}${byStatus ? "" : " (by size)"}`);
+        }
+      }
+      if (!r.ok && r.status === 416) r = await req("GET", trace, opts);
+      if (r.ok) {
+        e.line = lastLogLine(r.data, redact);
+        e.failLogged = false;
+      } else if (!r.limited && !e.failLogged) {
+        e.failLogged = true;
+        log(`CI: trace of ${host}/${path} job ${jobId}: ${r.error}`);
+      }
+    } finally {
+      e.busy = false;
+    }
+  }
+  async function githubLatestOf(host, path, head, { full = false } = {}) {
+    const poll = pollOf(host);
+    const repo = path.split("/").map(encodeURIComponent).join("/");
+    const runs = `repos/${repo}/actions/runs?`;
+    const listReq = (method, p, opts) => poll.req(method, p, { ...opts, keep: keepGithubRuns });
+    const r = await runsOf(
+      listReq,
+      host,
+      path,
+      head,
+      `${runs}branch=${encodeURIComponent(head.branch)}&per_page=20`,
+      `${runs}head_sha=${encodeURIComponent(head.sha)}&per_page=20`,
+      (d) => Array.isArray(d?.workflow_runs) ? d.workflow_runs : null,
+      (x) => x.head_sha === head.sha
+    );
+    if (poll.limited) return poll.limited;
+    if (!r.ok) return r;
+    const answer2 = { workflow_runs: r.data };
+    const first = githubLatest(answer2, {});
+    if (!first) return { ok: true, pipeline: null };
+    const ofHead = r.data.filter((x) => x.head_sha === first.id);
+    const failed = ofHead.filter((x) => normalizeStatus("github", x) === "failed");
+    const jobsByRunId = {};
+    await Promise.all((full ? ofHead : failed).map(async (run2) => {
+      const key = `gh|${host}|${path}|${run2.id}`;
+      const stamp = finishedStamp("github", run2);
+      const cached = cachedJobs(key, stamp);
+      if (cached) {
+        jobsByRunId[run2.id] = cached;
+        return;
+      }
+      const j = await poll.req("GET", `repos/${repo}/actions/runs/${encodeURIComponent(run2.id)}/jobs?per_page=100`, { keep: keepGithubJobs });
+      if (j.ok) {
+        jobsByRunId[run2.id] = j.data;
+        if (stamp && Array.isArray(j.data?.jobs) && allSettled("github", j.data.jobs)) remember(key, stamp, j.data);
+      } else if (!j.limited) log(`CI: jobs of ${host}/${path} run ${run2.id}: ${j.error}`);
+    }));
+    if (poll.limited) return poll.limited;
+    const canceled = ofHead.filter((x) => normalizeStatus("github", x) === "canceled");
+    return { ok: true, pipeline: githubLatest(answer2, jobsByRunId), runIds: failed.map((x) => x.id), canceledRunIds: canceled.map((x) => x.id) };
+  }
+  const latest = (host, provider, path, head, opts) => (provider === "github" ? githubLatestOf : gitlabLatest)(host, path, head, opts);
   async function retry(host, provider, path, pipeline, runIds, canceledRunIds) {
     let posts;
     if (provider === "gitlab") {
-      posts = [`projects/${encodeURIComponent(path)}/pipelines/${encodeURIComponent(pipeline.id)}/retry`];
+      const ids = (pipeline.groups ?? []).filter((g) => g.status === "failed" || g.status === "canceled").map((g) => g.id);
+      posts = ids.map((id) => ({ what: `pipeline ${id}`, path: `projects/${encodeURIComponent(path)}/pipelines/${encodeURIComponent(id)}/retry` }));
+      if (!posts.length) return { ok: false, error: "no failed or canceled pipelines" };
     } else {
       const repo = path.split("/").map(encodeURIComponent).join("/");
+      const run2 = (rid, action) => ({ what: `run ${rid}`, path: `repos/${repo}/actions/runs/${encodeURIComponent(rid)}/${action}` });
       posts = [
-        ...(runIds ?? []).map((rid) => `repos/${repo}/actions/runs/${encodeURIComponent(rid)}/rerun-failed-jobs`),
-        ...(canceledRunIds ?? []).map((rid) => `repos/${repo}/actions/runs/${encodeURIComponent(rid)}/rerun`)
+        ...(runIds ?? []).map((rid) => run2(rid, "rerun-failed-jobs")),
+        ...(canceledRunIds ?? []).map((rid) => run2(rid, "rerun"))
       ];
       if (!posts.length) return { ok: false, error: "no failed or canceled runs" };
     }
-    const results = await Promise.all(posts.map((p) => request(host, "POST", p)));
-    const bad = results.find((r) => !r.ok);
-    return bad ? { ok: false, error: bad.error } : { ok: true, error: null };
+    const results = await Promise.all(posts.map((p) => request(host, "POST", p.path)));
+    const bad = posts.map((p, i) => results[i].ok ? null : `${p.what}: ${results[i].error}`).filter(Boolean);
+    return bad.length ? { ok: false, error: bad.join("; ") } : { ok: true, error: null };
   }
   return {
     latest,
@@ -544,7 +1089,12 @@ ${st.stderr ?? ""}`;
       const h = hosts.get(host);
       return h?.cli ? h.provider === "github" ? "gh" : "glab" : "fetch";
     },
-    blocked: (host, now) => now < (hosts.get(host)?.blockedUntil ?? 0),
+    // Backed off, or paused at the API limit: either way a poll now would make no request.
+    blocked: (host, now) => {
+      const h = hosts.get(host);
+      return now < (h?.blockedUntil ?? 0) || now < (h?.limitedUntil ?? 0);
+    },
+    budget,
     // The refresh button: clear backoff, and let hosts without a login check again.
     reset() {
       for (const h of hosts.values()) {
@@ -662,6 +1212,8 @@ var SKIPPED_KEY = "dock.git.skipped";
 var HIDDEN_KEY = "dock.git.hidden";
 var STATE_KEY = "dock.git.state";
 var SELECTED_KEY = "dock.git.selected";
+var WATCHING_KEY = "dock.git.watching";
+var WATCHING_TTL = 15e3;
 var DETAIL_KEY = "dock.git.detail";
 var ALERTED_KEY = "dock.git.alerted";
 var basename = (p) => p.replace(/\/+$/, "").split("/").pop() || p;
@@ -789,23 +1341,28 @@ function createCollector(io) {
     hostFailure: false,
     target: null,
     prev: void 0,
-    retryError: null
+    retryError: null,
+    full: false
+    // whether the last poll attempted was a full one (jobs and log lines), whatever its outcome
   });
   const headOf = (wt, w) => wt.git ? { branch: wt.git.branch, sha: wt.git.oid } : { branch: w.branch, sha: w.head };
   const branchLabel = ({ branch, sha }) => branch ?? (sha ? `detached @${sha.slice(0, 7)}` : "detached");
   function maybeAlert(wt, repo, cur, head) {
     const alerted = io.shared(ALERTED_KEY);
-    const a = alertFor({
+    const args = {
       prev: wt.ci.prev,
       cur,
       alerted: alerted?.[wt.id],
       startedAt,
       repo: repoName(repo.mainPath, repo.machine),
       branch: branchLabel(head)
-    });
-    if (!a) return;
+    };
+    const fresh = freshFailures(args);
+    if (!fresh.length) return;
+    const a = alertFor(args);
     const all = alerted && typeof alerted === "object" && !Array.isArray(alerted) ? alerted : {};
-    io.setShared(ALERTED_KEY, { ...all, [wt.id]: nextAlerted(all[wt.id], alertKey(cur)) });
+    const keys = fresh.reduce((list, f) => nextAlerted(list, f.key), all[wt.id]);
+    io.setShared(ALERTED_KEY, { ...all, [wt.id]: keys });
     try {
       const name = `dock-core.${gitCommandName("git.show", { worktree: wt.id })}`;
       io.notify({ ...a, level: "error", action: { name, args: { worktree: wt.id } } });
@@ -817,6 +1374,9 @@ function createCollector(io) {
   async function pollCi(wt, repo, origin, w, now) {
     const ci = wt.ci;
     ci.busy = true;
+    const full = watched(wt.id);
+    ci.full = full;
+    let at = now;
     try {
       const login = await client.resolve(origin.host);
       Object.assign(ci, { host: origin.host, path: origin.path, provider: login.provider });
@@ -825,7 +1385,11 @@ function createCollector(io) {
       const head = headOf(wt, w);
       if (!head.branch && !head.sha) return;
       const target = head.branch ? `ref:${head.branch}` : `sha:${head.sha}`;
-      const got = await client.latest(origin.host, login.provider, origin.path, head);
+      const got = await client.latest(origin.host, login.provider, origin.path, head, { full });
+      if (got.limited) {
+        at = -Infinity;
+        return;
+      }
       if (!got.ok) {
         log(`CI: ${origin.host}/${origin.path}: ${got.error}`);
         return Object.assign(ci, { error: got.error, hint: got.hint ?? null, hostFailure: got.hostFailure, done: true });
@@ -833,19 +1397,29 @@ function createCollector(io) {
       if (ci.target !== target) Object.assign(ci, { target, prev: void 0 });
       const cur = got.pipeline;
       const was = ci.pipeline;
-      if (!was || !cur || was.id !== cur.id || was.status !== cur.status || was.finishedAt !== cur.finishedAt) ci.retryError = null;
+      const moved = !was || !cur || was.status !== cur.status;
+      const otherRun = was && cur && (was.id !== cur.id || was.finishedAt !== cur.finishedAt);
+      if (moved || otherRun && cur.status !== "failed") ci.retryError = null;
       Object.assign(ci, { pipeline: cur, runIds: got.runIds ?? [], canceledRunIds: got.canceledRunIds ?? [], error: null, hint: null, hostFailure: false, done: true });
       if (cur) maybeAlert(wt, repo, cur, head);
       ci.prev = cur ?? void 0;
     } finally {
-      Object.assign(ci, { at: now, busy: false });
+      Object.assign(ci, { at, busy: false });
       publish(io.now());
     }
+  }
+  function watched(id) {
+    const at = io.shared(WATCHING_KEY)?.at;
+    return id === selected && typeof at === "number" && io.now() - at < WATCHING_TTL;
   }
   function ciDue(wt, host, now) {
     if (wt.ci.busy || client.blocked(host, now)) return false;
     if (wt.ci.hostFailure) return true;
-    return now - wt.ci.at >= ciInterval({ status: wt.ci.pipeline?.status, upstreamChangedAt: wt.upstreamChangedAt, now });
+    const isWatched = watched(wt.id);
+    if (isWatched && !wt.ci.full) return true;
+    const p = wt.ci.pipeline;
+    const status = p?.busy ? "running" : p?.status;
+    return now - wt.ci.at >= ciInterval({ status, upstreamChangedAt: wt.upstreamChangedAt, now, watched: isWatched, budgetLow: !!client.budget(host)?.low });
   }
   function pipelineSummary(wt) {
     const ci = wt?.ci;
@@ -861,7 +1435,8 @@ function createCollector(io) {
       createdAt: p?.createdAt ?? null,
       stale: !!(p && head && p.sha && p.sha !== head),
       error: ci.error,
-      hint: ci.hint
+      hint: ci.hint,
+      limitedUntil: client.budget(ci.host)?.limitedUntil ?? null
     };
   }
   function locate(id) {
@@ -875,6 +1450,7 @@ function createCollector(io) {
     const ci = wt?.ci;
     const head = wt && at ? headOf(wt, at.w) : { branch: null, sha: null };
     const p = ci?.pipeline ?? null;
+    const b = ci?.provider ? client.budget(ci.host) : null;
     const detail = {
       worktree: selected,
       repo: at ? repoName(at.repo.mainPath, at.repo.machine) : null,
@@ -885,8 +1461,9 @@ function createCollector(io) {
       olderThanHead: !!(p && head.sha && p.sha && p.sha !== head.sha),
       error: ci?.error ?? null,
       hint: ci?.hint ?? null,
-      retryError: ci?.retryError ?? null
+      retryError: ci?.retryError ?? null,
       // the last Retry's failure, until a Retry succeeds
+      budget: b ? { provider: ci.provider, remaining: b.remaining, limit: b.limit, limitedUntil: b.limitedUntil } : null
     };
     const key = JSON.stringify(detail);
     if (key === detailKey) return;
@@ -953,12 +1530,12 @@ function createCollector(io) {
     for (const id of keep) view.delete(id);
     if (io.autoAdd === false) return;
     if (resolving) return;
-    const listed = new Set(readAdded().map((a) => idOf(a.machine, a.path)));
+    const listed2 = new Set(readAdded().map((a) => idOf(a.machine, a.path)));
     const extra = [];
     for (const r of view.values()) {
       if (r.added || r.error) continue;
       const w = [...r.wts.values()].find((x) => x.open);
-      if (w && !listed.has(idOf(r.machine ?? null, w.path))) extra.push({ path: w.path, machine: r.machine ?? null });
+      if (w && !listed2.has(idOf(r.machine ?? null, w.path))) extra.push({ path: w.path, machine: r.machine ?? null });
     }
     if (extra.length) io.setShared(REPOS_KEY, [...io.shared(REPOS_KEY) ?? [], ...extra]);
   }
@@ -1120,6 +1697,7 @@ function createCollector(io) {
     client.reset();
   }
   async function select(id) {
+    if (wtRecs.has(selected) && selected !== (id ?? null)) wtRecs.get(selected).ci.full = false;
     selected = id ?? null;
     io.setShared(SELECTED_KEY, selected);
     publishDetail();
@@ -1144,7 +1722,7 @@ function createCollector(io) {
     const p = wtRecs.get(selected)?.ci.pipeline;
     if (!p) return null;
     if (target === "pipeline") return p.webUrl ?? null;
-    const job = Number.isInteger(target?.job) ? p.failedJobs?.[target.job] : null;
+    const job = Number.isInteger(target?.job) ? p.jobs?.[target.job] : null;
     return job?.webUrl ?? null;
   }
   return { tick, refresh, select, retry, deleteWorktree, urlFor, state: () => published };
@@ -1497,13 +2075,36 @@ async function migrateLocal({ configPath, localPath, host, read, write, headText
   if (plan.configText !== configText) await write(configPath, plan.configText, configText);
   return true;
 }
-function planApply(configText, hostname, currentLayoutText, lastGood, state = {}, localText = null) {
+function missingMods(merged, installed) {
+  const out = /* @__PURE__ */ new Set();
+  for (const region of Object.values(merged?.regions ?? {})) {
+    for (const { mod } of region?.features ?? []) if (!String(mod).startsWith("dock-") && !installed(mod)) out.add(mod);
+  }
+  return out;
+}
+async function findMissing(merged, readText, home) {
+  const present = /* @__PURE__ */ new Set();
+  for (const id of missingMods(merged, () => false)) {
+    const text = await Promise.resolve().then(() => readText(`${home}/mods/${id}/mod.json`)).catch(() => null);
+    if (text != null) present.add(id);
+  }
+  return missingMods(merged, (id) => present.has(id));
+}
+function withoutMissing(merged, missing) {
+  if (!missing?.size) return merged;
+  const regions = {};
+  for (const [name, region] of Object.entries(merged.regions ?? {})) {
+    regions[name] = { ...region, features: (region.features ?? []).filter(({ mod }) => String(mod).startsWith("dock-") || !missing.has(mod)) };
+  }
+  return { ...merged, regions };
+}
+function planApply(configText, hostname, currentLayoutText, lastGood, state = {}, localText = null, missing = /* @__PURE__ */ new Set()) {
   if (typeof configText !== "string") return { write: null, error: "config file not found", merged: lastGood };
   const parsed = parseConfig(configText);
   if (!parsed.ok) return { write: null, error: parsed.error, merged: lastGood };
   const local = parseLocal(localText);
   if (!local.ok) return { write: null, error: local.error, merged: lastGood };
-  const merged = mergeWithLocal(parsed.config, hostname, local.local);
+  const merged = withoutMissing(mergeWithLocal(parsed.config, hostname, local.local), missing);
   const text = JSON.stringify(buildLayout(merged, state), null, 2) + "\n";
   return { write: text === currentLayoutText ? null : text, error: null, merged };
 }
@@ -1620,7 +2221,7 @@ function planSync({ mode, focus, leftIds, applied }) {
     clearFocus = true;
   }
   const key = `${mode}|${f}`;
-  if (key === applied) return null;
+  if (key === applied && !clearFocus) return null;
   const appliedMode = typeof applied === "string" ? applied.split("|")[0] : null;
   if (mode !== "expanded" && focus != null && appliedMode === "expanded" && applied !== "expanded|null") clearFocus = true;
   return { key, focus: f, clearFocus };
@@ -1774,6 +2375,20 @@ function addItem(list, n, now, id) {
 }
 var clearItem = (list, id) => list.filter((x) => x.id !== id);
 var clearAll = () => [];
+var FILTERS = ["needs", "agents", "ci", "updates", "other"];
+function notifyType(x) {
+  const name = typeof x?.action?.name === "string" ? x.action.name : "";
+  if (name === "agent.focus" || name.startsWith("dock-core.browser.show")) return "agents";
+  if (name.startsWith("dock-core.git.show")) return "ci";
+  if (name === "mod.open" && x.action.args?.name === "dock-config") return "updates";
+  return "other";
+}
+function matchesFilter(x, filter) {
+  if (!filter) return true;
+  if (filter === "needs") return Boolean(x?.needs) && !x.resolved;
+  return notifyType(x) === filter;
+}
+var clearMatching = (list, filter) => filter ? list.filter((x) => !matchesFilter(x, filter)) : clearAll();
 var markAllRead = (list) => list.map((x) => x.read ? x : { ...x, read: true });
 function isFixed(needs, agents2, gitState) {
   if (needs.kind === "agent") {
@@ -1807,6 +2422,8 @@ function parseNotifyCommand(c) {
   if (typeof c !== "string" || !c.startsWith("notify.")) return null;
   const rest = c.slice(7);
   if (rest === "clearall" || rest === "read" || rest === "show") return { cmd: rest };
+  const f = /^clearfilter\.([a-z]+)$/.exec(rest);
+  if (f) return FILTERS.includes(f[1]) ? { cmd: "clearfilter", filter: f[1] } : null;
   const m = /^(add|clear)\.([A-Za-z0-9_-]+)$/.exec(rest);
   if (!m) return null;
   const text = b64urlDecode(m[2]);
@@ -1828,6 +2445,8 @@ function applyNotifyCommand(list, cmd, now, newId) {
       return clearItem(list, cmd.id);
     case "clearall":
       return clearAll();
+    case "clearfilter":
+      return clearMatching(list, cmd.filter);
     case "read":
       return markAllRead(list);
     default:
@@ -2641,12 +3260,22 @@ var DockCore = class extends View {
     if (next !== history) setShared(HISTORY_KEY, next);
   }
   // Re-read the config; write the layout only when it changed and the config is valid.
+  // The placed mods (besides dock-*) with no <app home>/mods/<id>/mod.json here, logged when the set changes.
+  async missingMods(merged) {
+    const missing = await findMissing(merged, readTextFile, slashPath(appHome()));
+    const key = [...missing].sort().join(",");
+    if (key && key !== this.missingKey) console.log(`dock-core: left out of the layout (not installed): ${[...missing].join(", ")}`);
+    this.missingKey = key;
+    return missing;
+  }
   async reload(cx) {
     if (!this.configPath || checking()) return;
     const configText = await readTextFile(this.configPath).catch(() => null);
     const localText = this.localPath ? await readTextFile(this.localPath).catch(() => null) : null;
     const current = await readTextFile(this.layoutPath).catch(() => null);
     let plan = planApply(configText, this.host, current, this.merged, {}, localText);
+    const missing = plan.error || !plan.merged ? /* @__PURE__ */ new Set() : await this.missingMods(plan.merged);
+    if (missing.size) plan = planApply(configText, this.host, current, this.merged, {}, localText, missing);
     if (!plan.error && plan.merged) {
       const active = shared(ACTIVE_KEY);
       const u = rightConfigUpdate({
@@ -2655,7 +3284,7 @@ var DockCore = class extends View {
         saved: { shown: shared(RIGHT_KEY), active, configHidden: shared(RIGHT_CONFIG_KEY) }
       });
       for (const [key, value] of Object.entries(u.set)) setShared(key, value);
-      plan = planApply(configText, this.host, current, this.merged, { ...u.state, page: shared(PAGE_KEY) ?? void 0 }, localText);
+      plan = planApply(configText, this.host, current, this.merged, { ...u.state, page: shared(PAGE_KEY) ?? void 0 }, localText, missing);
     }
     const error = plan.error ?? this.hostError;
     if ((shared(ERROR_KEY) ?? null) !== error) setShared(ERROR_KEY, error);

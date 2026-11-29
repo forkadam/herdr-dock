@@ -9,9 +9,13 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, props } from "herdr";
-import { featureMode, iconRail, requestFocus } from "../_feature.js";
+import { spaces, machines, panes, agents, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, props, readTextFile, home, checking } from "herdr";
+import { exitTitle, featureMode, focusedNow, iconRail, requestFocus } from "../_feature.js";
 import { showTerminal } from "../_page.js";
+import { agentIcon, agentStatus } from "../_agent.js";
+import { readPeerNames, isLocalClaude, sigOf, claudeKey } from "../../shared/claude.js";
+import { withAgents, rowLabel, sharedNames, foldRows } from "../../shared/agent-rows.js";
+import { slashPath } from "../../shared/path.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -47,6 +51,10 @@ const FALLBACK = 60000;
 // run out of the app's open files (256 when started from the Dock on macOS) or
 // past a machine core's 16 running execs, and those spaces wait for FALLBACK.
 const AT_ONCE = 6;
+// herdr-dock: agents' peer names (the name other sessions message one by) are looked up this
+// often, and within NAMES_CHECK_MS when the local Claude agents change.
+const NAMES_MS = 15000;
+const NAMES_CHECK_MS = 1000;
 
 // Both runs, finished: a place isn't done while one of its runs still holds a slot.
 async function both(a, b) {
@@ -74,6 +82,7 @@ export default class Spaces extends View {
     this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
     this.checked = {}; // where() -> when it was last looked at
     this.unsure = new Set(); // where()s git couldn't answer for (a machine away)
+    this.lastGit = {}; // space -> its last real git answer: stands in while its place (after a cd) has none yet
     this.pending = new Set(); // where()s to look at next
     this.busy = {}; // pane -> an agent working or a program in front of its shell
     this.ready = {}; // machine -> its layout was readable at the last look
@@ -87,6 +96,7 @@ export default class Spaces extends View {
     this.over = null;
     this.scroll = ScrollHandle.new(); // the list's position: the active space is brought into view through it
     this.activeAt = -1; // the active space's place among the list's children (headers and rows), -1 when not drawn
+    this.agentsAbove = 0; // agent rows drawn above the active space: its place among spaces is activeAt minus these
     this.machines = [];
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
@@ -94,10 +104,57 @@ export default class Spaces extends View {
       for (const state of Object.values(this.reconnecting)) state.busy = false;
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
+    // herdr-dock: spaces whose children (agents, worktrees) are folded away; this.folded is machines'.
+    try { this.foldedSpaces = new Set(JSON.parse(localStorage.getItem("spaces.folded") ?? "[]")); } catch { this.foldedSpaces = new Set(); }
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
+    // herdr-dock: each agent's peer name, only while agent rows are drawn (render sets drawsAgents).
+    this.names = new Map(); // address -> { sig, pid, createdMs, name }
+    this.namesKey = null; // claudeKey() at the last pass; null while agent rows aren't drawn
+    this.drawsAgents = false;
+    this.hoveredAgent = null;
+    this.copiedAgent = null;
+    if (checking()) return;
+    cx.timer.every(NAMES_MS, (cx) => this.refreshNames(cx));
+    cx.timer.every(NAMES_CHECK_MS, (cx) => { if (this.drawsAgents && claudeKey(agents()) !== this.namesKey) this.refreshNames(cx); });
+  }
+
+  // One pass at a time; a request meanwhile runs once more after it. A pass replaces the names, so
+  // a session that ended or was restarted in its terminal never keeps its old name.
+  refreshNames(cx) {
+    if (!this.drawsAgents || checking()) return;
+    this.namesKey = claudeKey(agents());
+    if (this.fetchingNames) { this.namesAgain = true; return; }
+    this.fetchingNames = true;
+    cx.spawn(async (cx) => {
+      const root = slashPath(home());
+      const io = {
+        get: async (address) => {
+          const r = await hc(["get", address, "--json"]);
+          return r.code === 0 ? JSON.parse(r.stdout) : null;
+        },
+        readRecord: (pid) => readTextFile(`${root}/.claude/sessions/${pid}.json`),
+      };
+      try {
+        do {
+          this.namesAgain = false;
+          const next = await readPeerNames(agents(), io, Date.now());
+          const same = next.size === this.names.size && [...next].every(([k, v]) => this.names.get(k)?.name === v.name && this.names.get(k)?.sig === v.sig);
+          this.names = next;
+          if (!same) cx.notify();
+        } while (this.namesAgain);
+      } finally {
+        this.fetchingNames = false;
+      }
+    });
+  }
+
+  // The agent's peer name, only while the entry is still the same local Claude agent it was read for.
+  nameFor(a) {
+    const e = this.names.get(a.address);
+    return e && isLocalClaude(a) && e.sig === sigOf(a) ? e.name : null;
   }
 
   checkNew(cx) {
@@ -292,6 +349,47 @@ export default class Spaces extends View {
     });
   }
 
+  // A space being dragged is over `w` (its row, or one of its agent rows: they belong to its block).
+  dragOver(w, cx) {
+    const source = spaces().find(s => s.id === this.pressed);
+    const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
+    if (this.pressed !== null && this.over !== over) {
+      this.over = over;
+      cx.notify();
+    }
+  }
+
+  // Let go over `w`'s block: a drag lands there; a press on `w` itself selects it, unless its row is
+  // a folded parent standing for the active worktree inside it: then you stay where you are.
+  dragEnd(w, cx, holdsActive = false) {
+    const from = this.pressed;
+    const over = this.over;
+    this.pressed = null;
+    this.over = null;
+    if (from !== null && over === w.id && from !== w.id) {
+      const index = spaces().findIndex(s => s.id === w.id);
+      if (index !== -1) run("space.move", { id: from, index: index + 1 });
+    } else if (from === w.id) {
+      showTerminal();
+      if (!holdsActive) run("space.select", { id: w.id });
+    }
+    cx.notify();
+  }
+
+  // Fold or unfold a space's children; ids of spaces that are gone are dropped as folds change. A
+  // remote space ("<machine>/<id>") counts as gone only while its machine is ready: an offline or
+  // connecting machine lists none of its spaces, and its folds wait for it.
+  toggleFold(id, cx) {
+    this.foldedSpaces.has(id) ? this.foldedSpaces.delete(id) : this.foldedSpaces.add(id);
+    const ids = new Set(spaces().map((s) => s.id));
+    const ready = new Set(machines().filter((m) => m.name && m.layout === "ready").map((m) => m.name));
+    const judged = (k) => !k.includes("/") || ready.has(k.slice(0, k.indexOf("/")));
+    for (const k of this.foldedSpaces) if (!ids.has(k) && judged(k)) this.foldedSpaces.delete(k);
+    localStorage.setItem("spaces.folded", JSON.stringify([...this.foldedSpaces]));
+    this.foldMoved = true; // the next render keeps the list where it is (see render)
+    cx.notify();
+  }
+
   menu(w) {
     // A popup is as tall as its items; height is only the most.
     openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
@@ -307,7 +405,19 @@ export default class Spaces extends View {
     const sp = spaces(), ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
-    const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
+    // herdr-dock: a space whose place has no real answer yet (a cd, a lookup git couldn't make) keeps its last
+    // one, so a worktree doesn't un-nest from under its checkout (and a folded parent) for a moment.
+    const gitOf = (w) => {
+      const k = where(w, ps);
+      // No folder: nothing is ever looked up there, so no git rather than an old answer.
+      if (!JSON.parse(k)[1]) { delete this.lastGit[w.id]; return this.git[k] ?? null; }
+      if (k in this.git && !this.unsure.has(k)) return (this.lastGit[w.id] = this.git[k]);
+      // Unsure (git couldn't be asked): this place's own old answer first, else the space's last one.
+      return this.git[k] ?? this.lastGit[w.id] ?? null;
+    };
+    const live = new Set(sp.map((w) => w.id));
+    for (const id of Object.keys(this.lastGit)) if (!live.has(id)) delete this.lastGit[id];
+    const list = sp.map((w, i) => ({ w, i, g: gitOf(w) }));
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
     const nested = (r) => r.g?.linked && mains.has(r.g.repo);
     const out = [];
@@ -344,12 +454,17 @@ export default class Spaces extends View {
 
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed) {
-    const rows = this.ordered();
-    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
+    // herdr-dock: each space's agents under it (not in the narrow rail).
+    const rows = collapsed ? this.ordered() : foldRows(withAgents(this.ordered(), agents()), this.foldedSpaces);
+    const dupes = sharedNames(rows.filter((r) => r.agent).map((r) => this.nameFor(r.agent)));
+    const draw = (r) => (r.agent ? this.agentRow(r, t, dupes) : collapsed ? this.compact(r, t) : this.row(r, t));
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
     this.activeAt = -1;
+    this.agentsAbove = 0;
     let before = 0;
+    let agentsBefore = 0; // agent rows in the groups drawn so far
+    const agentRows = (list) => list.filter((r) => r.agent).length;
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
@@ -359,7 +474,8 @@ export default class Spaces extends View {
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex(r => r.w.active);
+      this.activeAt = rows.findIndex(r => r.w.active || r.holdsActive);
+      this.agentsAbove = agentRows(rows.slice(0, Math.max(this.activeAt, 0)));
       return rows.map(draw);
     }
     const machineNames = [null, ...remote];
@@ -418,9 +534,13 @@ export default class Spaces extends View {
             .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(login); this.copiedLogin = login; cx.notify(); })
             .child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
       const items = [cell(head), ...guidance, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)])];
-      const first = folded ? -1 : mine.findIndex(r => r.w.active);
-      if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
+      const first = folded ? -1 : mine.findIndex(r => r.w.active || r.holdsActive);
+      if (first >= 0) {
+        this.activeAt = before + 1 + guidance.length + first;
+        this.agentsAbove = agentsBefore + agentRows(mine.slice(0, first));
+      }
       before += items.length;
+      if (!folded) agentsBefore += agentRows(mine);
       return items;
     });
   }
@@ -448,8 +568,9 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  row({ w, i, g, tree }, t) {
-    const on = w.active;
+  row({ w, i, g, tree, children = 0, folded = false, hidden = 0, top = null, holdsActive = false }, t) {
+    // A folded parent stands for the active worktree hidden inside it.
+    const on = w.active || holdsActive;
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     const colors = shared("space.colors") ?? {};
     const color = colors[w.id] ?? "ansi6";
@@ -474,25 +595,8 @@ export default class Spaces extends View {
         this.pressed = w.id;
         this.over = w.id;
       })
-      .on_mouse_move((_e, cx) => {
-        const source = spaces().find(s => s.id === this.pressed);
-        const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
-        if (this.pressed !== null && this.over !== over) {
-          this.over = over;
-          cx.notify();
-        }
-      })
-      .on_mouse_up("left", (_e, cx) => {
-        const from = this.pressed;
-        const over = this.over;
-        this.pressed = null;
-        this.over = null;
-        if (from !== null && over === w.id && from !== w.id) {
-          const index = spaces().findIndex(s => s.id === w.id);
-          if (index !== -1) run("space.move", { id: from, index: index + 1 });
-        } else if (from === w.id) { showTerminal(); run("space.select", { id: w.id }); }
-        cx.notify();
-      })
+      .on_mouse_move((_e, cx) => this.dragOver(w, cx))
+      .on_mouse_up("left", (_e, cx) => this.dragEnd(w, cx, holdsActive))
       .on_mouse_down("right", () => this.menu(w))
       .child(
         h_flex()
@@ -501,8 +605,60 @@ export default class Spaces extends View {
           .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim)))
           .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child([...w.name][0]?.toUpperCase() ?? "?")))
           .child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
+          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          // herdr-dock: folded, how many rows it hides and the most urgent hidden state; the chevron folds.
+          .when(folded && hidden > 0, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(String(hidden))))
+          .when(folded && Boolean(top) && top !== "idle", el => el.child(agentStatus(t, { status: top }, true)))
+          .when(children > 0, el => el.child(div().id(`space-fold-${w.id}`).flex_none().p(2).rounded(4).text_color(t.dim)
+            .cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+            .tooltip(folded ? "Show this space's agents and worktrees" : "Fold this space's agents and worktrees")
+            // Its own press: never the row's select or drag (and a leftover drag press is dropped).
+            .on_mouse_down("left", (_e, cx) => { cx.stop_propagation(); this.pressed = null; this.over = null; this.toggleFold(w.id, cx); })
+            .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11)))),
       );
+  }
+
+  // herdr-dock: an agent under its space: its icon, its name (the peer name when proven), a Copy
+  // pill on hover when it has one, and its state. A click goes to the agent.
+  agentRow({ w, agent: a, depth }, t, dupes) {
+    const name = this.nameFor(a);
+    const hovered = this.hoveredAgent === a.address;
+    const copied = this.copiedAgent === a.address;
+    const idle = a.status === "idle" && !a.focused;
+    return h_flex()
+      .id(`space-agent-${a.address}`)
+      .h(26)
+      .px(8)
+      .flex_none()
+      .rounded(8)
+      .items_center()
+      .cursor_pointer()
+      .hover((s) => s.bg(t.hover))
+      .on_hover((on, cx) => {
+        if (on) this.hoveredAgent = a.address;
+        else if (this.hoveredAgent === a.address) {
+          this.hoveredAgent = null;
+          if (this.copiedAgent === a.address) this.copiedAgent = null;
+        }
+        cx.notify();
+      })
+      // A press here is never a space drag: drop a press left over from one let go outside the list.
+      .on_mouse_down("left", () => { this.pressed = null; this.over = null; })
+      // Dragging a space over its agents is dragging over the space.
+      .on_mouse_move((_e, cx) => this.dragOver(w, cx))
+      .on_mouse_up("left", (_e, cx) => this.dragEnd(w, cx))
+      .on_click(() => { showTerminal(); run("pane.focus", { pane: a.pane }); })
+      .child(h_flex().flex_1().min_w(0).gap(9).items_center().pl(depth === 1 ? 22 : 44)
+        .child(agentIcon(a.program, 13, t.muted) ?? div().size(13).flex_none())
+        .child(div().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(rowLabel(a, name)))
+        .when(Boolean(name) && dupes.has(name), (el) => el.child(div().id(`space-agent-same-${a.address}`).flex_none().text_size(11).text_color(t.dim)
+          .tooltip("Another session has this name too: a message by name may reach either").child("same name"))))
+      .when(Boolean(name) && hovered, (el) => el.child(div().id(`space-agent-copy-${a.address}`).flex_none().ml(5).px(5).py(2).rounded(4)
+        .text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover))
+        .tooltip("Copy the name other sessions message it by")
+        .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(name); this.copiedAgent = a.address; cx.notify(); })
+        .child(copied ? "Copied" : "Copy")))
+      .child(h_flex().w(16).ml(5).flex_none().items_center().justify_center().child(agentStatus(t, a, true)));
   }
 
   compact({ w, i }, t) {
@@ -521,11 +677,12 @@ export default class Spaces extends View {
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
-  // The header row (title and +). `onTitle`: what clicking the title does (collapsed: take focus).
-  header(t, collapsed, onTitle) {
+  // The header row (title and +). `onTitle`: what clicking the title does (collapsed: take focus). `exit`: this is the
+  // focused feature, so the title brings the other sections back.
+  header(t, collapsed, onTitle, exit = false) {
     return h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
       .when(collapsed, el => el.pl(0).pr(0).justify_center())
-      .when(!collapsed && !onTitle, el => el.child("Spaces"))
+      .when(!collapsed && !onTitle, el => el.child(exit ? exitTitle(div().flex_1(), t, "dock-spaces-title").child("Spaces") : "Spaces"))
       .when(!collapsed && Boolean(onTitle), el => el.child(div().id("dock-spaces-title").flex_1().cursor_pointer()
         .hover(s => s.text_color(t.foreground)).tooltip("Show Spaces").on_click(() => onTitle()).child("Spaces")))
       .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
@@ -552,23 +709,50 @@ export default class Spaces extends View {
     const myId = props()?.dockFeature ?? "dock-spaces";
     const face = featureMode(shared("dock.left.mode"), shared("dock.left.focus"), myId, props()?.dockRegion);
     if (face !== "full") {
+      this.drawsAgents = false;
+      this.namesKey = null;
+      if (this.names.size) this.names = new Map();
       this.ordered();
       if (face === "icon") return iconRail(t, "mods/dock-spaces/icon.svg", "Spaces", () => requestFocus(myId));
       return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13).child(this.header(t, false, () => requestFocus(myId)));
     }
+    // herdr-dock: names are looked up only while agent rows are drawn; coming back looks again within a second.
+    this.drawsAgents = !collapsed;
+    if (!this.drawsAgents) {
+      this.namesKey = null;
+      if (this.names.size) this.names = new Map();
+    }
     const list = this.grouped(t, collapsed);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
-    if (active !== this.revealed || this.activeAt !== this.revealedAt) {
+    // herdr-dock: its place counted without agent rows, so an agent starting or exiting above it doesn't scroll the list.
+    const place = this.activeAt < 0 ? -1 : this.activeAt - this.agentsAbove;
+    // A fold just clicked moves rows under the pointer: take the new place as seen, without scrolling
+    // (a change of active space still scrolls).
+    if (this.foldMoved && active === this.revealed) {
+      this.revealedAt = place;
+      this.revealedNarrow = collapsed;
+    }
+    this.foldMoved = false;
+    // Coming back from the narrow rail (or going to it) is a new list too: a width-only change no size check sees.
+    if (active !== this.revealed || place !== this.revealedAt || collapsed !== this.revealedNarrow) {
       this.revealed = active;
-      this.revealedAt = this.activeAt;
+      this.revealedAt = place;
+      this.revealedNarrow = collapsed;
       if (this.activeAt >= 0) this.scroll.scroll_to_item(this.activeAt);
     }
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
-      .child(this.header(t, collapsed, null))
-      .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
+      .child(this.header(t, collapsed, null, focusedNow(myId, props()?.dockRegion)))
+      .child(v_flex().id("spaces-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
-        .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
+        // herdr-dock: only a real resize: this also runs after redraws at the same size (hovering an agent row
+        // redraws), and scrolling then would pull the list back to the active space under the pointer.
+        .on_size_change((size, cx) => {
+          const height = size?.height ?? 0;
+          if (Math.abs(height - (this.listHeight ?? -Infinity)) <= 2) return;
+          this.listHeight = height;
+          if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); }
+        })
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
         .children(list));
   }

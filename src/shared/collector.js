@@ -5,7 +5,7 @@
 // compare io.now() on each tick. The HTTP/CLI route lives in ci-client.js.
 // (No Node built-ins: bundled into Herdr mods.)
 import { parseWorktrees, parseStatus, parseRevParse, parseRemote, worktreeId } from "./git.js";
-import { gitInterval, ciInterval, alertFor, alertKey, nextAlerted } from "./ci.js";
+import { gitInterval, ciInterval, alertFor, freshFailures, nextAlerted } from "./ci.js";
 import { createCiClient } from "./ci-client.js";
 import { limiter } from "./limiter.js";
 import { gitCommandName } from "./gitcmd.js";
@@ -23,6 +23,8 @@ const SKIPPED_KEY = "dock.git.skipped";
 const HIDDEN_KEY = "dock.git.hidden";
 const STATE_KEY = "dock.git.state";
 const SELECTED_KEY = "dock.git.selected";
+const WATCHING_KEY = "dock.git.watching";
+const WATCHING_TTL = 15000;
 const DETAIL_KEY = "dock.git.detail";
 const ALERTED_KEY = "dock.git.alerted";
 
@@ -186,20 +188,25 @@ export function createCollector(io) {
   const newCi = () => ({
     at: -Infinity, busy: false, done: false, host: null, path: null, provider: null, pipeline: null, runIds: [],
     error: null, hint: null, hostFailure: false, target: null, prev: undefined, retryError: null,
+    full: false, // whether the last poll attempted was a full one (jobs and log lines), whatever its outcome
   });
   const headOf = (wt, w) => (wt.git ? { branch: wt.git.branch, sha: wt.git.oid } : { branch: w.branch, sha: w.head });
   const branchLabel = ({ branch, sha }) => branch ?? (sha ? `detached @${sha.slice(0, 7)}` : "detached");
 
   function maybeAlert(wt, repo, cur, head) {
     const alerted = io.shared(ALERTED_KEY);
-    const a = alertFor({
+    const args = {
       prev: wt.ci.prev, cur, alerted: alerted?.[wt.id], startedAt, repo: repoName(repo.mainPath, repo.machine), branch: branchLabel(head),
-    });
-    if (!a) return;
+    };
+    const fresh = freshFailures(args);
+    if (!fresh.length) return;
+    const a = alertFor(args);
     // Recorded before notifying, so a crash or restart mid-alert can't alert twice.
-    // Per worktree, the last 20 alert keys: a branch switch back to an old failure doesn't alert again.
+    // Per worktree, the last 20 alert keys, one per failed pipeline / run that alerted: a branch switch back to an
+    // old failure doesn't alert again.
     const all = alerted && typeof alerted === "object" && !Array.isArray(alerted) ? alerted : {};
-    io.setShared(ALERTED_KEY, { ...all, [wt.id]: nextAlerted(all[wt.id], alertKey(cur)) });
+    const keys = fresh.reduce((list, f) => nextAlerted(list, f.key), all[wt.id]);
+    io.setShared(ALERTED_KEY, { ...all, [wt.id]: keys });
     try {
       // Herdr drops a mod command's args, so the worktree rides in the name (args kept for readers).
       const name = `dock-core.${gitCommandName("git.show", { worktree: wt.id })}`;
@@ -213,6 +220,11 @@ export function createCollector(io) {
   async function pollCi(wt, repo, origin, w, now) {
     const ci = wt.ci;
     ci.busy = true;
+    // Full only while the Pipelines panel is on screen on this worktree (a heartbeat fresh at poll time).
+    // Recorded as attempted: a failing poll must not be repeated every tick just because it never succeeded.
+    const full = watched(wt.id);
+    ci.full = full;
+    let at = now;
     try {
       const login = await client.resolve(origin.host);
       Object.assign(ci, { host: origin.host, path: origin.path, provider: login.provider });
@@ -221,7 +233,14 @@ export function createCollector(io) {
       const head = headOf(wt, w);
       if (!head.branch && !head.sha) return;
       const target = head.branch ? `ref:${head.branch}` : `sha:${head.sha}`;
-      const got = await client.latest(origin.host, login.provider, origin.path, head);
+      const got = await client.latest(origin.host, login.provider, origin.path, head, { full });
+      if (got.limited) {
+        // The host is paused at its API limit: the poll was discarded whole, so the last good pipeline stays as it
+        // was (no "unknown", no alert). `at` resets so the poll is due the moment the pause ends, not after this
+        // worktree's own cadence; client.blocked() keeps ciDue false meanwhile.
+        at = -Infinity;
+        return;
+      }
       if (!got.ok) {
         log(`CI: ${origin.host}/${origin.path}: ${got.error}`);
         return Object.assign(ci, { error: got.error, hint: got.hint ?? null, hostFailure: got.hostFailure, done: true });
@@ -229,25 +248,42 @@ export function createCollector(io) {
       // Another branch (or sha) is a different pipeline history: forget the last-seen pipeline.
       if (ci.target !== target) Object.assign(ci, { target, prev: undefined });
       const cur = got.pipeline;
-      // A different pipeline (a new run, or its status moved) makes the last Retry error old news.
+      // The status moving makes the last Retry error old news; so does a different run while not failed. While still
+      // failed it stays, even if the merged id moves: a Retry whose POST to the older of two failed pipelines failed
+      // sets the newer one running, which moves the id to the one that is still failed and not retried.
       const was = ci.pipeline;
-      if (!was || !cur || was.id !== cur.id || was.status !== cur.status || was.finishedAt !== cur.finishedAt) ci.retryError = null;
+      const moved = !was || !cur || was.status !== cur.status;
+      const otherRun = was && cur && (was.id !== cur.id || was.finishedAt !== cur.finishedAt);
+      if (moved || (otherRun && cur.status !== "failed")) ci.retryError = null;
       Object.assign(ci, { pipeline: cur, runIds: got.runIds ?? [], canceledRunIds: got.canceledRunIds ?? [], error: null, hint: null, hostFailure: false, done: true });
       if (cur) maybeAlert(wt, repo, cur, head);
       ci.prev = cur ?? undefined;
     } finally {
-      Object.assign(ci, { at: now, busy: false });
+      Object.assign(ci, { at, busy: false });
       publish(io.now()); // from current membership and records, never a captured view
     }
+  }
+
+  // The panel writes { at } to dock.git.watching every 5 s while it is open; 15 s without one means it is closed
+  // (or its host died). Only the selected worktree is shown there, so only it is watched.
+  function watched(id) {
+    const at = io.shared(WATCHING_KEY)?.at;
+    return id === selected && typeof at === "number" && io.now() - at < WATCHING_TTL;
   }
 
   function ciDue(wt, host, now) {
     if (wt.ci.busy || client.blocked(host, now)) return false;
     if (wt.ci.hostFailure) return true; // the host's backoff is over
-    return now - wt.ci.at >= ciInterval({ status: wt.ci.pipeline?.status, upstreamChangedAt: wt.upstreamChangedAt, now });
+    const isWatched = watched(wt.id);
+    if (isWatched && !wt.ci.full) return true; // the panel just opened: fetch the jobs now, not after the cadence
+    const p = wt.ci.pipeline;
+    // A pipeline that is failed on one build but still running on another (a tag) polls as running.
+    const status = p?.busy ? "running" : p?.status;
+    return now - wt.ci.at >= ciInterval({ status, upstreamChangedAt: wt.upstreamChangedAt, now, watched: isWatched, budgetLow: !!client.budget(host)?.low });
   }
 
-  // The published summary of a worktree's pipeline (full details only in dock.git.detail).
+  // The published summary of a worktree's pipeline (full details only in dock.git.detail). limitedUntil: the end of
+  // the host's API limit pause, while it lasts (the status is then the last one fetched before it).
   function pipelineSummary(wt) {
     const ci = wt?.ci;
     if (!ci?.provider || !ci.done) return null;
@@ -263,6 +299,7 @@ export function createCollector(io) {
       stale: !!(p && head && p.sha && p.sha !== head),
       error: ci.error,
       hint: ci.hint,
+      limitedUntil: client.budget(ci.host)?.limitedUntil ?? null,
     };
   }
 
@@ -279,6 +316,7 @@ export function createCollector(io) {
     const ci = wt?.ci;
     const head = wt && at ? headOf(wt, at.w) : { branch: null, sha: null };
     const p = ci?.pipeline ?? null;
+    const b = ci?.provider ? client.budget(ci.host) : null;
     const detail = {
       worktree: selected,
       repo: at ? repoName(at.repo.mainPath, at.repo.machine) : null,
@@ -290,6 +328,7 @@ export function createCollector(io) {
       error: ci?.error ?? null,
       hint: ci?.hint ?? null,
       retryError: ci?.retryError ?? null, // the last Retry's failure, until a Retry succeeds
+      budget: b ? { provider: ci.provider, remaining: b.remaining, limit: b.limit, limitedUntil: b.limitedUntil } : null,
     };
     const key = JSON.stringify(detail);
     if (key === detailKey) return;
@@ -560,6 +599,8 @@ export function createCollector(io) {
 
   // Selects a worktree for the Pipelines panel and publishes its detail; polls its CI first if it never was.
   async function select(id) {
+    // Its jobs go stale once it is off screen, so coming back to it polls full at once.
+    if (wtRecs.has(selected) && selected !== (id ?? null)) wtRecs.get(selected).ci.full = false;
     selected = id ?? null;
     io.setShared(SELECTED_KEY, selected);
     publishDetail();
@@ -570,8 +611,8 @@ export function createCollector(io) {
     publishDetail();
   }
 
-  // Retries the selected pipeline: GitLab retries the pipeline; GitHub reruns the failed jobs of each failed
-  // run of that commit.
+  // Retries the selected pipeline: GitLab retries each failed or canceled pipeline of the commit; GitHub reruns the
+  // failed jobs of each failed run of that commit, and each canceled run whole.
   async function retry() {
     const ci = wtRecs.get(selected)?.ci;
     const p = ci?.pipeline;
@@ -584,12 +625,12 @@ export function createCollector(io) {
     return r;
   }
 
-  // The selected pipeline's web URL, or one of its failed jobs' (by index into failedJobs).
+  // The selected pipeline's web URL, or one of its jobs' (by index into pipeline.jobs, the jobs view's rows).
   function urlFor(target) {
     const p = wtRecs.get(selected)?.ci.pipeline;
     if (!p) return null;
     if (target === "pipeline") return p.webUrl ?? null;
-    const job = Number.isInteger(target?.job) ? p.failedJobs?.[target.job] : null;
+    const job = Number.isInteger(target?.job) ? p.jobs?.[target.job] : null;
     return job?.webUrl ?? null;
   }
 

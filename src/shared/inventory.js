@@ -12,7 +12,8 @@ export function placeability(id, modJson) {
   if (id.startsWith("_") || id.startsWith(".")) return "hidden-name";
   if (modJson === null || typeof modJson !== "object") return "broken";
   if (HELPER_MODS.includes(id)) return "helper";
-  if (modJson.overlay && (modJson.place === "none" || modJson.place === undefined)) return "overlay";
+  // An overlay (a dialog or window) unless its mod.json says it can also sit in the dock ("dock": true).
+  if (modJson.overlay && modJson.dock !== true && (modJson.place === "none" || modJson.place === undefined)) return "overlay";
   return null;
 }
 
@@ -27,9 +28,11 @@ export function installedFallbackIds(installedJsonText) {
   }
 }
 
-// One Item per installed mod, plus any mod the config names that isn't installed.
-export function buildInventory(entries, draft) {
-  const items = entries.map(({ id, modJson }) => ({
+// One Item per installed mod, plus any mod the config names that isn't installed. While the browser is off
+// (browserEnabled false) dock-browser isn't listed: the Browser section turns it on, and an app install ships it anyway.
+export function buildInventory(entries, draft, { browserEnabled = true } = {}) {
+  const listed = browserEnabled ? entries : entries.filter((e) => e.id !== "dock-browser");
+  const items = listed.map(({ id, modJson }) => ({
     id,
     title: typeof modJson?.title === "string" && modJson.title ? modJson.title : id,
     reason: placeability(id, modJson),

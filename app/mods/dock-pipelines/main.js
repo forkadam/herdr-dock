@@ -1,7 +1,7 @@
 // src/mods/dock-pipelines/main.js
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { theme, shared, props, closeOverlay } from "herdr";
+import { theme, shared, setShared, props, closeOverlay, checking } from "herdr";
 
 // src/mods/_git-command.js
 import { run } from "herdr";
@@ -55,6 +55,13 @@ function gitCommand(name, args) {
   run(`dock-core.${gitCommandName(name, args)}`);
 }
 
+// src/shared/ci-budget.js
+function resumeClock(ms) {
+  const d = new Date(Math.ceil(ms / 6e4) * 6e4);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 // src/mods/dock-git/view.js
 function badgeOf(pipeline) {
   if (!pipeline) return { glyph: "", tone: "dim" };
@@ -70,6 +77,18 @@ function badgeOf(pipeline) {
     default:
       return { glyph: "\u2013", tone: "dim" };
   }
+}
+
+// src/shared/layout.js
+function rightActiveOf(active, features) {
+  if (!features.length) return null;
+  return features.some((f) => f.mod === active) ? active : features[0].mod;
+}
+
+// src/shared/panel.js
+function rightShownOf(sharedShown, applied) {
+  if (typeof sharedShown === "boolean") return sharedShown;
+  return applied?.right?.hidden === false;
 }
 
 // src/mods/dock-pipelines/format.js
@@ -95,11 +114,93 @@ function duration(sec) {
 function canRetry(status) {
   return status === "failed" || status === "canceled";
 }
+var COUNT_ORDER = ["failed", "running", "pending", "manual", "warn", "passed", "canceled", "skipped"];
+var WORST_ORDER = ["failed", "running", "pending", "warn", "canceled", "passed", "skipped", "manual"];
+var DONE = /* @__PURE__ */ new Set(["passed", "failed", "warn", "canceled", "skipped"]);
+function bucketOf(job) {
+  if (job.label === "manual" || job.label === "scheduled") return "manual";
+  if (job.status === "failed") return job.allowFailure ? "warn" : "failed";
+  return COUNT_ORDER.includes(job.status) ? job.status : "pending";
+}
+function countLine(jobs, truncated) {
+  if (!jobs.length) return "";
+  const counts = {};
+  for (const j of jobs) counts[bucketOf(j)] = (counts[bucketOf(j)] ?? 0) + 1;
+  const head = `${jobs.length}${truncated ? "+" : ""} ${jobs.length === 1 && !truncated ? "job" : "jobs"}`;
+  return [head, ...COUNT_ORDER.filter((b) => counts[b]).map((b) => `${counts[b]} ${b}`)].join(" \xB7 ");
+}
+function stageSummary(jobs) {
+  const buckets = jobs.map(bucketOf);
+  const bucket = WORST_ORDER.find((b) => buckets.includes(b)) ?? "pending";
+  return {
+    bucket,
+    done: buckets.filter((b) => DONE.has(b)).length,
+    total: buckets.filter((b) => b !== "manual").length
+  };
+}
+function elapsed(startedAt, now) {
+  const at = startedAt == null ? NaN : Date.parse(startedAt);
+  if (!Number.isFinite(at)) return "";
+  return duration((now - at) / 1e3);
+}
+function viewGroups(pipeline, branch) {
+  const jobs = pipeline.jobs ?? [];
+  const groups = pipeline.groups ?? [];
+  const known = new Set(groups.map((g) => g.key));
+  const build = (rows, groupName) => {
+    const byStage = /* @__PURE__ */ new Map();
+    rows.forEach((row) => {
+      const stage = row.job.stage;
+      if (!byStage.has(stage)) byStage.set(stage, []);
+      byStage.get(stage).push(row);
+    });
+    return [...byStage].map(([name, r]) => ({
+      name: groupName != null && byStage.size === 1 && name === groupName ? null : name,
+      summary: stageSummary(r.map((x) => x.job)),
+      jobs: r
+    }));
+  };
+  const indexed = jobs.map((job, index) => ({ job, index }));
+  const titles = groups.map((g) => g.ref && g.ref !== branch ? `${g.name} \xB7 ${g.ref}` : g.name);
+  const shared2 = (t) => titles.filter((x) => x === t).length > 1;
+  const out = groups.map((g, i) => ({
+    key: g.key,
+    title: shared2(titles[i]) && g.event ? `${titles[i]} \xB7 ${g.event}` : titles[i],
+    webUrl: g.webUrl,
+    stages: build(indexed.filter((r) => r.job.group === g.key), g.name)
+  }));
+  const rest = indexed.filter((r) => !known.has(r.job.group));
+  if (rest.length) out.push({ key: "", title: "Jobs", webUrl: null, stages: build(rest, null) });
+  return out;
+}
+var API_NAME = { github: "GitHub", gitlab: "GitLab" };
+var isPaused = (budget, now) => typeof budget?.limitedUntil === "number" && budget.limitedUntil > now;
+function limitTip(budget, now) {
+  return isPaused(budget, now) ? `API limit reached \u2014 resumes at ${resumeClock(budget.limitedUntil)}` : null;
+}
+function thousands(n) {
+  return String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+function budgetLine(budget, now) {
+  if (!budget) return null;
+  const name = `${API_NAME[budget.provider] ?? budget.provider} API`;
+  if (isPaused(budget, now)) return { tone: "warn", text: `${name} limit reached \u2014 resumes at ${resumeClock(budget.limitedUntil)}` };
+  const { remaining, limit } = budget;
+  if (!Number.isFinite(remaining) || !Number.isFinite(limit)) return null;
+  return { tone: "dim", text: `${name}: ${thousands(remaining)} of ${thousands(limit)} left` };
+}
 
 // src/mods/dock-pipelines/main.js
+var MOD = "dock-pipelines";
 var WARN = "#d29922";
 var PROVIDER = { gitlab: "GitLab", github: "GitHub" };
 var RETRY_SHOW_MS = 3e3;
+var TICK_MS = 1e3;
+var HEARTBEAT_TICKS = 5;
+var WATCHING_KEY = "dock.git.watching";
+var GLYPH = { passed: "\u2713", failed: "\u2715", running: "\u25CF", pending: "\u25CB", manual: "\u25CB", warn: "\u26A0", canceled: "\u2013", skipped: "\u2013" };
+var TONE = { passed: "ok", failed: "bad", running: "busy", warn: "warn", pending: "dim", manual: "dim", canceled: "dim", skipped: "dim" };
+var WORDED = /* @__PURE__ */ new Set(["pending", "canceled", "skipped"]);
 function monoFont(cx) {
   try {
     return cx?.theme?.()?.typography?.mono || "monospace";
@@ -114,9 +215,45 @@ function emptyText(d) {
   return d.provider ? "Checking the pipeline\u2026" : "No CI for this repo.";
 }
 var Pipelines = class extends View {
-  init() {
+  init(_props, cx) {
     this.retrying = false;
     this.mono = "monospace";
+    this.closed = false;
+    if (checking() || this.looping) return;
+    this.looping = true;
+    cx.spawn(async (cx2) => {
+      try {
+        for (let tick = 0; !this.closed; tick++) {
+          if (tick % HEARTBEAT_TICKS === 0 && this.shown()) setShared(WATCHING_KEY, { at: Date.now() });
+          await cx2.sleep(TICK_MS);
+          if (!this.closed && this.shown() && this.takeRedraw()) cx2.notify();
+        }
+      } finally {
+        this.looping = false;
+      }
+    });
+  }
+  // On screen: the dialog while it lives; in the right panel, while the panel shows and Pipelines is its feature
+  // (the test dock-browser uses). The manifest allows only the right region ("regions": ["right"]), so a view not
+  // in the right panel is the dialog.
+  shown() {
+    if (props()?.overlay || props()?.dockRegion !== "right") return true;
+    const applied = shared("dock.config.applied");
+    return rightShownOf(shared("dock.right.shown"), applied) && rightActiveOf(shared("dock.right.active"), applied?.right?.features ?? []) === MOD;
+  }
+  // A running job's elapsed time ticks; a limit pause's warn line must go when the pause ends, with no new detail
+  // to trigger a draw, so the tick after it ends redraws once more.
+  // Not a pure check: it also remembers whether this tick was limited, for the one redraw after the pause ends.
+  takeRedraw() {
+    const until = shared("dock.git.detail")?.budget?.limitedUntil;
+    const limited = typeof until === "number" && until > Date.now();
+    const wasLimited = this.wasLimited;
+    this.wasLimited = limited;
+    return this.anyRunning() || limited || wasLimited === true;
+  }
+  anyRunning() {
+    const jobs = shared("dock.git.detail")?.pipeline?.jobs;
+    return Array.isArray(jobs) && jobs.some((j) => bucketOf(j) === "running");
   }
   tones(t) {
     return { ok: t.ansi2 ?? "#46a758", bad: t.ansi1 ?? "#e5484d", busy: t.accent, dim: t.dim, warn: WARN };
@@ -133,7 +270,16 @@ var Pipelines = class extends View {
       cx2.notify();
     });
   }
+  // Herdr's lifecycle hook: its pane, tab, slot or overlay is already going, so this only stops the loop and drops
+  // the heartbeat (the collector goes back to light polls); closing the overlay again here would be wrong.
   close() {
+    this.closed = true;
+    setShared(WATCHING_KEY, null);
+  }
+  // The × button: stops the loop and drops the heartbeat at once, then closes the dialog. Herdr then calls close()
+  // as well, which only repeats the same two writes.
+  closeClicked() {
+    this.close();
     const id = props()?.overlay;
     if (id) closeOverlay(id);
   }
@@ -152,7 +298,7 @@ var Pipelines = class extends View {
       `\u2197 ${web}`,
       `Open the pipeline in ${web}`,
       () => gitCommand("git.open")
-    ))).when(overlay, (el) => el.child(div().id("pl-close").flex_none().size(22).rounded(5).flex().items_center().justify_center().text_size(15).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Close").on_click(() => this.close()).child("\xD7")));
+    ))).when(overlay, (el) => el.child(div().id("pl-close").flex_none().size(22).rounded(5).flex().items_center().justify_center().text_size(15).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Close").on_click(() => this.closeClicked()).child("\xD7")));
   }
   // The error, and the login command to run when there is one.
   warning(t, d) {
@@ -167,32 +313,72 @@ var Pipelines = class extends View {
     const notes = [d.olderThanHead && "(older commit than local HEAD)", d.via && d.via !== "fetch" && `via ${d.via}`].filter(Boolean);
     return v_flex().gap(3).flex_none().child(line).when(notes.length > 0, (el) => el.child(div().px(16).text_size(11.5).text_color(t.dim).child(notes.join(" \xB7 "))));
   }
-  stages(t, p) {
+  // A stage's (or a one-stage build's) worst glyph and done/total, e.g. "● 1/3"; only the glyph when every job
+  // waits for a person (the total leaves those out).
+  summary(t, s) {
+    const text = s.total > 0 ? `${GLYPH[s.bucket]} ${s.done}/${s.total}` : GLYPH[s.bucket];
+    return div().flex_none().font_family(this.mono).text_size(11.5).text_color(this.tones(t)[TONE[s.bucket]]).child(text);
+  }
+  groupHeader(t, g, gi, summary) {
+    return h_flex().id(`pl-group-${gi}`).h(24).px(16).pt(gi === 0 ? 0 : 8).gap(8).items_center().flex_none().child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().text_color(t.foreground).child(g.title)).when(Boolean(summary), (el) => el.child(this.summary(t, summary)));
+  }
+  stageHeader(t, s, gi, si) {
+    return h_flex().id(`pl-stage-${gi}-${si}`).h(22).px(16).pt(4).gap(8).items_center().flex_none().text_size(12).child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(s.name)).child(this.summary(t, s.summary));
+  }
+  // One job: glyph, name, its time (duration, or live elapsed while running) and the provider's word when the glyph
+  // doesn't say it all. A running job has an accent bar and, when known, what it is doing now on a second line:
+  // the log's last line (GitLab) or its current step (GitHub).
+  jobRow(t, job, index, now) {
+    const bucket = bucketOf(job);
+    const running = bucket === "running";
+    const time = running ? elapsed(job.startedAt, now) : duration(job.duration);
+    const word = job.label ?? (WORDED.has(bucket) || running && !time ? bucket : null);
+    const step = job.step ? `step ${job.step.index}/${job.step.total} \xB7 ${job.step.name}` : null;
+    const doing = running ? job.logLine || step : null;
+    const top = h_flex().h(22).gap(8).items_center().text_size(12).child(div().flex_none().w(12).text_color(this.tones(t)[TONE[bucket]]).child(GLYPH[bucket])).child(div().flex_1().min_w(0).truncate().text_color(running ? t.accent : t.foreground).child(job.name)).when(Boolean(time), (el) => el.child(div().flex_none().font_family(this.mono).text_size(11.5).text_color(running ? t.accent : t.dim).child(time))).when(Boolean(word), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(word))).when(Boolean(job.webUrl), (el) => el.child(this.link(
+      t,
+      `pl-job-open-${index}`,
+      "\u2197",
+      "Open the job",
+      () => gitCommand("git.open.job", { index })
+    )));
+    return v_flex().id(`pl-job-${index}`).flex_none().ml(14).pr(10).tooltip(job.stage ? `${job.name} (${job.stage})` : job.name).when(running, (el) => el.border_l(2).border_color(t.accent).pl(8)).when(!running, (el) => el.pl(10)).child(top).when(Boolean(doing), (el) => el.child(div().pl(20).pb(2).truncate().font_family(this.mono).text_size(11).text_color(t.dim).child(doing)));
+  }
+  // Before the first full poll the detail has no jobs yet, only the stages' names and statuses: those as a strip.
+  stageStrip(t, p) {
     const tones = this.tones(t);
     const list = Array.isArray(p.stages) ? p.stages : [];
     if (!list.length) return null;
     return h_flex().flex_wrap().px(16).pt(10).gap(12).flex_none().text_size(12).children(list.map((s, i) => {
       const b = badgeOf({ status: s.status });
-      return h_flex().id(`pl-stage-${i}`).gap(4).flex_none().tooltip(`${s.name}: ${s.status}`).child(div().text_color(t.foreground).child(s.name)).child(div().text_color(tones[b.tone] ?? t.dim).child(b.glyph || "\u2013"));
+      return h_flex().id(`pl-strip-${i}`).gap(4).flex_none().tooltip(`${s.name}: ${s.status}`).child(div().text_color(t.foreground).child(s.name)).child(div().text_color(tones[b.tone] ?? t.dim).child(b.glyph || "\u2013"));
     }));
   }
-  failedJobs(t, p) {
-    const jobs = Array.isArray(p.failedJobs) ? p.failedJobs : [];
-    if (!jobs.length) return null;
-    const red = t.ansi1 ?? "#e5484d";
-    return v_flex().pt(10).gap(2).flex_none().children(jobs.map((j, i) => h_flex().id(`pl-job-${i}`).h(24).px(16).gap(8).items_center().flex_none().text_size(12).tooltip(j.stage ? `${j.name} (stage ${j.stage})` : j.name).child(div().flex_none().text_color(red).child("\u2715")).child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(j.name)).child(div().flex_none().font_family(this.mono).text_size(11.5).text_color(t.dim).child(duration(j.duration))).when(Boolean(j.webUrl), (el) => el.child(this.link(
-      t,
-      `pl-job-open-${i}`,
-      "open job \u2197",
-      "Open the job log",
-      () => gitCommand("git.open.job", { index: i })
-    )))));
+  // The count line, then every job of the commit's builds: group headers, stage headers, one row per job.
+  jobList(t, d) {
+    const p = d.pipeline;
+    const jobs = Array.isArray(p.jobs) ? p.jobs : [];
+    if (!jobs.length) return this.stageStrip(t, p);
+    const now = Date.now();
+    const groups = viewGroups(p, d.branch);
+    const lone = groups.length === 1 && groups[0].title === `#${p.number}` && groups[0].stages.every((s) => s.name != null);
+    const rows = [div().px(16).pb(4).text_size(12).text_color(t.dim).child(countLine(jobs, p.jobsTruncated))];
+    groups.forEach((g, gi) => {
+      const oneStage = g.stages.length === 1 && g.stages[0].name == null ? g.stages[0].summary : null;
+      if (!lone) rows.push(this.groupHeader(t, g, gi, oneStage));
+      g.stages.forEach((s, si) => {
+        if (s.name != null) rows.push(this.stageHeader(t, s, gi, si));
+        for (const { job, index } of s.jobs) rows.push(this.jobRow(t, job, index, now));
+      });
+    });
+    return v_flex().pt(8).gap(1).flex_none().children(rows);
   }
-  retryButton(t, p, retryError) {
+  retryButton(t, p, retryError, budget) {
     const busy = p.status === "running" || p.status === "pending";
-    const enabled = canRetry(p.status) && !this.retrying && p.id != null;
+    const limited = limitTip(budget, Date.now());
+    const enabled = canRetry(p.status) && !this.retrying && p.id != null && !limited;
     const label = this.retrying ? "Retrying\u2026" : "Retry";
-    const tip = busy ? "The pipeline is still running" : canRetry(p.status) ? "Retry the failed jobs" : "Nothing to retry";
+    const tip = limited ?? (busy ? "The pipeline is still running" : canRetry(p.status) ? "Retry the failed jobs" : "Nothing to retry");
     return v_flex().px(16).pt(12).gap(6).flex_none().child(div().id("pl-retry").flex_none().self_start().px(12).h(26).rounded(6).border(1).border_color(t.border).flex().items_center().text_size(12.5).text_color(t.foreground).tooltip(tip).when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
       cx.stop_propagation();
       this.retry(cx);
@@ -201,21 +387,31 @@ var Pipelines = class extends View {
   message(t, text) {
     return div().px(16).py(6).text_size(12).text_color(t.dim).child(text);
   }
+  // The API budget's dim line, or the warn line while the host is paused at its limit; null when nothing is known.
+  budgetRow(t, d) {
+    const budget = budgetLine(d.budget, Date.now());
+    if (!budget) return null;
+    return div().px(16).pt(3).flex_none().text_size(11.5).text_color(budget.tone === "warn" ? WARN : t.dim).child(budget.text);
+  }
   body(t, d) {
     if (!d?.worktree || !d.repo) return [this.message(t, "Select a worktree in Git projects.")];
     const out = [];
     if (d.error || d.hint) out.push(this.warning(t, d));
     const p = d.pipeline;
+    const addBudget = () => {
+      const row = this.budgetRow(t, d);
+      if (row) out.push(row);
+    };
     if (!p) {
       if (!d.error) out.push(this.message(t, emptyText(d)));
+      addBudget();
       return out;
     }
     out.push(this.pipelineLine(t, d));
-    const stages = this.stages(t, p);
-    if (stages) out.push(stages);
-    const jobs = this.failedJobs(t, p);
+    addBudget();
+    const jobs = this.jobList(t, d);
     if (jobs) out.push(jobs);
-    out.push(this.retryButton(t, p, d.retryError));
+    out.push(this.retryButton(t, p, d.retryError, d.budget));
     return out;
   }
   render(cx) {

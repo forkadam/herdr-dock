@@ -68,6 +68,9 @@ Read ~/.config/herdr-app/AGENTS.md, then add this layout: https://github.com/for
 - **Needs `gh` logged in and set up for git** while the repo is private (`gh auth status`, then `gh auth setup-git`).
 - **One install per machine.** If a `dock-*` mod or `layouts/herdr-dock.json` already exists, the agent stops and
   asks; a clone install updates with `npm run update`.
+- **Diagram hints.** Set up for you: the install runs `mods/dock-render/herdr-hints-setup.mjs` (the two Claude Code
+  hooks described under Render), and if it didn't, Render shows "Diagram hints for Claude aren't set up" with a
+  **Set up** button; its **×** hides the row for good.
 - **Status line.** Set up for you: the install runs `mods/dock-quotas/herdr-statusline-setup.mjs`, and if it
   didn't, Quotas says "Claude: status line not set up" with a **Set up** button. See "Where the quota and context
   numbers come from".
@@ -136,6 +139,17 @@ config order (it scrolls when there are many):
   the last thing you did: selecting a repo or worktree in Git projects shows that worktree (even with no terminal
   open there, and on another machine); moving to a terminal in another folder shows that terminal's repo again.
   Herdr's own `files` and `changes` always follow the focused terminal.
+- Changes says what it follows under its title: the repo folder and branch (`detached` off a branch). Two views:
+  - **Uncommitted**: what isn't committed yet, as Herdr's panel shows. It empties when an agent commits as it goes.
+  - **Branch**: everything on this branch that isn't on the default branch yet, committed or not, plus new files,
+    each diffed against where the branch left the default branch. The line under the title adds `vs <default branch>`.
+    The default branch is the one `origin/HEAD` names (without `origin/HEAD`, local `main`, then `master`). When
+    both the local branch and `origin/<name>` exist, it compares with whichever this branch left last: so work
+    merged into local `main` but not pushed isn't shown again, and a local `main` behind `origin/main` (fetched,
+    not fast-forwarded) doesn't make teammates' work look like this branch's.
+    On the default branch itself there's nothing to compare, and the panel says so.
+
+  The view is remembered. The Commit box commits the uncommitted changes in either view.
 - Icons: Files and Changes use Herdr's own, `dock-*` mods their manifest icon, other mods `mods/<id>/icon.svg`
   when it exists, else the first letter of their name. Hover for the name.
 - Whether the panel is shown and which mod it shows are remembered per PC in Herdr's own state
@@ -183,7 +197,8 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
 - **Where things live** (per PC, never in git or the shared config):
   - `<app home>/herdr-dock/jira-work.json`: address, connection, CA file, Start-work message, extra filters, your
     own tabs (`views`), the Scrum board (`board`, its id), the brief's `highPriorities`, `briefBugs` and
-    `checkTask` (below), and the `actions` rules for Start work and Finish (below).
+    `checkTask` (below), the `actions` rules for Start work and Finish, and `projects`, the folder each Jira project's
+    tickets open in (both below).
   - `<app home>/herdr-dock/secrets/jira-work.token` and `jira-work.curlrc`: the token. The folder is made private
     (700) before the token is written, the files 600 after every write; on Windows your profile folder is private.
     The curl copy is re-made from the token file whenever they differ. **Disconnect** empties both.
@@ -265,9 +280,10 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
     future sprints (and how many of yours each active sprint holds) once an hour, or when you press refresh. The
     closed sprints are read apart: when the sprint menu first opens after each of those reads, or right away when no
     sprint is active. Requests still go one at a time, so a refresh waits for a read of them that is running.
-- **Your own tabs**: `views` in `jira-work.json`, each `{ "id", "name", "jql", "group"?, "button"? }`. The id is
-  lower-case letters, digits and dashes, starting with a letter; `"group": "type"` lists the tab's issues by issue type
-  first, then by To do / In progress / Done. A view with the id `mine` or `all` replaces that tab's name and search.
+- **Your own tabs**: `views` in `jira-work.json`, each `{ "id", "name", "jql", "group"?, "button"?, "severity"? }`. The
+  id is lower-case letters, digits and dashes, starting with a letter; `"group": "type"` lists the tab's issues by issue
+  type first, then by To do / In progress / Done (`"group": "severity"`: by severity, below). A view with the id `mine`
+  or `all` replaces that tab's name and search.
   `"button": { "label", "task" }` puts one button in that tab's header, right of the search box (never on Today):
   clicking it opens a Claude tab named after the label whose first message is the `task` (a typed `\n` is a line
   break, as in the Start-work message), then shows the terminal. It makes no Jira request. Hover it to see the
@@ -281,6 +297,41 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
     { "id": "bugs", "name": "Bugs",
       "jql": "issuetype = Bug AND assignee = currentUser() AND resolution = Unresolved ORDER BY priority DESC" }
   ]
+  ```
+
+  `"severity"` rates a tab's tickets by one of their Jira fields: `field` is the field's id (a custom field's
+  `customfield_NNNNN`, or a built-in one such as `priority`), `levels` its values worst first, each
+  `{ "values", "label", "color", "attention"? }`, and `unrated` names the rest (default "No severity"). A ticket's
+  level is the first whose `values` holds the field's value (ignoring case, as Jira does). In that tab each row and
+  board card shows its level's `label` as a small chip before the key, in the level's `color` (`red`, `orange`,
+  `yellow`, `green`, `blue`, `purple`, `gray`, or `#rrggbb`); a ticket whose field is empty, or holds a value no level
+  lists, has no chip. A view with `severity` and no `group` is grouped by severity (`"group": "severity"` says so):
+  one section per level in the order given, titled `<label> · <values>`, then the unrated tickets, each split To do /
+  In progress / Done; empty levels aren't shown. A level with `"attention": true` needs attention now: its open
+  tickets (not in Jira's Done category) are listed first, in a box titled **Needs attention now** with a red border,
+  split To do / In progress (its done ones stay in the level's section below). With none open, one quiet line says
+  "Nothing needs attention now" when that is sure (nothing typed in the search box, and every row loaded or the count
+  below at 0); with a search typed, "N need attention now (not in this search)". When the tab lists only its first
+  rows and some of those tickets are past them (with nothing typed in the search box), the box ends with "N more not
+  loaded" and Load more. While any are open, the tab's count is red, whatever is typed in its search box; hover it for
+  how many. That number takes one more count-only search with each of the tab's counts, and a failed one leaves the
+  count as it was; when Jira refuses that search (a value no option has, a wrong field id), the box's place says
+  "Couldn't check what needs attention" with Jira's reason. `"group": "type"` keeps the type sections and adds the
+  chips and the red count, without the box. A malformed block (no field, no levels, a level without values or a label,
+  an unknown colour) is skipped with a line in Settings and the tab works without it. For example:
+
+  ```json
+  { "id": "triage", "name": "Triage",
+    "jql": "project = SEC AND resolution = Unresolved ORDER BY updated DESC",
+    "severity": {
+      "field": "customfield_10001",
+      "levels": [
+        { "values": ["High"], "label": "S1", "color": "red", "attention": true },
+        { "values": ["Medium"], "label": "S2", "color": "orange" },
+        { "values": ["Low"], "label": "S3", "color": "gray" }
+      ],
+      "unrated": "Not rated yet"
+    } }
   ```
 
   The page reads the file again when it changes (within 30 seconds, no restart), and Settings shows where it is and
@@ -303,7 +354,8 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
   status pill lists the moves the workflow allows (a step that needs a Resolution asks for it; one that needs more
   names what's missing and links to Jira), Assign to me, and a one-line comment box (Enter or Send).
 - **Start work** (detail button, or ▶ on a row) opens a tab named after the issue running Claude, with a first message
-  from your template (or the message of the issue's flow: **Action rules**, below), then shows the terminal.
+  from your template (or the message of the issue's flow: **Action rules**, below), in the ticket's folder (**Where
+  Start work opens**, below), then shows the terminal.
   Placeholders: `{key} {summary} {url} {type} {status} {priority} {assignee} {description}`; type `\n` for a line
   break. For example `/init-ticket {key}` hands it to your own skill. Settings previews the message for the selected
   issue, and so does the ▶'s tooltip. **Mind `{description}`:** anyone who can edit the issue writes that text, and it becomes part of Claude's first message, so a hostile
@@ -340,15 +392,48 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
   with `/write-report`; a bug of another project starts as usual and finishes with `/close-bug`. A rule that isn't
   an object, names a key with the wrong kind of value, or gives neither `start` nor `finish` is skipped, and
   Settings says which.
+- **Where Start work opens**: in the ticket's repo. `projects` in `jira-work.json` maps a Jira project key to the
+  folder its tickets' work starts in (`~` is your home folder), for a project whose tickets all live in one repo;
+  leave out a project that spans several. For example `"projects": { "ABC": "~/code/app", "XYZ": "/srv/xyz" }`. An
+  entry that isn't a folder path is skipped, and Settings says which. A ticket opens in, in this order:
+  1. the folder **remembered** for that ticket (below);
+  2. else its project's folder from `projects`;
+  3. else the **picker**.
+
+  A remembered or mapped folder that isn't a folder on this PC (any more) opens the picker instead: nothing is
+  guessed. The tab opens in the space on this computer already working in that folder (the space's own folder is
+  it, or one of its terminals is in it or below it; the shown space first, else the first in the sidebar), and it
+  is always started in the folder itself, so it lands in the repo even when the space's own folder is your home. With
+  no such space, a new space is made on the folder, named after it. Then the terminal shows, as before. To learn your
+  home folder and which folders exist, each Start, Finish or picker runs `node` once; if that fails, every folder
+  counts as missing and the picker asks.
+  - **The picker** (over the page, titled "Start ABC-12 in…") lists the folders your spaces on this computer are
+    working in, one row each: the folder's last part, its path dimmed, and the spaces it's in (your home folder left
+    out). The project's mapped folder, when it exists, comes first. Then **Here**, the focused terminal's folder (where
+    Start work opened before), and **Other folder…**, the system's folder dialog (cancel it to come back to the
+    picker). The ticket's remembered folder is preselected; for a sub-task with none, its parent's; else the mapped
+    one; else Here. ↑ ↓ move, Enter or a click picks; Escape or a click outside closes it and starts nothing. When a
+    plain Start had a folder it couldn't use, a dim line under the title says so ("~/code/app (ABC's folder) isn't on
+    this PC", or "Couldn't check folders"). In a space on another machine, Here starts in that space, as before.
+  - **Remember for this ticket** (a box in the picker, off by default): the folder picked becomes the ticket's, and its
+    next Start work and Finish open there without asking. Remembered folders are per PC (`dock.jira.startIn`, the
+    newest 300 tickets).
+  - **Start in…**: the ▾ beside the detail's Start work (tooltip "Start in another folder…"; command `start-in`)
+    always opens the picker, whatever is remembered or mapped. It is the way to start a mapped project's ticket in
+    another repo, and to change a ticket's remembered folder: a pick with Remember ticked replaces it; without it the
+    tab opens there once and the remembered folder stays.
+  - **Finish** follows the same choice (remembered, else mapped, else the picker, titled "Finish ABC-12 in…"), with
+    its tab named `<key> finish`. There is no Finish in…: Start in… with Remember sets where Finish opens too.
 - **Refresh**: the shown tab every 2 minutes while the page shows, every 10 while hidden, and no sooner than 5
   minutes after a failure; Today's brief also every 10 minutes while another tab shows. A rejected token stops the
   polling (and clears the badge) until you press **Connect again** or **Try again**. The refresh button reconnects at
   once. A new address forgets the old site's issues.
 - **The Pages badge** is the number of the brief's unread items (Today's count): warning-coloured while a
   high-priority bug is unread, and no badge when nothing is.
-- **Keys**: `dock-jira.next|prev|close|list|board|refresh|settings|status|assign|comment|start|finish` can be bound in
-  `keys.json`, and the tabs: `dock-jira.tab-next|tab-prev`, or `dock-jira.tab-<id>` for one tab (`tab-today`,
-  `tab-mine`, `tab-all`, `tab-sec`). `list` and `board` set the shown tab's layout.
+- **Keys**: `dock-jira.next|prev|close|list|board|refresh|settings|status|assign|comment|start|start-in|finish` can be
+  bound in `keys.json` (`close` closes the Start picker first, when it is open), and the tabs:
+  `dock-jira.tab-next|tab-prev`, or `dock-jira.tab-<id>` for one tab (`tab-today`, `tab-mine`, `tab-all`,
+  `tab-sec`). `list` and `board` set the shown tab's layout.
 - **Developing without Jira**: `npm run mock:jira` starts a mock Jira at `http://127.0.0.1:8089` (token
   `mock-token`) with 40 issues, a workflow and favourite filters; changes are kept in memory. `--slow <ms>`,
   `--status 500` and `--token <other>` rehearse failures.
@@ -358,13 +443,37 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
 **Render** (`dock-render`, a right-panel mod: its rail icon is the last one) draws what your agent wrote, beside the
 terminal, so you keep Claude Code's own terminal UI:
 
-- **Answer**: the focused agent's latest reply (what came after your last message), formatted (headings, lists,
-  tables, code), with each ```` ```mermaid ```` block drawn as a diagram and each ```` ```figure ```` block as a
-  picture. It follows the agent you're looking at (the focused pane's, else the tab's first) and updates as the reply
-  arrives.
+- **Conversation**: every exchange of the focused agent's session, newest first: the turn that started it and the
+  reply, formatted (headings, lists, tables, code), with each ```` ```mermaid ```` block drawn as a diagram and each
+  ```` ```figure ```` block as a picture. Who speaks is on a coloured rail: **you** blue, **Claude** magenta, **events**
+  amber (a background task finishing, a compaction, anything else Claude Code starts a turn with). What arrives while
+  Claude works (a message you type, a notification) shows inside the reply it interrupted. The newest three exchanges
+  are open; older ones fold to a row (click to open, click a label to fold). A long turn shows 12 lines, then
+  `show all`. Alerts (`> [!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, `[!CAUTION]`) are drawn as coloured boxes.
+  It follows the agent you're looking at (the focused pane's, else the tab's first) and updates as the reply arrives.
+- **Copy buttons**, as [prismantis](https://github.com/NahumLitvin/prismantis) has them: a table's **md** (as
+  written), **art** (a boxed text table in a code fence, for Slack) and **html** (a formatted table plus
+  tab-separated text, for Jira, Confluence and email); **copy** on code (without its fences), lists (as Markdown),
+  quotes (without `>`) and alerts; **copy source** on a diagram or figure; **copy md** and **copy html** for a whole
+  reply (and for a whole file in Files), and **copy** on each stretch of prose. html copies work on macOS; elsewhere
+  those buttons are hidden.
+- **In colour**, as prismantis draws replies, in your Herdr theme's colours: headings cyan, table headers yellow on
+  a ruled grid, numbers and italics magenta, paths, inline code and bullets cyan, links blue (click to open), bold
+  bright; code coloured by language (shell and unlabelled code as prismantis colours it, other languages by
+  [Prism](https://prismjs.com) 1.30.0, MIT, bundled into the helper). The panel draws the text itself, so it can't be
+  mouse-selected: use the copy buttons, or the terminal's own text. Number and path matching, the shell colouring and
+  the code colour mapping are ported from prismantis (MIT).
+- **Code, footnotes, side by side**, as prismantis does them (MIT): code blocks of 10 lines or more get dim line
+  numbers, and one over 30 lines folds to its first 20 with **+N more lines** (**show less** folds it back; **copy**
+  still copies all of it). Footnote references (`[^1]`) become superscript marks numbered by first use, with the notes
+  at the end of the reply under a short rule. Tables, diagrams and figures that follow each other share a row when they
+  all fit the panel (tables then fit their content), and stack otherwise.
+- **A 64 KB budget**: the panel draws at most about 64 KB of Markdown at once (measured: more starts to lag). A longer
+  file in Files, or a longer reply, comes in pages ("Page 2 of 5", **Prev** / **Next**); opening an exchange that would
+  pass the budget folds older open ones. A long turn of yours shows its first 12 lines until **show all**.
 - **Diagrams**: every Mermaid diagram and figure of the session, newest first.
 - **Files**: the Markdown files under the agent's folder (plans, specs), newest first; one opens formatted, with its
-  diagrams drawn.
+  diagrams drawn and the same copy buttons.
 - Click a diagram to open it large. A diagram that doesn't parse shows its error and source.
 - **Colours**: each node, participant, class box and ER entity, and each series of a chart, takes its own colour
   from your terminal's colours (blue, cyan, green, magenta, yellow, then the accent; red is kept for errors). A node
@@ -385,8 +494,30 @@ terminal, so you keep Claude Code's own terminal UI:
   written without spaces (`A-->B`, the id rule [prismantis](https://github.com/NahumLitvin/prismantis) uses, MIT) and
   long links (`A---->B`, `A-..->B`, `A====>B`) are read; circle and cross heads (`--o`, `--x`, `o--o`) are drawn;
   invisible links (`~~~`) are laid out but not drawn; class names may hold hyphens (`classDef my-cls`). A long link is
-  drawn at the usual length.
-- **Keys**: `dock-render.answer|diagrams|files|refresh|clear`, and in Files `next|prev|open|back`.
+  drawn longer, one layer per extra character, as in Mermaid.
+- **Diagram hints**: Claude writes diagrams, figures and tables when it knows they'll be drawn. Deploy (or, for a
+  Herdr-way install, the install or Render's **Set up**) adds two hooks to `~/.claude/settings.json` (copied to `settings.json.bak-herdr-dock` first; your own hooks are kept) that run
+  `mods/dock-render/herdr-hint.mjs`: once per session (at start, after `/clear` and after compaction) a note on what
+  the panel draws and how to write a ```` ```figure ````, and on each prompt a one-line reminder (about 40 tokens).
+  They're quiet outside Herdr (none of `HC_TERMINAL_ID`, `HC_SCOPE`, `HERDR_PANE_ID`) and while
+  [prismantis](https://github.com/NahumLitvin/prismantis)'s own diagram hints are on, so you never get two notes.
+  Render checks that the hints arrive. The hook notes each prompt run in
+  `<app home>/herdr-dock/hint-runs/<session id>/<prompt id>.json` (when, and whether it sent the hint or why not;
+  notes untouched for 14 days are deleted). When the last two prompts of the Claude session Render shows reached Claude
+  without a hint (Claude Code logs each hint in the session), Claude has answered the newest, and the hook ran for it,
+  it says why: **Diagram hints aren't reaching Claude in this session** (the hook sent it) or
+  **The diagram-hint hook doesn't see Herdr in this session** (Herdr's variables didn't reach Claude, e.g. through
+  WSL, tmux or ssh), with **Why** (what to do, and details to copy for a report) and × to hide it for that session.
+  When the hook didn't run at all (hooks switched off in any of Claude Code's settings, or a session started before
+  set up) or is quiet by design (prismantis's hints on), nothing is shown. `npm run deploy -- --no-hints` leaves them
+  out. Deleting the
+  two `herdr-hint` entries from `hooks` in `~/.claude/settings.json` removes them only until the next deploy or update
+  (`npm run update` and the Dock layout dialog's Update run deploy), which adds them back. The note's wording is
+  adapted from prismantis (MIT).
+- Replies are read with `marked` (MIT), bundled into the helper. The table art, its width and wrapping, and the macOS
+  pasteboard script behind html copies are ported from [prismantis](https://github.com/NahumLitvin/prismantis) (MIT).
+- **Keys**: `dock-render.conversation|diagrams|files|refresh|clear` (`answer` still works), and in Files
+  `next|prev|open|back`.
 
 ### Where Render keeps its diagrams
 
@@ -413,13 +544,22 @@ bugs, checking layout at phone, tablet and desktop sizes, and acting on your des
 
 ### Turning it on
 
-- Set `"browser": { "enabled": true }` in your local file (`~/.config/herdr-app/herdr-dock/local.json`) or
-  `config/dock.json`, then run `npm run deploy` (a clone) or let the app recipe do it (an app install: `node
-  <app home>/mods/dock-browser/herdr-browser-setup.mjs`). Setup downloads the pinned `agent-browser` (~20 MB, checked
-  against a pinned checksum) into `<app home>/herdr-dock/browser/bin/` and, unless `chrome` points at a Chrome or
-  Chromium, Chrome for Testing (~150 MB). It writes the `dock-browser` skill to `~/.claude/skills`, `~/.codex/skills`
-  and, where it has a `skills` folder, `~/.gemini/config/skills`, so Claude Code, Codex and Antigravity know the
-  commands. `deploy --no-skills` skips the skills. Enabling adds the Browser panel to the end of the right region.
+- **In the Dock layout dialog** (Config UI says how to open it): its **Browser** section, below Updates, says what
+  turning it on downloads. Pick the Chrome to use (one found on this PC is preselected, or **Download Chrome for
+  Testing**) and click **Turn on**. It sets `browser.enabled` (and `chrome`) in this PC's local file at once, outside
+  the layout draft (unsaved layout edits stay unsaved), and opens a **Set up the browser** tab that runs the setup
+  (`npm run deploy` in a clone, `herdr-browser-setup.mjs` in an app install). The section shows it running, then
+  **On**, **Setup failed** with why (**Set up again**), or **Not available on this computer**. **Turn off** removes it
+  the same way. While it's on, **Production hosts** (below) is edited there and saved with **Save**. A local file
+  changed on disk since the dialog opened is never overwritten: you get the changed-on-disk message and nothing runs.
+- **Or by hand:** set `"browser": { "enabled": true }` in your local file
+  (`~/.config/herdr-app/herdr-dock/local.json`) or `config/dock.json`, then run `npm run deploy` (a clone) or let the
+  app recipe do it (an app install: `node <app home>/mods/dock-browser/herdr-browser-setup.mjs`). Either way, setup
+  downloads the pinned `agent-browser` (~20 MB, checked against a pinned checksum) into
+  `<app home>/herdr-dock/browser/bin/` and, unless `chrome` points at a Chrome or Chromium, Chrome for Testing
+  (~150 MB). It writes the `dock-browser` skill to `~/.claude/skills`, `~/.codex/skills` and, where it has a `skills`
+  folder, `~/.gemini/config/skills`, so Claude Code, Codex and Antigravity know the commands. `deploy --no-skills`
+  skips the skills. Enabling adds the Browser panel to the end of the right region.
 - Turning it off (`enabled: false`) removes the Browser panel, the skills and the downloaded binary. The signed-in
   profile file stays.
 - **Settings** (`browser`): `enabled` (default `false`), `chrome` (path to Chrome or Chromium; empty downloads one),
@@ -769,9 +909,14 @@ No Python is needed anywhere; everything runs on Node.
 
 ## Known limitations
 
-- macOS and Omarchy are untested. v1 was verified on Windows only.
+- Used on Windows, macOS and Omarchy (Linux); other Linux setups are untested.
 - Per-agent context is available only for local Claude agents. Other and remote agents show no number.
 - Third-party mods placed in the left panel are hidden in icons mode.
 - Drag-resizes and collapses are machine-local and are not synced. They survive restarts, config edits and mode
   changes; a config edit to a size wins for that size.
 - Layout regeneration re-applies the panel mode after a 400 ms wait, so you may see a brief flicker.
+- Render draws replies itself to colour them, so their text can't be mouse-selected: use the copy buttons, or the
+  terminal's own text.
+- Render's **html** copy buttons work on macOS only; elsewhere they're hidden (md, art and copy still work).
+- Render draws at most about 64 KB of Markdown at once: a longer file or reply comes in pages, and opening an
+  exchange past that folds older open ones.

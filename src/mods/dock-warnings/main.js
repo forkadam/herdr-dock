@@ -3,13 +3,12 @@ import { View, div } from "gpui-kit";
 import { theme, shared } from "herdr";
 import { barRow, WARN } from "../_bar.js";
 import { gitCommand } from "../_git-command.js";
-import { requestFocus } from "../_feature.js";
 import { SAMPLE_KEY, warningsFor } from "../../shared/system.js";
 
-// One running pipeline: show its worktree; several: just show Git projects.
+// One running pipeline: show its worktree; several: just show Git projects. The quota and disk warnings say all
+// there is in their text and tooltip, so they aren't buttons.
 const CLICK = {
   pipelines: (w) => (w.worktrees?.length === 1 ? gitCommand("git.show", { worktree: w.worktrees[0] }) : gitCommand("git.show")),
-  quota: () => requestFocus("dock-quotas"),
 };
 
 export default class Warnings extends View {

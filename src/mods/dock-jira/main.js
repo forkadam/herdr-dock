@@ -5,8 +5,9 @@
 // tested under src/shared/jira/; this file draws and keeps state.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, Popover, ScrollHandle } from "gpui-base";
-import { appHome, checking, exec, nextCommand, props, readTextFile, run, setShared, shared, theme, window, writeTextFile } from "herdr";
+import { appHome, checking, exec, focused, nextCommand, panes, pickFolder, props, readTextFile, run, setShared, shared, spaces, theme, window, writeTextFile } from "herdr";
 import { pageShown, showTerminal } from "../_page.js";
+import { fitHeight, textHeight } from "../../shared/fit-height.js";
 import { createClient } from "../../shared/jira/client.js";
 import {
   briefBadge, bugsSearch, changeDiff, changedItem, changedSearches, checkWork, historyPlan, isUnread, keySearches, newInSprintItem, pruneBugs,
@@ -19,13 +20,19 @@ import {
   boardProjects, dragColumns, keepMoved, stepFields, stepNeeds, dragStarted, dropPlan, dropTargets, pageState, refusedDropText, workflowStatuses, pickFilter, pollDue, previewTask, REFRESH_CAP, refreshSize, startTemplate, startWork, tabButtonWork, todayFailure, withComment,
 } from "../../shared/jira/page.js";
 import { DEFAULT_HIGH_PRIORITIES, jiraOptions, normalizeBaseUrl, prioritiesText, settingsReload, siteName, withFormOptions } from "../../shared/jira/settings.js";
+import { attentionLine, chipOf, chipWidth, severityFields, severityRow, tint } from "../../shared/jira/severity.js";
+import { folderProbe, normPath, openCommand, parseFolderProbe, pickerChoices, pickerKey, pickerReason, probePaths, remember, spaceFor, startPlace } from "../../shared/jira/start-in.js";
 import { closedNeeded, columnDrop, laneCells, pickSprint, shownSprint, sprintCacheDue, sprintColumns, sprintJql, sprintMineJql, sprintRows } from "../../shared/jira/sprint.js";
 import { clearToken, loadJira, saveSettings, saveToken, syncCurlConfig } from "../../shared/jira/store.js";
-import { countsDue, pickTab, sectionsFor, stepTab, tabFilters, tabLayout, tabList, todayCount } from "../../shared/jira/views.js";
+import {
+  attentionFailure, attentionRejected, countsDue, dropAttention, keepAttention, listSections, pickTab, stepTab, tabAttentionJql, tabFilters, tabLayout, tabList, tabReload, todayCount,
+  withAttention,
+} from "../../shared/jira/views.js";
 import { openUrlCommand } from "../../shared/platform.js";
 import { slashPath } from "../../shared/path.js";
 import { briefView, changeView } from "./brief-view.js";
 import { sprintBoard } from "./sprint-view.js";
+import { startPicker } from "./start-picker.js";
 import { tabBar } from "./tabs.js";
 
 const MOD = "dock-jira";
@@ -37,10 +44,20 @@ const LAYOUT_KEY = (id) => `dock.jira.layout.${id}`;
 // page was one list): All starts on All my issues.
 const FILTER_KEY = "dock.jira.filter.all";
 const READ_KEY = "dock.jira.read"; // the brief's read marks (brief.js): { [key]: { changed?, sprint?, bug? } }
+// The folders tickets' work starts in, picked with Remember for this ticket: { [key]: folder } (start-in.js remember:
+// normalised folders, the newest few hundred).
+const START_IN_KEY = "dock.jira.startIn";
 // Your unresolved issues, for the parents of your sub-tasks (the brief's Changed, and {mine} in Check against my work).
 const SUBTASKS_JQL = "assignee = currentUser() AND resolution = Unresolved";
 const TICK_MS = 30000;
 const DETAIL_W = 420;
+// The menus and the board search's list: each is a box with a definite height (as tall as it draws, the cap at most)
+// holding the list that scrolls in it, because a list sized only by a max-height doesn't scroll in Herdr
+// (src/shared/fit-height.js).
+const FILTER_MENU = { w: 300, maxH: 360 };
+const STATUS_MENU = { w: 260, maxH: 320 };
+const BOARD_HITS_MAX_H = 200;
+const BOARD_HITS_W = 560; // the settings form's width at most: the width a note there wraps at
 // Scroll handles made when the page starts: ScrollHandle.new() can't run while the page draws, and a tab's list can
 // first be drawn before its settings are read. Enough for a few tabs' lists, boards and board columns.
 const SCROLL_POOL = 64;
@@ -86,7 +103,12 @@ export default class Jira extends View {
     this.options = jiraOptions({});
     this.tabId = null;
     this.states = new Map();
-    this.counts = new Map(); // tab id -> { total?, problem?, loading? }
+    // tab id -> { total?, problem?, loading?, attention? }; `attention`: how many of a severity tab's tickets need
+    // attention now (countAttention), kept across its other counts until its own search answers again.
+    this.counts = new Map();
+    // tab id -> { jql, message }: the attention search Jira refused (attentionFailure), said in the tab while it asks
+    // that search (attentionRejected); one that succeeds clears it.
+    this.attentionRejects = new Map();
     // Today's sprint board (refreshToday; the tab's selection, loading and fetchedAt are in state("today")), its
     // sprint menu, the lanes folded by hand (parent key; "" is Other issues; while Herdr runs), and the column a card
     // was last dropped on there (its choice box or note shows in that column, in the card's lane).
@@ -130,6 +152,14 @@ export default class Jira extends View {
     this.dropChoice = null; // { row, status, transitions }: shown in the column dropped on
     this.dropNote = null; // { status, text }: why a drop on a dimmed column did nothing, in that column
     this.pendingStep = null; // { key, tr, field, url }: a move waiting for a value (Resolution), in the detail pane
+    // Where Start work and Finish open (openWork): the picker drawn over the page (start-picker.js) when the ticket's
+    // folder isn't known here, or for Start in…: { action: "start" | "finish", issue: { key, project, parent }, work
+    // (startWork's or finishWork's tab.new: its name and task), home (the probe's; null: unknown), rows and here
+    // (pickerChoices), selected (an index into the rows, then Here, then Other folder…), reason (pickerReason: why it
+    // asks, or null), remember (the box), choosing (Herdr's folder dialog is open over it) }. The newest Start or Finish wins (workSeq); the keys go to pickerFocus.
+    this.picker = null;
+    this.pickerFocus = cx.focus_handle();
+    this.workSeq = latestOnly();
 
     // Each tab's scroll positions (its list, its board, each board column), so switching back finds them where they
     // were: handles from the pool, given out by key as scrollers are first drawn ("<tab>/list", "<tab>/board",
@@ -178,18 +208,21 @@ export default class Jira extends View {
 
   // Commands (keys.json can bind them: "dock-jira.next"): list, board, refresh, settings, next, prev, close, the tabs
   // (tab-next, tab-prev, tab-<id>), and on the open issue: status (its status menu), assign (to me), comment (the
-  // cursor into the comment box), start (Start work), finish (Finish, when an action rule gives one).
+  // cursor into the comment box), start (Start work), start-in (Start work, always asking where: the picker), finish
+  // (Finish, when an action rule gives one). Close closes the picker first, when it is open.
   command(c, cx) {
     if (c === "status") { if (this.detail) this.openTransitions(!this.transOpen, cx); return; }
     if (c === "assign") { if (canAssignToMe(this.detail, this.me)) this.assignMe(cx); return; }
     if (c === "comment") { if (this.detail) this.commentInput.focus(); return; }
     if (c === "start") { if (this.detail) this.startWork(this.detail, cx); return; }
+    if (c === "start-in") { if (this.detail) this.startWork(this.detail, cx, true); return; }
     if (c === "finish") { if (this.detail) this.finishWork(this.detail, cx); return; }
     if (c === "tab-next" || c === "tab-prev") { this.showTab(stepTab(this.tabs(), this.tab().id, c === "tab-next" ? 1 : -1), cx); return; }
     if (c.startsWith("tab-")) { const id = c.slice(4); if (this.tabs().some((x) => x.id === id)) this.showTab(id, cx); return; }
     if (c === "list" || c === "board") setShared(LAYOUT_KEY(this.tab().id), c);
     else if (c === "refresh") cx.spawn(async (cx) => this.reload(cx));
     else if (c === "settings") this.openSettings(cx);
+    else if (c === "close" && this.picker) this.picker = null;
     else if (c === "close") { if (this.editing) { this.editing = false; this.formError = null; } else { this.selected = null; this.detail = null; } }
     else if (c === "next" || c === "prev") {
       const order = this.visibleOrder();
@@ -200,15 +233,16 @@ export default class Jira extends View {
     }
   }
 
-  // Issue keys in the order they're drawn (by section and group in the list, by column on the board; on Today by
-  // lane, then column, leaving out folded lanes).
+  // Issue keys in the order they're drawn (by section and group in the list, the attention box's first, by column on
+  // the board; on Today by lane, then column, leaving out folded lanes).
   visibleOrder() {
     if (this.tab().kind === "today") {
       const cols = this.sprint.columns;
       return sprintRows(this.sprint.rows).filter((l) => !this.collapsed.has(l.parent?.key ?? "")).flatMap((l) => laneCells(l, cols).flat()).map((r) => r.key);
     }
     const rows = this.shownRows();
-    const parts = this.layout() === "board" ? boardColumns(rows, this.statusOrder, this.boardStatuses()) : sectionsFor(rows, this.tab().group).flatMap((s) => s.parts);
+    const list = () => { const { attention, sections } = listSections(rows, this.tab()); return [...(attention ?? []), ...sections].flatMap((s) => s.parts); };
+    const parts = this.layout() === "board" ? boardColumns(rows, this.statusOrder, this.boardStatuses()) : list();
     return parts.flatMap((p) => p.rows.map((r) => r.key));
   }
 
@@ -248,6 +282,9 @@ export default class Jira extends View {
 
   // What a tab searches (before its search text): All's is the filter picked in its menu.
   source(tab) { return tab.filters ? this.filter() : tab; }
+  // What a tab searches for its tickets that need attention now (tabAttentionJql over its source, never its search
+  // text); null: nothing (no severity, or no level asks for attention).
+  attentionSearch(tab) { return tabAttentionJql(tab, this.source(tab).jql); }
 
   // Shows a tab as it was left: its search, rows, selection and open issue. Asks Jira again when it was never loaded
   // or its rows are older than a poll of the shown page.
@@ -370,8 +407,10 @@ export default class Jira extends View {
   }
 
   // The shown tab's list (its search, and its search text) and its count. The tab's newest search wins; the answer
-  // goes to the tab it was asked for, even if another is shown by then. Today is its brief and sprint board
-  // (refreshToday; `fresh`: its board's columns and sprints, and your sub-tasks' parents, read again too).
+  // goes to the tab it was asked for, even if another is shown by then. A tab with severity asks for its field too
+  // (each row's `severity`), and once its rows are drawn, how many of its tickets need attention now (countAttention).
+  // Today is its brief and sprint board (refreshToday; `fresh`: its board's columns and sprints, and your sub-tasks'
+  // parents, read again too).
   async refresh(cx, { more = false, fresh = false } = {}) {
     if (!this.connected || !this.jira) return;
     const tab = this.tab();
@@ -380,31 +419,59 @@ export default class Jira extends View {
     const seq = s.seq.next();
     const f = this.source(tab);
     const jql = withSearch(f.jql, s.query);
+    const attends = this.attentionSearch(tab) != null;
     s.loading = true;
     this.counts.set(tab.id, { ...this.counts.get(tab.id), loading: true });
     cx.notify();
     // A plain refresh asks for as many as are listed, so Load more's rows survive a poll or an action.
-    const r = await this.client(cx).search(jql, { startAt: more ? s.rows.length : 0, maxResults: more ? PAGE_SIZE : refreshSize(s.rows.length) });
+    const r = await this.client(cx).search(jql, {
+      startAt: more ? s.rows.length : 0, maxResults: more ? PAGE_SIZE : refreshSize(s.rows.length), fields: severityFields(tab.severity),
+    });
     if (!s.seq.accept(seq)) return;
     s.loading = false;
     this.lastPollAt = Date.now();
     this.pollFailed = !r.ok;
     if (!r.ok) {
       if (this.pageProblem(r.problem)) this.counts.set(tab.id, { ...this.counts.get(tab.id), loading: false });
-      else { s.listProblem = r.problem; this.counts.set(tab.id, { problem: r.problem }); }
+      else { s.listProblem = r.problem; this.counts.set(tab.id, keepAttention(this.counts.get(tab.id), { problem: r.problem }, attends)); }
       cx.notify();
       return;
     }
     const base = this.jira.settings.baseUrl;
-    const rows = (r.data?.issues ?? []).map((i) => issueRow(i, base));
+    const rows = (r.data?.issues ?? []).map((i) => severityRow(i, base, tab.severity));
     s.rows = more ? [...s.rows, ...rows] : rows;
     s.total = r.data?.total;
     s.fetchedAt = Date.now();
     s.listProblem = null;
-    this.counts.set(tab.id, { total: s.total });
+    this.counts.set(tab.id, keepAttention(this.counts.get(tab.id), { total: s.total }, attends));
     this.problem = null;
     cx.notify();
+    if (await this.countAttention(cx, tab)) return;
     await this.loadProjectStatuses(cx);
+  }
+
+  // How many of a tab's tickets need attention now (its count's `attention`, which reddens its count): one count-only
+  // search (attentionSearch), after the tab's own (refresh, refreshCounts), whatever is typed in its search box. Its
+  // answer is kept only while the tab still asks the same. A failed one leaves `attention` as it was, with no "!" for
+  // it alone (attentionFailure): a rejected or forbidden token takes the page (true then); Jira refusing the search
+  // itself is remembered for the tab, whose list says so; anything else says nothing.
+  async countAttention(cx, tab) {
+    const jql = this.attentionSearch(tab);
+    if (!jql || !this.connected || this.problem) return false;
+    const r = await this.client(cx).search(jql, { maxResults: 0 });
+    if (!r.ok) {
+      const failure = attentionFailure(r.problem.kind);
+      if (failure === "page") { this.pageProblem(r.problem); cx.notify(); return true; }
+      if (failure === "rejected") { this.attentionRejects.set(tab.id, { jql, message: r.problem.message }); cx.notify(); }
+      return false;
+    }
+    const now = this.tabs().find((x) => x.id === tab.id);
+    if (!now || this.attentionSearch(now) !== jql) return false;
+    this.attentionRejects.delete(tab.id);
+    const count = withAttention(this.counts.get(tab.id), r.data?.total);
+    if (count) this.counts.set(tab.id, count);
+    cx.notify();
+    return false;
   }
 
   // A failed search that means Jira can't be reached at all takes the whole page (true); any other (a view's bad
@@ -767,9 +834,10 @@ export default class Jira extends View {
     cx.notify();
   }
 
-  // The counts on the tabs not shown: one count-only search each, every HIDDEN_EVERY_MS (countsDue), one at a time.
-  // A failed one marks only its own tab ("!"), except a rejected or forbidden token, which takes the page
-  // (countFailure). Whether Jira can be reached at all is the shown tab's search to say.
+  // The counts on the tabs not shown: one count-only search each, every HIDDEN_EVERY_MS (countsDue), one at a time,
+  // and after one that worked, for a tab with severity, its tickets that need attention now (countAttention). A failed
+  // one marks only its own tab ("!"), except a rejected or forbidden token, which takes the page (countFailure).
+  // Whether Jira can be reached at all is the shown tab's search to say.
   async refreshCounts(cx) {
     if (!this.connected || this.problem || !this.jira) return;
     const due = countsDue(this.tabs(), this.tab().id, this.countsAt, Date.now());
@@ -779,10 +847,12 @@ export default class Jira extends View {
       if (!this.connected || this.problem) return;
       const r = await this.client(cx).search(withSearch(this.source(tab).jql, this.state(tab.id).query), { maxResults: 0 });
       if (tab.id === this.tab().id) continue; // shown meanwhile: its own search counts it
-      if (r.ok) this.counts.set(tab.id, { total: r.data?.total });
+      const attends = this.attentionSearch(tab) != null;
+      if (r.ok) this.counts.set(tab.id, keepAttention(this.counts.get(tab.id), { total: r.data?.total }, attends));
       else if (countFailure(r.problem.kind) === "page") { this.pageProblem(r.problem); cx.notify(); return; }
-      else this.counts.set(tab.id, { problem: r.problem });
+      else this.counts.set(tab.id, keepAttention(this.counts.get(tab.id), { problem: r.problem }, attends));
       cx.notify();
+      if (r.ok && (await this.countAttention(cx, tab))) return;
     }
   }
 
@@ -826,8 +896,9 @@ export default class Jira extends View {
 
   // Reads the settings file again (cheap) and, when its text changed, acts on it (settingsReload). Text that doesn't
   // parse keeps the settings and tabs in use, with the problem in the form. Another address starts over, as Save does
-  // for one. Otherwise it loads and rebuilds the tabs: a tab whose search changed starts over, every tab is counted
-  // again, and the shown one (maybe another now: its view may have gone) is loaded if it never was.
+  // for one. Otherwise it loads and rebuilds the tabs: a tab whose search changed starts over, one whose severity alone
+  // changed is searched again (tabReload, researchTab), every tab is counted again, and the shown one (maybe another
+  // now: its view may have gone) is loaded if it never was or is to be searched again.
   async reloadSettings(cx) {
     const path = this.jira?.paths.settingsPath;
     if (!path) return;
@@ -853,17 +924,33 @@ export default class Jira extends View {
       if (this.jira.settings.baseUrl && this.jira.token) await this.connect(cx);
       return;
     }
-    const searches = new Map(this.tabs().map((x) => [x.id, x.jql]));
+    const was = new Map(this.tabs().map((x) => [x.id, x]));
     const before = this.selected;
     const query = this.shown().query;
     await this.load();
-    for (const x of this.tabs()) if (searches.get(x.id) !== x.jql) { this.states.delete(x.id); this.counts.delete(x.id); this.scrollTop(x.id); }
+    for (const x of this.tabs()) {
+      const plan = tabReload(was.get(x.id), x);
+      if (plan === "restart") { this.states.delete(x.id); this.counts.delete(x.id); this.scrollTop(x.id); }
+      else if (plan === "research") this.researchTab(x.id);
+    }
     this.countsAt = undefined;
     if (this.selected !== before) this.followSelection(cx);
     if (this.shown().query !== query) this.searchInput.set_value(this.shown().query);
     cx.notify();
     const s = this.shown();
     if (!s.fetchedAt && !s.loading) await this.refresh(cx);
+  }
+
+  // A tab whose severity changed in the settings (its search didn't): its rows are searched again, its search text,
+  // open issue and the rows it asks for kept. A search of it still running is dropped (its rows would lack the field)
+  // and it reads "Loading…" until the new rows come, rather than rows without their levels: the shown tab at once
+  // (reloadSettings), another when next shown (showTab: never fetched). Its count keeps its number, not its attention
+  // number, which its next count asks again (the shown tab's refresh; another's next round, due at once).
+  researchTab(id) {
+    const s = this.states.get(id);
+    if (s) { s.seq.next(); s.loading = false; s.fetchedAt = null; }
+    const count = dropAttention(this.counts.get(id));
+    if (count) this.counts.set(id, count);
   }
 
   // Opens an issue in the detail (from the brief, the board, a list or a key). Opening it reads its New-in-sprint and
@@ -1061,32 +1148,163 @@ export default class Jira extends View {
   }
 
   // Start work: a Claude tab named after the issue, with the message of its flow (the `start` of the first action rule
-  // that matches it, else the settings' Start-work message); then the terminal comes to the front. From a list row, a
-  // template that uses {description} first fetches the full issue (rows don't carry it).
-  startWork(issue, cx) {
+  // that matches it, else the settings' Start-work message), in the ticket's folder (openWork); then the terminal
+  // comes to the front. From a list row, a template that uses {description} first fetches the full issue (rows don't
+  // carry it). `ask`: Start in…, the picker whatever is remembered or mapped.
+  startWork(issue, cx, ask = false) {
     const template = startTemplate(this.options.actions, issue, this.jira?.settings.startTask);
     if (issue && !("description" in issue) && needsDetail(template)) {
-      if (this.detail?.key === issue.key) { this.startWork(this.detail, cx); return; }
+      if (this.detail?.key === issue.key) { this.startWork(this.detail, cx, ask); return; }
       cx.spawn(async (cx) => {
         const r = await this.client(cx).issue(issue.key);
-        if (r.ok) this.startWork(issueDetail(r.data, this.jira.settings.baseUrl), cx);
+        if (r.ok) this.startWork(issueDetail(r.data, this.jira.settings.baseUrl), cx, ask);
         else { this.actionMsg = { ok: false, message: `Couldn't start ${issue.key}: ${r.problem.message}` }; cx.notify(); }
       });
       return;
     }
     const c = startWork(issue, template);
     if (!c) return;
-    try { run(c.command, c.args); } catch (e) { this.actionMsg = { ok: false, message: `Couldn't open the tab: ${e?.message ?? e}` }; return; }
-    showTerminal();
+    this.openWork("start", issue, c, cx, ask);
   }
 
   // Finish: a Claude tab named "<key> finish" with the `finish` message of the issue's flow (the detail has the
-  // description already); then the terminal. Nothing in Jira changes: the skill it names does that, step by step.
+  // description already), in the ticket's folder as Start work's (openWork; no Finish in…); then the terminal.
+  // Nothing in Jira changes: the skill it names does that, step by step.
   finishWork(issue, cx) {
     const c = finishWork(issue, this.options.actions);
     if (!c) return;
+    this.openWork("finish", issue, c, cx, false);
+  }
+
+  // Where a Start or Finish tab (`c`, startWork's or finishWork's tab.new) opens (start-in.js): the folder remembered
+  // for the ticket, else its project's folder in the settings' `projects`, when it is a folder on this PC, as a new tab
+  // in the space already working there (else a new space on it); else, and always with `ask`, the picker. One node
+  // run learns the home folder and which of those folders exist; one that fails finds none (the picker asks, and says
+  // so). Anything that throws on the way is said in the detail pane rather than nothing happening.
+  openWork(action, issue, c, cx, ask) {
+    const target = { key: issue.key, project: issue.project ?? null, parent: issue.parent ?? null };
+    const seq = this.workSeq.next();
+    cx.spawn(async (cx) => {
+      try {
+        const remembered = this.rememberedFolders();
+        const projects = this.options.projects;
+        const probe = await this.probeFolders(probePaths(target, { remembered, projects }));
+        if (!this.workSeq.accept(seq)) return;
+        const live = { spaces: spaces(), panes: panes() };
+        const f = focused();
+        const shownSpace = f?.space ?? null;
+        const place = ask ? null : startPlace(target, { remembered, projects, probe, ...live, shownSpace });
+        if (place) {
+          this.picker = null;
+          this.launch(openCommand({ folder: place.folder, space: place.space, name: c.args.name, task: c.args.task }), cx);
+          return;
+        }
+        const { rows, selected, here } = pickerChoices(target, { remembered, projects, probe, ...live, here: f?.cwd ?? null, shownSpace });
+        const reason = pickerReason(target, { remembered, projects, probe, ask });
+        this.picker = { action, issue: target, work: c, home: probe?.home ?? null, rows, here, selected, reason, remember: false, choosing: false };
+        this.focusPicker();
+        cx.notify();
+      } catch (e) {
+        this.actionMsg = { ok: false, message: `Couldn't ${action} ${issue.key}: ${e?.message ?? e}` };
+        cx.notify();
+      }
+    });
+  }
+
+  rememberedFolders() {
+    const m = shared(START_IN_KEY);
+    return m && typeof m === "object" && !Array.isArray(m) ? m : {};
+  }
+
+  // The probe's answer (start-in.js folderProbe: { home, exists(path) }), or null when node couldn't run or answered
+  // something else.
+  async probeFolders(paths) {
+    const { command, args } = folderProbe(paths);
+    try {
+      const r = await exec(command, args, { timeout: 5000 });
+      return r.code === 0 ? parseFolderProbe(r.stdout ?? "", paths) : null;
+    } catch (e) {
+      console.log(`dock-jira: the folder check failed: ${e?.message ?? e}`);
+      return null;
+    }
+  }
+
+  // Runs a tab.new or space.new, then shows the terminal; a refusal is said in the detail pane.
+  launch(c, cx) {
     try { run(c.command, c.args); } catch (e) { this.actionMsg = { ok: false, message: `Couldn't open the tab: ${e?.message ?? e}` }; cx.notify(); return; }
     showTerminal();
+  }
+
+  // ---- the picker (start-picker.js draws it) ----
+
+  // An entry picked: a row's folder, Here (the focused terminal's folder) or Other folder… (Herdr's folder dialog).
+  pickEntry(i, cx) {
+    const p = this.picker;
+    if (!p || p.choosing) return;
+    if (i < p.rows.length) this.startIn(p.rows[i].folder, cx);
+    else if (i === p.rows.length) this.startIn(p.here?.folder ?? null, cx);
+    else this.otherFolder(cx);
+  }
+
+  // Opens the picker's tab in `folder` (a new tab in the space working there, else a new space on it), and with
+  // Remember ticked keeps the folder as the ticket's (replacing one remembered before). Without Remember, the ticket's
+  // remembered folder stays. `folder` null: Here with no folder on this PC (Herdr names none, or the focused terminal is
+  // on another machine); the tab opens as before Start had folders (where the focused terminal is, in its space), and
+  // there is nothing to remember.
+  startIn(folder, cx) {
+    const p = this.picker;
+    if (!p) return;
+    this.picker = null;
+    if (p.remember && folder) setShared(START_IN_KEY, remember(this.rememberedFolders(), p.issue.key, folder));
+    const space = folder && spaceFor(folder, { spaces: spaces(), panes: panes(), shownSpace: focused()?.space ?? null, home: p.home });
+    this.launch(folder ? openCommand({ folder, space, name: p.work.args.name, task: p.work.args.task }) : p.work, cx);
+  }
+
+  // Other folder…: Herdr's folder dialog over the picker; cancelled, back to the picker with nothing started.
+  otherFolder(cx) {
+    const p = this.picker;
+    if (!p || p.choosing) return;
+    p.choosing = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let folder = null;
+      try { folder = await pickFolder({ prompt: p.action === "finish" ? "Finish here" : "Start here" }); } catch (e) { console.log(`dock-jira: the folder dialog failed: ${e?.message ?? e}`); }
+      if (this.picker !== p) return;
+      p.choosing = false;
+      if (folder) { this.startIn(normPath(folder, p.home), cx); return; }
+      this.focusPicker();
+      cx.notify();
+    });
+  }
+
+  // The keys go to the picker (arrows, Enter, Escape). Without the keyboard it still works by pointer, so a refusal
+  // is only logged.
+  focusPicker() {
+    try { this.pickerFocus.focus(); } catch (e) { console.log(`dock-jira: the picker couldn't take the keyboard: ${e?.message ?? e}`); }
+  }
+
+  pickerKeyDown(e, cx) {
+    const p = this.picker;
+    if (!p) return;
+    const k = pickerKey(e.key, p.selected, p.rows.length + 2);
+    if (!k) return;
+    cx.stop_propagation();
+    if (p.choosing) return;
+    if ("pick" in k) { this.pickEntry(k.pick, cx); return; }
+    if (k.close) this.picker = null;
+    else p.selected = k.selected;
+    cx.notify();
+  }
+
+  toggleRemember(cx) {
+    if (!this.picker) return;
+    this.picker.remember = !this.picker.remember;
+    cx.notify();
+  }
+
+  closePicker(cx) {
+    this.picker = null;
+    cx.notify();
   }
 
   // A tab's button (a view's `button` setting): a Claude tab named after its label, with its task as the first message,
@@ -1202,7 +1420,7 @@ export default class Jira extends View {
   clearView() {
     const { rows: _r, total: _t, fetchedAt: _f, listProblem: _p, ...view } = JSON.parse(JSON.stringify(CLEARED_VIEW));
     Object.assign(this, view, {
-      states: new Map(), counts: new Map(), countsAt: undefined, projectStatuses: new Map(), sprint: blankSprint(this.options.board),
+      states: new Map(), counts: new Map(), attentionRejects: new Map(), countsAt: undefined, projectStatuses: new Map(), sprint: blankSprint(this.options.board),
       brief: blankBrief(), briefTried: undefined, subtasks: blankSubtasks(), histories: new Map(), change: null, recent: null,
     });
     for (const h of this.scrolls.values()) h?.scroll_to_item(0);
@@ -1280,17 +1498,23 @@ export default class Jira extends View {
     const c = this.boardChoice;
     const hits = this.boardHits;
     const note = (text, color = t.dim) => div().px(8).py(6).text_size(11.5).text_color(color).child(text);
-    const hit = (b) => h_flex().id(`jira-board-hit-${b.id}`).h(28).px(8).gap(8).items_center().rounded(6).cursor_pointer()
+    const hit = (b) => h_flex().id(`jira-board-hit-${b.id}`).h(28).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer()
       .hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.pickBoard(b, cx))
       .child(div().flex_1().min_w(0).truncate().child(b.name ?? `Board ${b.id}`))
       .child(div().flex_none().text_size(11).text_color(t.dim).child(`#${b.id}`));
-    const found = hits === "loading" ? [note("Searching…")]
-      : hits?.problem ? [note(`${hits.problem.message} ${hits.problem.hint ?? ""}`.trim(), t.blocked)]
-        : Array.isArray(hits) ? (hits.length ? hits.map(hit) : [note("No scrum board has that in its name.")]) : [];
+    // A line instead of the boards (searching, a problem, none), else the boards.
+    const said = hits === "loading" ? { text: "Searching…" }
+      : hits?.problem ? { text: `${hits.problem.message} ${hits.problem.hint ?? ""}`.trim(), color: t.blocked }
+        : Array.isArray(hits) && !hits.length ? { text: "No scrum board has that in its name." } : null;
+    const found = said ? [note(said.text, said.color)] : Array.isArray(hits) ? hits.map(hit) : [];
+    // Boards are 28 with 1 between; the box's padding 4 and border 1 all round; a line is px 8, py 6 (11.5px, wrapping).
+    const height = fitHeight({ rows: said ? 0 : found.length, rowH: 28, gap: 1, pad: 10, max: BOARD_HITS_MAX_H,
+      extra: said ? textHeight(said.text, { width: BOARD_HITS_W - 2 - 8 - 16, size: 11.5 }) + 12 : 0 });
     return v_flex().gap(5)
       .child(this.field(t, c ? `Scrum board: ${c.name ?? `#${c.id}`}` : "Scrum board: none", this.boardInput, null))
-      .when(found.length > 0, (el) => el.child(v_flex().id("jira-board-hits").max_h(200).overflow_y_scrollbar().p(4).gap(1).rounded(8)
-        .border_1().border_color(t.border).bg(t.background).text_size(12.5).text_color(t.foreground).children(found)))
+      .when(found.length > 0, (el) => el.child(v_flex().flex_none().h(height).min_h(0).rounded(8)
+        .border_1().border_color(t.border).bg(t.background).text_size(12.5).text_color(t.foreground)
+        .child(v_flex().id("jira-board-hits").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(found))))
       .child(h_flex().gap(8).items_center()
         .child(div().flex_1().text_size(11).text_color(t.dim).child("With a board, the Today tab shows its current sprint in its own columns under the brief. Type part of its name, then pick it."))
         .when(Boolean(c), (el) => el.child(this.button(t, "jira-board-none", "No board", (cx) => { this.boardChoice = null; cx.notify(); }))));
@@ -1340,19 +1564,21 @@ export default class Jira extends View {
     const filters = this.filters();
     const view = this.layout();
     const host = (() => { try { return new URL(this.jira.settings.baseUrl).host; } catch { return ""; } })();
-    const item = (x) => h_flex().id(`jira-filter-${x.id}`).h(28).px(8).gap(8).items_center().rounded(6).cursor_pointer()
+    const item = (x) => h_flex().id(`jira-filter-${x.id}`).h(28).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer()
       .bg(x.id === f.id ? t.selected : t.popover).hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => { this.filterOpen = false; setShared(FILTER_KEY, x.id); list.moved = new Map(); this.selected = null; this.detail = null; cx.spawn(async (cx) => this.refresh(cx)); })
       .child(div().flex_1().min_w(0).truncate().child(x.name))
       .child(div().flex_none().text_size(11).text_color(t.dim).child(x.source === "favourite" ? "Jira" : x.source === "own" ? "mine" : ""));
-    // The filter menu, on the tab that has one (All).
+    // The filter menu, on the tab that has one (All): rows 28 with 1 between, the padding 4 and the border 1 all round.
+    const filterHeight = fitHeight({ rows: filters.length, rowH: 28, gap: 1, pad: 10, max: FILTER_MENU.maxH });
     const picker = tab.filters && Popover.new("jira-filter").open(this.filterOpen)
       .on_open_change((open, cx) => { this.filterOpen = open; cx.notify(); })
       .trigger(h_flex().id("jira-filter-trigger").h(28).px(10).gap(6).items_center().rounded(7).border_1().border_color(t.border)
         .cursor_pointer().hover((s) => s.bg(t.hover)).text_size(12.5)
         .child(div().max_w(220).truncate().child(f.name)).child(svg("mods/workspace-chrome/chevron-down.svg").size(12).text_color(t.dim)))
-      .content(v_flex().id("jira-filter-list").w(300).max_h(360).overflow_y_scrollbar().p(4).gap(1).rounded(8).bg(t.popover)
-        .border_1().border_color(t.border).text_size(12.5).text_color(t.foreground).children(filters.map(item)));
+      .content(v_flex().flex_none().w(FILTER_MENU.w).h(filterHeight).min_h(0).rounded(8).bg(t.popover)
+        .border_1().border_color(t.border).text_size(12.5).text_color(t.foreground)
+        .child(v_flex().id("jira-filter-list").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(filters.map(item))));
     const seg = (value, label) => h_flex().id(`jira-view-${value}`).h(24).px(9).items_center().rounded(5).text_size(12).cursor_pointer()
       .on_click(() => setShared(LAYOUT_KEY(tab.id), value))
       .when(view === value, (el) => el.bg(t.raised ?? t.selected).text_color(t.foreground))
@@ -1379,14 +1605,25 @@ export default class Jira extends View {
     return div().flex_none().size(8).rounded(2).bg(TYPE_COLOR(t, r.type)).tooltip(r.type ?? "issue");
   }
 
-  // `keyW`: the key column's width, one for the whole list (keyColumnWidth over the shown rows).
-  row(t, r, i, keyW) {
+  // A row's or a card's severity chip, in a tab with `severity`: its level's label on the level's colour (chipOf);
+  // null for an unrated row.
+  chip(t, r, severity) {
+    const c = chipOf(r.severity, severity, t);
+    return c && div().flex_none().h(16).px(5).flex().items_center().rounded(4).bg(c.bg).text_size(10.5).font_semibold().text_color(c.ink).child(c.label);
+  }
+
+  // `keyW`: the key column's width, one for the whole list (keyColumnWidth over the shown rows). `chips`: in a tab with
+  // severity, { severity, width }: the row's chip before its key, in a column of that width for the whole list (empty
+  // for an unrated row), so the keys line up.
+  row(t, r, i, keyW, chips = null) {
     const on = this.selected === r.key;
     const hot = r.priority === "Highest" || r.priority === "High";
+    const chip = chips && this.chip(t, r, chips.severity);
     return h_flex().id(`jira-row-${r.key}`).h(34).px(16).gap(10).flex_none().items_center().cursor_pointer()
       .bg(on ? t.selected : t.background).hover((s) => s.bg(t.hover))
       .on_click((_e, cx) => this.select(r.key, cx))
       .child(this.typeMark(t, r))
+      .when(Boolean(chips), (el) => el.child(h_flex().w(chips.width).flex_none().overflow_hidden().items_center().children(chip ? [chip] : [])))
       .child(div().w(keyW).flex_none().truncate().text_size(12).text_color(t.dim).child(r.key))
       .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(r.summary))
       .child(div().w(70).flex_none().truncate().text_size(11.5).text_color(hot ? WARN : t.dim).child(r.priority ?? ""))
@@ -1399,25 +1636,29 @@ export default class Jira extends View {
         .child(svg("mods/dock-jira/play.svg").size(11)));
   }
 
-  more(t) {
+  // `id`: the button's (the list's own, or the attention box's).
+  more(t, id = "jira-more") {
     const s = this.shown();
     if (!Number.isFinite(s.total) || s.rows.length >= s.total) return null;
-    return h_flex().px(16).py(10).child(this.button(t, "jira-more", `Load more (${s.total - s.rows.length} left)`,
+    return h_flex().px(16).py(10).child(this.button(t, id, `Load more (${s.total - s.rows.length} left)`,
       (cx) => cx.spawn(async (cx) => this.refresh(cx, { more: true })), { enabled: !s.loading }));
   }
 
-  // The tab's rows by To do / In progress / Done; a view grouped by "type" first splits them by issue type.
+  // The tab's rows by To do / In progress / Done; a view grouped by "type" first splits them by issue type, one grouped
+  // by "severity" by level, under the box of those that need attention now (attentionBox). In a tab with severity
+  // each row carries its level's chip.
   listView(t) {
     const tab = this.tab();
     const rows = this.shownRows();
-    const sections = sectionsFor(rows, tab.group);
+    const { attention, sections } = listSections(rows, tab);
     const keyW = keyColumnWidth(rows.map((r) => r.key));
+    const chips = tab.severity ? { severity: tab.severity, width: chipWidth(tab.severity) } : null;
     const more = this.more(t);
     const group = (g) => [
       h_flex().h(30).px(16).pt(8).gap(6).flex_none().items_center()
         .child(div().text_size(11.5).font_medium().text_color(t.muted).child(g.title))
         .child(div().text_size(11.5).text_color(t.dim).child(String(g.rows.length))),
-      ...g.rows.map((r, i) => this.row(t, r, i, keyW)),
+      ...g.rows.map((r, i) => this.row(t, r, i, keyW, chips)),
     ];
     const section = (sec) => [
       ...(sec.title ? [h_flex().h(38).px(16).pt(14).gap(6).flex_none().items_center()
@@ -1425,16 +1666,55 @@ export default class Jira extends View {
         .child(div().text_size(12).text_color(t.dim).child(String(sec.parts.reduce((n, g) => n + g.rows.length, 0))))] : []),
       ...sec.parts.flatMap(group),
     ];
+    const box = attention && this.attentionBox(t, tab, attention, group);
     const scroll = this.scroll(`${tab.id}/list`);
     return v_flex().id(`jira-list-${tab.id}`).flex_1().min_w(0).min_h(0).overflow_y_scrollbar().pb(16)
       .when(Boolean(scroll), (el) => el.track_scroll(scroll))
+      .when(Boolean(box), (el) => el.child(box))
       .children(sections.flatMap(section))
       .when(Boolean(more), (el) => el.child(more));
   }
 
-  card(t, r) {
+  // Above a severity tab's sections: its open tickets at an attention level (`attention`, severitySections'), by level,
+  // in a box with a red title and a red-tinted border, each level split To do / In progress (`group` draws a part, as
+  // the list does), and one line of attentionLine's: at the box's end when it has rows or some aren't loaded (with
+  // Load more), else alone in its place; null when there's nothing to draw.
+  attentionBox(t, tab, attention, group) {
+    const s = this.state(tab.id);
+    const line = attentionLine(attention, {
+      counted: this.counts.get(tab.id)?.attention, rejected: attentionRejected(this.attentionRejects.get(tab.id), this.attentionSearch(tab)),
+      left: s.total - s.rows.length, query: s.query,
+    });
+    // One line; Jira's reason for a refused search can run long: cut, and whole on hover.
+    const say = (l) => div().text_size(12).text_color(l.kind === "rejected" ? WARN : t.dim).truncate()
+      .when(l.kind === "rejected", (el) => el.tooltip(l.text)).child(l.text);
+    if (!attention.length && line?.kind !== "more") return line ? say(line).px(16).pt(12).pb(2).flex_none() : null;
+    const size = (sec) => sec.parts.reduce((n, g) => n + g.rows.length, 0);
+    const level = (sec) => [
+      h_flex().h(30).px(16).pt(8).gap(6).flex_none().items_center()
+        .child(div().text_size(12.5).font_semibold().text_color(t.foreground).child(sec.title))
+        .child(div().text_size(11.5).text_color(t.dim).child(String(size(sec)))),
+      ...sec.parts.flatMap(group),
+    ];
+    const shown = attention.reduce((n, sec) => n + size(sec), 0);
+    const more = line?.kind === "more" ? this.more(t, "jira-more-attention") : null;
+    return v_flex().id("jira-attention").flex_none().mx(10).mt(12).mb(2).pb(6).rounded(10).overflow_hidden()
+      .border_1().border_color(tint(t.blocked, 0.55))
+      .child(h_flex().h(36).px(16).pt(6).gap(6).flex_none().items_center()
+        .child(div().text_size(13).font_semibold().text_color(t.blocked).child("Needs attention now"))
+        .when(shown > 0, (el) => el.child(div().text_size(12).text_color(t.dim).child(String(shown)))))
+      .children(attention.flatMap(level))
+      .when(line?.kind === "more", (el) => el.child(h_flex().flex_none().pl(16).items_center()
+        .child(div().text_size(12).text_color(t.muted).child(line.text))
+        .when(Boolean(more), (x) => x.child(more))))
+      .when(line?.kind === "rejected", (el) => el.child(say(line).px(16).pt(8).pb(2).flex_none()));
+  }
+
+  // `severity`: the shown tab's, for the card's chip (null on Today's sprint board: no chips there).
+  card(t, r, severity = null) {
     const on = this.selected === r.key;
     const dragged = this.drag?.row.key === r.key;
+    const chip = severity && this.chip(t, r, severity);
     return v_flex().id(`jira-card-${r.key}`).p(10).gap(6).flex_none().rounded(8).cursor_pointer()
       .bg(on ? t.selected : (t.surface ?? t.chrome)).border_1().border_color(on ? t.accent : t.border).hover((s) => s.bg(t.hover))
       .when(dragged, (el) => el.opacity(0.35))
@@ -1443,6 +1723,7 @@ export default class Jira extends View {
       .child(div().text_size(12.8).text_color(t.foreground).child(r.summary))
       .child(h_flex().gap(6).items_center()
         .child(this.typeMark(t, r))
+        .when(Boolean(chip), (el) => el.child(chip))
         .child(div().text_size(11.5).text_color(t.dim).child(r.key))
         .when(Boolean(r.priority), (el) => el.child(div().text_size(11).text_color(r.priority === "Highest" || r.priority === "High" ? WARN : t.dim).child(r.priority)))
         .child(div().flex_1())
@@ -1455,6 +1736,7 @@ export default class Jira extends View {
     const cols = d ? dragColumns(base, d.targets, Array.isArray(d.transitions) ? d.transitions : [], this.statusOrder) : base;
     const more = this.more(t);
     const tabId = this.tab().id;
+    const severity = this.tab().severity;
     const board = this.scroll(`${tabId}/board`);
     const column = (c, i) => {
       const own = d && c.status === d.row.status;
@@ -1478,7 +1760,7 @@ export default class Jira extends View {
           .when(Boolean(cards), (el) => el.track_scroll(cards))
           .when(this.dropChoice?.status === c.status && !d, (el) => el.child(this.choiceBox(t)))
           .when(this.dropNote?.status === c.status && !d, (el) => el.child(this.noteBox(t)))
-          .children(c.rows.map((r) => this.card(t, r))));
+          .children(c.rows.map((r) => this.card(t, r, severity))));
     };
     return v_flex().id("jira-board-wrap").relative().flex_1().min_w(0).min_h(0)
       .on_mouse_move((e, cx) => this.pointerMoved(e, cx))
@@ -1555,7 +1837,12 @@ export default class Jira extends View {
           .when(canAssignToMe(d, this.me), (el) => el.child(this.button(t, "jira-assign", this.actionBusy === "assign" ? "Assigning…" : "Assign to me",
             (cx) => this.assignMe(cx), { enabled: !this.actionBusy })))
           .child(div().flex_1())
-          .child(this.button(t, "jira-start", "Start work", (cx) => this.startWork(d, cx), { primary: true, tip: `Opens a Claude tab with:\n${startWork(d, startTemplate(this.options.actions, d, this.jira?.settings.startTask))?.args.task ?? ""}` }))
+          // Start work, and beside it ▾ Start in… (the picker, whatever is remembered or mapped).
+          .child(h_flex().gap(1).items_center()
+            .child(this.button(t, "jira-start", "Start work", (cx) => this.startWork(d, cx), { primary: true, tip: `Opens a Claude tab with:\n${startWork(d, startTemplate(this.options.actions, d, this.jira?.settings.startTask))?.args.task ?? ""}` }).rounded_r(0))
+            .child(h_flex().id("jira-start-in").h(28).w(22).flex_none().items_center().justify_center().rounded_r(7).bg(t.solid).text_color(t.solid_foreground)
+              .cursor_pointer().hover((s) => s.opacity(0.9)).tooltip("Start in another folder…").on_click((_e, cx) => this.startWork(d, cx, true))
+              .child(svg("mods/workspace-chrome/chevron-down.svg").size(12))))
           .when(Boolean(finish), (el) => el.child(this.button(t, "jira-finish", "Finish", (cx) => this.finishWork(d, cx), { tip: `Opens a Claude tab named ${d.key} finish with:\n${finish.args.task}` })))
           .child(this.button(t, "jira-open", "Open in browser", () => this.openUrl(d.url))))
         .when(this.pendingStep?.key === d.key, (el) => el.child(this.stepBox(t)))
@@ -1596,21 +1883,25 @@ export default class Jira extends View {
       .hover((st) => st.opacity(0.85)).tooltip("Change status")
       .child(d.status ?? "").child(svg("mods/workspace-chrome/chevron-down.svg").size(11));
     const list = this.transitions;
-    const rows = list === "loading" || list === null
-      ? [div().p(8).text_color(t.dim).child("Asking Jira…")]
-      : list.problem
-        ? [div().p(8).text_color(t.blocked).child(`${list.problem.message} ${list.problem.hint}`)]
-        : !list.length
-          ? [div().p(8).text_color(t.dim).child("No moves from this status.")]
-          : list.map((tr) => h_flex().id(`jira-tr-${tr.id}`).h(30).px(8).gap(8).items_center().rounded(6).cursor_pointer()
-            .hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.doTransition(tr, cx))
-            .child(div().flex_1().min_w(0).truncate().child(tr.name))
-            .when(Boolean(tr.to?.name) && tr.to.name !== tr.name, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(`→ ${tr.to.name}`))));
+    // A line instead of the moves (loading, a problem, none), else the moves.
+    const said = list === "loading" || list === null ? { text: "Asking Jira…", color: t.dim }
+      : list.problem ? { text: `${list.problem.message} ${list.problem.hint}`, color: t.blocked }
+        : !list.length ? { text: "No moves from this status.", color: t.dim } : null;
+    const rows = said
+      ? [div().p(8).text_color(said.color).child(said.text)]
+      : list.map((tr) => h_flex().id(`jira-tr-${tr.id}`).h(30).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer()
+        .hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.doTransition(tr, cx))
+        .child(div().flex_1().min_w(0).truncate().child(tr.name))
+        .when(Boolean(tr.to?.name) && tr.to.name !== tr.name, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(`→ ${tr.to.name}`))));
+    // Moves are 30 with 1 between; the box's padding 4 and border 1 all round; a line is p 8 (12.5px, wrapping).
+    const height = fitHeight({ rows: said ? 0 : list.length, rowH: 30, gap: 1, pad: 10, max: STATUS_MENU.maxH,
+      extra: said ? textHeight(said.text, { width: STATUS_MENU.w - 2 - 8 - 16, size: 12.5 }) + 16 : 0 });
     return Popover.new("jira-status-menu").open(this.transOpen)
       .on_open_change((open, cx) => this.openTransitions(open, cx))
       .trigger(pill)
-      .content(v_flex().id("jira-tr-list").w(260).max_h(320).overflow_y_scrollbar().p(4).gap(1).rounded(8).bg(t.popover)
-        .border_1().border_color(t.border).text_size(12.5).text_color(t.foreground).children(rows));
+      .content(v_flex().flex_none().w(STATUS_MENU.w).h(height).min_h(0).rounded(8).bg(t.popover)
+        .border_1().border_color(t.border).text_size(12.5).text_color(t.foreground)
+        .child(v_flex().id("jira-tr-list").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(rows)));
   }
 
   // A move from the status menu waiting for its one required value (a Resolution): Jira's choices as buttons.
@@ -1637,7 +1928,7 @@ export default class Jira extends View {
     const t = theme();
     const state = checking() || !this.jira ? "setup"
       : pageState({ settings: this.jira.settings, token: this.jira.token, editing: this.editing, connected: this.connected, problem: this.problem, checking: this.checkingNow });
-    const root = v_flex().id("dock-jira").size_full().min_h(0).bg(t.background).text_color(t.foreground)
+    const root = v_flex().id("dock-jira").relative().size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .on_mouse_up("left", (_e, cx) => this.dragEnded(cx));
     if (state === "setup" || state === "settings") return root.child(this.settingsForm(t, state === "setup"));
     if (state === "problem") return root.child(this.problemView(t));
@@ -1660,6 +1951,8 @@ export default class Jira extends View {
     return root.child(this.header(t))
       .child(tabBar(this, t))
       // A plain flex row (h_flex centers vertically): the list, board and detail fill the height.
-      .child(div().flex().flex_row().flex_1().min_h(0).child(body).when(Boolean(this.selected), (el) => el.child(this.detailView(t))));
+      .child(div().flex().flex_row().flex_1().min_h(0).child(body).when(Boolean(this.selected), (el) => el.child(this.detailView(t))))
+      // Where Start work or Finish opens, when the ticket's folder isn't known here (or Start in…): over the page.
+      .when(Boolean(this.picker), (el) => el.child(startPicker(this, t)));
   }
 }

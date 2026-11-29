@@ -1,12 +1,12 @@
 // src/mods/dock-spaces/main.js
-import { View, div as div2, svg as svg2 } from "gpui-kit";
+import { View, div as div3, svg as svg3 } from "gpui-kit";
 import { v_flex as v_flex2, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared as shared2, setShared as setShared3, watchFolder, window, layout, props } from "herdr";
+import { spaces, machines, panes, agents, run, openOverlay, exec, hc, theme, shared as shared3, setShared as setShared3, watchFolder, window, layout, props, readTextFile, home, checking } from "herdr";
 
 // src/mods/_feature.js
 import { div, svg } from "gpui-kit";
 import { v_flex } from "gpui-base";
-import { setShared } from "herdr";
+import { setShared, shared } from "herdr";
 
 // src/mods/_feature-mode.js
 function featureMode(sharedMode, focus, myId, region) {
@@ -14,6 +14,9 @@ function featureMode(sharedMode, focus, myId, region) {
   if (sharedMode === "icons") return "icon";
   if (sharedMode === "expanded" && focus != null && focus !== myId) return "collapsed";
   return "full";
+}
+function isFocused(sharedMode, focus, myId, region) {
+  return region === "left" && sharedMode === "expanded" && focus != null && focus === myId;
 }
 
 // src/mods/_feature.js
@@ -28,16 +31,157 @@ function requestFocus(myId) {
   setShared("dock.left.focus", myId);
   setShared("dock.left.mode", "expanded");
 }
+function releaseFocus() {
+  setShared("dock.left.focus", null);
+}
+function focusedNow(myId, region) {
+  return isFocused(shared("dock.left.mode"), shared("dock.left.focus"), myId, region);
+}
+function exitTitle(el, t, id) {
+  return el.id(id).cursor_pointer().hover((s) => s.text_color(t.foreground)).tooltip("Show all sections").on_click((_e, cx) => {
+    cx.stop_propagation();
+    releaseFocus();
+  });
+}
 
 // src/mods/_page.js
-import { setShared as setShared2, shared } from "herdr";
+import { setShared as setShared2, shared as shared2 } from "herdr";
 
 // src/shared/panel.js
 var PAGE_KEY = "dock.page.active";
 
 // src/mods/_page.js
 function showTerminal() {
-  if ((shared(PAGE_KEY) ?? null) !== null) setShared2(PAGE_KEY, null);
+  if ((shared2(PAGE_KEY) ?? null) !== null) setShared2(PAGE_KEY, null);
+}
+
+// src/mods/_agent.js
+import { div as div2, image, svg as svg2 } from "gpui-kit";
+function agentIcon(p, size, color) {
+  if (!p?.icon) return null;
+  return p.tint ? svg2(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+}
+function agentStatus(t, a, compact = false) {
+  const color = t[a.status] ?? t.dim;
+  if (a.status === "working") return svg2("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
+  if (a.status === "blocked" && compact) return div2().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
+  if (a.status === "blocked") return div2().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
+  if (a.status === "idle") return div2().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
+  return div2().size(7).mx(3).flex_none().rounded(4).bg(a.status === "done" ? color : t.dim + "00");
+}
+
+// src/shared/claude.js
+var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function parseJson(text) {
+  if (typeof text !== "string") return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+var isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+var isNum = (v) => typeof v === "number" && Number.isFinite(v);
+function matchSession(recordText, fg, terminalCreatedMs, nowMs) {
+  const r = parseJson(recordText);
+  if (!isObj(r) || !fg) return null;
+  if (r.pid !== fg.pid || r.kind !== "interactive") return null;
+  if (typeof r.sessionId !== "string" || !UUID_RE.test(r.sessionId)) return null;
+  if (!isNum(r.startedAt)) return null;
+  if (r.startedAt < terminalCreatedMs - 5e3 || r.startedAt > nowMs + 6e4) return null;
+  return r.sessionId.toLowerCase();
+}
+function identityOf(info) {
+  const pid = isObj(info) && isObj(info.foreground) ? info.foreground.pid : void 0;
+  if (!isNum(pid) || !isNum(info.created_ms)) return null;
+  return { pid, createdMs: info.created_ms };
+}
+var isLocalClaude = (a) => !a.address.includes("/") && (a.app === "claude-code" || a.program?.key === "claude");
+var sigOf = (a) => `${a.app ?? ""}|${a.program?.key ?? ""}|${a.pane}`;
+var claudeKey = (list) => list.filter(isLocalClaude).map((a) => `${a.address}=${sigOf(a)}`).join(",");
+function sessionNameOf(info, recordText, nowMs) {
+  const id = identityOf(info);
+  if (!id || !matchSession(recordText, { pid: id.pid }, id.createdMs, nowMs)) return null;
+  const name = parseJson(recordText).name;
+  return typeof name === "string" && name.trim() ? name.trim() : null;
+}
+async function readPeerNames(list, io, nowMs) {
+  const out = /* @__PURE__ */ new Map();
+  for (const a of list) {
+    if (!isLocalClaude(a)) continue;
+    try {
+      const info = await io.get(a.address);
+      const id = identityOf(info);
+      if (!id) continue;
+      const name = sessionNameOf(info, await io.readRecord(id.pid), nowMs);
+      if (name) out.set(a.address, { sig: sigOf(a), pid: id.pid, createdMs: id.createdMs, name });
+    } catch {
+    }
+  }
+  return out;
+}
+
+// src/shared/agent-rows.js
+var cleanTitle = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
+function withAgents(rows, agents2) {
+  const bySpace = /* @__PURE__ */ new Map();
+  for (const a of agents2) {
+    if (!bySpace.has(a.space)) bySpace.set(a.space, []);
+    bySpace.get(a.space).push(a);
+  }
+  return rows.flatMap((r) => [r, ...(bySpace.get(r.w.id) ?? []).map((agent) => ({ w: r.w, agent, depth: r.tree ? 2 : 1 }))]);
+}
+function rowLabel(a, peerName) {
+  const tab = a.tab_name && !/^\d+$/.test(a.tab_name) ? a.tab_name : "";
+  return peerName || a.pane_name || cleanTitle(a.title) || tab || a.program?.name || a.address;
+}
+function sharedNames(names) {
+  const seen = /* @__PURE__ */ new Set(), twice = /* @__PURE__ */ new Set();
+  for (const n of names) {
+    if (n == null) continue;
+    if (seen.has(n)) twice.add(n);
+    seen.add(n);
+  }
+  return twice;
+}
+var URGENCY = { blocked: 4, done: 3, working: 2, idle: 1 };
+function foldRows(rows, folded) {
+  const childrenOf = (k) => {
+    const r = rows[k], kids = [];
+    for (let j = k + 1; j < rows.length; j++) {
+      const x = rows[j];
+      if (r.tree ? !(x.agent && x.w === r.w) : !x.agent && !x.tree) break;
+      kids.push(x);
+    }
+    return kids;
+  };
+  const out = [];
+  for (let k = 0; k < rows.length; k++) {
+    const r = rows[k];
+    if (r.agent) {
+      out.push(r);
+      continue;
+    }
+    const kids = childrenOf(k);
+    if (!kids.length || !folded.has(r.w.id)) {
+      out.push({ ...r, children: kids.length, folded: false });
+      continue;
+    }
+    const top = kids.filter((x) => x.agent).reduce((m, x) => (URGENCY[x.agent.status] ?? 0) > (URGENCY[m] ?? 0) ? x.agent.status : m, null);
+    const holdsActive = kids.some((x) => !x.agent && x.w.active);
+    out.push({ ...r, children: kids.length, folded: true, hidden: kids.length, top, holdsActive });
+    k += kids.length;
+  }
+  return out;
+}
+
+// src/shared/path.js
+function slashPath(p) {
+  let s = String(p).replace(/\\/g, "/");
+  s = s.replace(/^([a-zA-Z]):/, (_, d) => d.toUpperCase() + ":");
+  if (s.length > 1 && !/^[A-Z]:\/$/.test(s)) s = s.replace(/\/+$/, "");
+  if (/^[A-Z]:$/.test(s)) s += "/";
+  return s === "" ? "/" : s;
 }
 
 // src/mods/dock-spaces/main.js
@@ -62,6 +206,8 @@ var where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
 var base = (path) => path.replace(/\/+$/, "").split("/").pop();
 var FALLBACK = 6e4;
 var AT_ONCE = 6;
+var NAMES_MS = 15e3;
+var NAMES_CHECK_MS = 1e3;
 async function both(a, b) {
   const done = await Promise.allSettled([a, b]);
   const failed = done.find((d) => d.status === "rejected");
@@ -80,6 +226,7 @@ var Spaces = class extends View {
     this.git = {};
     this.checked = {};
     this.unsure = /* @__PURE__ */ new Set();
+    this.lastGit = {};
     this.pending = /* @__PURE__ */ new Set();
     this.busy = {};
     this.ready = {};
@@ -91,6 +238,7 @@ var Spaces = class extends View {
     this.over = null;
     this.scroll = ScrollHandle.new();
     this.activeAt = -1;
+    this.agentsAbove = 0;
     this.machines = [];
     try {
       this.reconnecting = JSON.parse(localStorage.getItem("machines.reconnecting") ?? "{}");
@@ -104,9 +252,61 @@ var Spaces = class extends View {
     } catch {
       this.folded = /* @__PURE__ */ new Set();
     }
+    try {
+      this.foldedSpaces = new Set(JSON.parse(localStorage.getItem("spaces.folded") ?? "[]"));
+    } catch {
+      this.foldedSpaces = /* @__PURE__ */ new Set();
+    }
     this.refreshMachines(cx);
     cx.timer.every(15e3, (cx2) => this.refreshMachines(cx2));
     cx.timer.every(250, (cx2) => this.checkNew(cx2));
+    this.names = /* @__PURE__ */ new Map();
+    this.namesKey = null;
+    this.drawsAgents = false;
+    this.hoveredAgent = null;
+    this.copiedAgent = null;
+    if (checking()) return;
+    cx.timer.every(NAMES_MS, (cx2) => this.refreshNames(cx2));
+    cx.timer.every(NAMES_CHECK_MS, (cx2) => {
+      if (this.drawsAgents && claudeKey(agents()) !== this.namesKey) this.refreshNames(cx2);
+    });
+  }
+  // One pass at a time; a request meanwhile runs once more after it. A pass replaces the names, so
+  // a session that ended or was restarted in its terminal never keeps its old name.
+  refreshNames(cx) {
+    if (!this.drawsAgents || checking()) return;
+    this.namesKey = claudeKey(agents());
+    if (this.fetchingNames) {
+      this.namesAgain = true;
+      return;
+    }
+    this.fetchingNames = true;
+    cx.spawn(async (cx2) => {
+      const root = slashPath(home());
+      const io = {
+        get: async (address) => {
+          const r = await hc(["get", address, "--json"]);
+          return r.code === 0 ? JSON.parse(r.stdout) : null;
+        },
+        readRecord: (pid) => readTextFile(`${root}/.claude/sessions/${pid}.json`)
+      };
+      try {
+        do {
+          this.namesAgain = false;
+          const next = await readPeerNames(agents(), io, Date.now());
+          const same = next.size === this.names.size && [...next].every(([k, v]) => this.names.get(k)?.name === v.name && this.names.get(k)?.sig === v.sig);
+          this.names = next;
+          if (!same) cx2.notify();
+        } while (this.namesAgain);
+      } finally {
+        this.fetchingNames = false;
+      }
+    });
+  }
+  // The agent's peer name, only while the entry is still the same local Claude agent it was read for.
+  nameFor(a) {
+    const e = this.names.get(a.address);
+    return e && isLocalClaude(a) && e.sig === sigOf(a) ? e.name : null;
   }
   checkNew(cx) {
     const now = Date.now();
@@ -295,6 +495,44 @@ var Spaces = class extends View {
       if (this.watching.get(repo) === current) this.watching.delete(repo);
     });
   }
+  // A space being dragged is over `w` (its row, or one of its agent rows: they belong to its block).
+  dragOver(w, cx) {
+    const source = spaces().find((s) => s.id === this.pressed);
+    const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
+    if (this.pressed !== null && this.over !== over) {
+      this.over = over;
+      cx.notify();
+    }
+  }
+  // Let go over `w`'s block: a drag lands there; a press on `w` itself selects it, unless its row is
+  // a folded parent standing for the active worktree inside it: then you stay where you are.
+  dragEnd(w, cx, holdsActive = false) {
+    const from = this.pressed;
+    const over = this.over;
+    this.pressed = null;
+    this.over = null;
+    if (from !== null && over === w.id && from !== w.id) {
+      const index = spaces().findIndex((s) => s.id === w.id);
+      if (index !== -1) run("space.move", { id: from, index: index + 1 });
+    } else if (from === w.id) {
+      showTerminal();
+      if (!holdsActive) run("space.select", { id: w.id });
+    }
+    cx.notify();
+  }
+  // Fold or unfold a space's children; ids of spaces that are gone are dropped as folds change. A
+  // remote space ("<machine>/<id>") counts as gone only while its machine is ready: an offline or
+  // connecting machine lists none of its spaces, and its folds wait for it.
+  toggleFold(id, cx) {
+    this.foldedSpaces.has(id) ? this.foldedSpaces.delete(id) : this.foldedSpaces.add(id);
+    const ids = new Set(spaces().map((s) => s.id));
+    const ready = new Set(machines().filter((m) => m.name && m.layout === "ready").map((m) => m.name));
+    const judged = (k) => !k.includes("/") || ready.has(k.slice(0, k.indexOf("/")));
+    for (const k of this.foldedSpaces) if (!ids.has(k) && judged(k)) this.foldedSpaces.delete(k);
+    localStorage.setItem("spaces.folded", JSON.stringify([...this.foldedSpaces]));
+    this.foldMoved = true;
+    cx.notify();
+  }
   menu(w) {
     openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
   }
@@ -306,7 +544,18 @@ var Spaces = class extends View {
     const sp = spaces(), ps = panes();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
-    const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
+    const gitOf = (w) => {
+      const k = where(w, ps);
+      if (!JSON.parse(k)[1]) {
+        delete this.lastGit[w.id];
+        return this.git[k] ?? null;
+      }
+      if (k in this.git && !this.unsure.has(k)) return this.lastGit[w.id] = this.git[k];
+      return this.git[k] ?? this.lastGit[w.id] ?? null;
+    };
+    const live = new Set(sp.map((w) => w.id));
+    for (const id of Object.keys(this.lastGit)) if (!live.has(id)) delete this.lastGit[id];
+    const list = sp.map((w, i) => ({ w, i, g: gitOf(w) }));
     const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
     const nested = (r) => r.g?.linked && mains.has(r.g.repo);
     const out = [];
@@ -340,10 +589,14 @@ var Spaces = class extends View {
   }
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed) {
-    const rows = this.ordered();
-    const draw = (r) => collapsed ? this.compact(r, t) : this.row(r, t);
+    const rows = collapsed ? this.ordered() : foldRows(withAgents(this.ordered(), agents()), this.foldedSpaces);
+    const dupes = sharedNames(rows.filter((r) => r.agent).map((r) => this.nameFor(r.agent)));
+    const draw = (r) => r.agent ? this.agentRow(r, t, dupes) : collapsed ? this.compact(r, t) : this.row(r, t);
     this.activeAt = -1;
+    this.agentsAbove = 0;
     let before = 0;
+    let agentsBefore = 0;
+    const agentRows = (list) => list.filter((r) => r.agent).length;
     const remote = [.../* @__PURE__ */ new Set([...rows.map((r) => r.w.machine).filter(Boolean), ...this.machines.map((m) => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = (m) => {
       const layout2 = machines().find((k) => k.name === m)?.layout;
@@ -352,7 +605,8 @@ var Spaces = class extends View {
     const loadingRow = (m) => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, (el) => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "\u2026" : "Loading\u2026");
     if (!remote.length) {
       if (loading(null) && !rows.length) return [loadingRow(null)];
-      this.activeAt = rows.findIndex((r) => r.w.active);
+      this.activeAt = rows.findIndex((r) => r.w.active || r.holdsActive);
+      this.agentsAbove = agentRows(rows.slice(0, Math.max(this.activeAt, 0)));
       return rows.map(draw);
     }
     const machineNames = [null, ...remote];
@@ -364,8 +618,8 @@ var Spaces = class extends View {
       const rebuilt = this.rebuilt(machine) || !!repair;
       const login = machine?.state === "needs_login" ? `hc machine login ${m}` : null;
       const folded = this.folded.has(m);
-      const icon = svg2(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
-      const badge = div2().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
+      const icon = svg3(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(13).flex_none();
+      const badge = div3().absolute().right(-3).bottom(-2).size(6).rounded(3).border_1().border_color(t.chrome).bg(connected ? t.ansi2 : t.dim);
       const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().text_size(11).text_color(t.dim).when(collapsed, (el) => el.mt(4).w(RAIL_CELL).justify_center().rounded(6).tooltip(login ? `${m} needs a login: run ${login}. Click for Copy.` : m ? `${m} \xB7 ${connected ? "connected" : (machine?.state ?? "asleep").replace(/_/g, " ")}` : "This computer")).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
         if (collapsed && login) {
           run("app.settings", { section: "machines" });
@@ -374,32 +628,36 @@ var Spaces = class extends View {
         folded ? this.folded.delete(m) : this.folded.add(m);
         localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
         cx.notify();
-      }).when(machine?.keeps_running_after_logout === false, (el) => el.child(div2().id(`machine-logout-${m}`).flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.").on_click((_e, cx) => {
+      }).when(machine?.keeps_running_after_logout === false, (el) => el.child(div3().id(`machine-logout-${m}`).flex_none().text_color(t.blocked).tooltip("Agents stop when you disconnect. Click for the fix.").on_click((_e, cx) => {
         cx.stop_propagation();
         openOverlay({ mod: "machine-add", kind: "dialog", width: 560 });
-      }).child("\u26A0"))).when(!collapsed, (el) => el.child(icon)).when(collapsed, (el) => el.child(div2().relative().flex_none().child(icon).when(Boolean(m), (el2) => el2.child(badge)))).when(!collapsed, (el) => el.child(div2().flex_1().truncate().child(m ?? "This computer")).when(!connected && !rebuilt && !login, (el2) => el2.child(div2().flex_none().child((machine?.state ?? "asleep").replace(/_/g, " ")))).when(rebuilt, (el2) => el2.child(h_flex().flex_none().gap(3).items_center().child(div2().max_w(140).truncate().child(repair?.error || "rebuilt \xB7")).child(div2().id(`machine-connect-${m}`).text_color(repair?.error ? t.blocked : t.muted).hover((s) => s.text_color(t.foreground)).tooltip(repair?.error || "This machine was rebuilt or replaced. Click to connect to the new one.").on_click((_e, cx) => {
+      }).child("\u26A0"))).when(!collapsed, (el) => el.child(icon)).when(collapsed, (el) => el.child(div3().relative().flex_none().child(icon).when(Boolean(m), (el2) => el2.child(badge)))).when(!collapsed, (el) => el.child(div3().flex_1().truncate().child(m ?? "This computer")).when(!connected && !rebuilt && !login, (el2) => el2.child(div3().flex_none().child((machine?.state ?? "asleep").replace(/_/g, " ")))).when(rebuilt, (el2) => el2.child(h_flex().flex_none().gap(3).items_center().child(div3().max_w(140).truncate().child(repair?.error || "rebuilt \xB7")).child(div3().id(`machine-connect-${m}`).text_color(repair?.error ? t.blocked : t.muted).hover((s) => s.text_color(t.foreground)).tooltip(repair?.error || "This machine was rebuilt or replaced. Click to connect to the new one.").on_click((_e, cx) => {
         cx.stop_propagation();
         this.reconnect(machine, cx);
-      }).child(repair?.busy ? "Connecting\u2026" : "Connect")))).when(connected, (el2) => el2.child(div2().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => {
+      }).child(repair?.busy ? "Connecting\u2026" : "Connect")))).when(connected, (el2) => el2.child(div3().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => {
         cx.stop_propagation();
         run("space.new", { machine: m ?? "" });
-      }).child("+"))).child(div2().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim)).child(svg2(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
-      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7).text_size(12).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => run("space.new", { machine: m ?? "" })).when(collapsed, (el) => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${m ?? "this computer"}`).child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center().child(svg2("mods/workspace-chrome/plus.svg").size(10)))).when(!collapsed, (el) => el.child(svg2("mods/workspace-chrome/plus.svg").size(12)).child("New space there"));
+      }).child("+"))).child(div3().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim)).child(svg3(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
+      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7).text_size(12).text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => run("space.new", { machine: m ?? "" })).when(collapsed, (el) => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${m ?? "this computer"}`).child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center().child(svg3("mods/workspace-chrome/plus.svg").size(10)))).when(!collapsed, (el) => el.child(svg3("mods/workspace-chrome/plus.svg").size(12)).child("New space there"));
       if (!collapsed && rebuilt) {
         before += 1;
         return [head];
       }
       const cell = collapsed ? railCell : (el) => el;
-      const guidance = !collapsed && login ? [v_flex2().px(8).pb(6).gap(3).flex_none().child(div2().text_size(11).text_color(t.blocked).child("needs a login: run")).child(h_flex().gap(5).items_center().child(div2().flex_1().min_w(0).truncate().tooltip(login).text_size(11).text_color(t.muted).child(login)).child(div2().id(`machine-login-copy-${m}`).flex_none().px(5).py(2).rounded(4).text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
+      const guidance = !collapsed && login ? [v_flex2().px(8).pb(6).gap(3).flex_none().child(div3().text_size(11).text_color(t.blocked).child("needs a login: run")).child(h_flex().gap(5).items_center().child(div3().flex_1().min_w(0).truncate().tooltip(login).text_size(11).text_color(t.muted).child(login)).child(div3().id(`machine-login-copy-${m}`).flex_none().px(5).py(2).rounded(4).text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => {
         cx.stop_propagation();
         cx.write_to_clipboard(login);
         this.copiedLogin = login;
         cx.notify();
       }).child(this.copiedLogin === login ? "Copied" : "Copy")))] : [];
       const items = [cell(head), ...guidance, ...folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : cell(empty)]];
-      const first = folded ? -1 : mine.findIndex((r) => r.w.active);
-      if (first >= 0) this.activeAt = before + 1 + guidance.length + first;
+      const first = folded ? -1 : mine.findIndex((r) => r.w.active || r.holdsActive);
+      if (first >= 0) {
+        this.activeAt = before + 1 + guidance.length + first;
+        this.agentsAbove = agentsBefore + agentRows(mine.slice(0, first));
+      }
       before += items.length;
+      if (!folded) agentsBefore += agentRows(mine);
       return items;
     });
   }
@@ -413,52 +671,65 @@ var Spaces = class extends View {
     const branch = same(raw) || raw === "master" || raw === "main" ? "" : raw;
     const repo = tree || same(g.name) ? "" : g.name;
     const where2 = [repo, branch].filter(Boolean).join(" \xB7 ");
-    return h_flex().flex_auto().min_w(where2 ? SIDE_MIN : 0).gap(5).justify_end().items_center().text_size(11.5).text_color(t.dim).when(Boolean(where2), (el) => el.child(div2().min_w(0).truncate().child(where2))).when(g.ahead > 0, (el) => el.child(div2().flex_none().text_color(t.ansi2).child(`\u2191${g.ahead}`))).when(g.behind > 0, (el) => el.child(div2().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
+    return h_flex().flex_auto().min_w(where2 ? SIDE_MIN : 0).gap(5).justify_end().items_center().text_size(11.5).text_color(t.dim).when(Boolean(where2), (el) => el.child(div3().min_w(0).truncate().child(where2))).when(g.ahead > 0, (el) => el.child(div3().flex_none().text_color(t.ansi2).child(`\u2191${g.ahead}`))).when(g.behind > 0, (el) => el.child(div3().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
-  row({ w, i, g, tree }, t) {
-    const on = w.active;
+  row({ w, i, g, tree, children = 0, folded = false, hidden = 0, top = null, holdsActive = false }, t) {
+    const on = w.active || holdsActive;
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex((s) => s.id === this.pressed);
-    const colors = shared2("space.colors") ?? {};
+    const colors = shared3("space.colors") ?? {};
     const color = colors[w.id] ?? "ansi6";
     const fill = color.startsWith("#") ? color : MARK[color] ?? t[color];
     return v_flex2().relative().id(`space-${w.id}`).px(8).h(rowHeight({ tree })).flex_none().justify_center().rounded(8).when(on, (el) => el.bg(t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover))).when(this.pressed === w.id && this.over !== w.id, (el) => el.opacity(0.5)).when(this.pressed !== null && this.over === w.id && this.pressed !== w.id, (el) => el.child(
-      div2().absolute().left(0).right(0).h(2).bg(t.accent).when(fromIndex < i, (line) => line.bottom(0)).when(fromIndex > i, (line) => line.top(0))
+      div3().absolute().left(0).right(0).h(2).bg(t.accent).when(fromIndex < i, (line) => line.bottom(0)).when(fromIndex > i, (line) => line.top(0))
     )).on_mouse_down("left", () => {
       this.pressed = w.id;
       this.over = w.id;
-    }).on_mouse_move((_e, cx) => {
-      const source = spaces().find((s) => s.id === this.pressed);
-      const over = source && (source.machine ?? null) === (w.machine ?? null) ? w.id : null;
-      if (this.pressed !== null && this.over !== over) {
-        this.over = over;
-        cx.notify();
-      }
-    }).on_mouse_up("left", (_e, cx) => {
-      const from = this.pressed;
-      const over = this.over;
-      this.pressed = null;
-      this.over = null;
-      if (from !== null && over === w.id && from !== w.id) {
-        const index = spaces().findIndex((s) => s.id === w.id);
-        if (index !== -1) run("space.move", { id: from, index: index + 1 });
-      } else if (from === w.id) {
-        showTerminal();
-        run("space.select", { id: w.id });
+    }).on_mouse_move((_e, cx) => this.dragOver(w, cx)).on_mouse_up("left", (_e, cx) => this.dragEnd(w, cx, holdsActive)).on_mouse_down("right", () => this.menu(w)).child(
+      h_flex().gap(9).items_center().when(Boolean(tree), (el) => el.pl(22).child(svg3("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim))).when(!tree, (el) => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child([...w.name][0]?.toUpperCase() ?? "?"))).child(div3().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name)).child(g ? this.gitTail(g, tree, w.name, t) : div3().flex_1()).when(folded && hidden > 0, (el) => el.child(div3().flex_none().text_size(11).text_color(t.dim).child(String(hidden)))).when(folded && Boolean(top) && top !== "idle", (el) => el.child(agentStatus(t, { status: top }, true))).when(children > 0, (el) => el.child(div3().id(`space-fold-${w.id}`).flex_none().p(2).rounded(4).text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(folded ? "Show this space's agents and worktrees" : "Fold this space's agents and worktrees").on_mouse_down("left", (_e, cx) => {
+        cx.stop_propagation();
+        this.pressed = null;
+        this.over = null;
+        this.toggleFold(w.id, cx);
+      }).child(svg3(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11))))
+    );
+  }
+  // herdr-dock: an agent under its space: its icon, its name (the peer name when proven), a Copy
+  // pill on hover when it has one, and its state. A click goes to the agent.
+  agentRow({ w, agent: a, depth }, t, dupes) {
+    const name = this.nameFor(a);
+    const hovered = this.hoveredAgent === a.address;
+    const copied = this.copiedAgent === a.address;
+    const idle = a.status === "idle" && !a.focused;
+    return h_flex().id(`space-agent-${a.address}`).h(26).px(8).flex_none().rounded(8).items_center().cursor_pointer().hover((s) => s.bg(t.hover)).on_hover((on, cx) => {
+      if (on) this.hoveredAgent = a.address;
+      else if (this.hoveredAgent === a.address) {
+        this.hoveredAgent = null;
+        if (this.copiedAgent === a.address) this.copiedAgent = null;
       }
       cx.notify();
-    }).on_mouse_down("right", () => this.menu(w)).child(
-      h_flex().gap(9).items_center().when(Boolean(tree), (el) => el.pl(22).child(svg2("mods/workspace-chrome/branch.svg").size(13).flex_none().text_color(t.dim))).when(!tree, (el) => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child([...w.name][0]?.toUpperCase() ?? "?"))).child(div2().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name)).child(g ? this.gitTail(g, tree, w.name, t) : div2().flex_1())
-    );
+    }).on_mouse_down("left", () => {
+      this.pressed = null;
+      this.over = null;
+    }).on_mouse_move((_e, cx) => this.dragOver(w, cx)).on_mouse_up("left", (_e, cx) => this.dragEnd(w, cx)).on_click(() => {
+      showTerminal();
+      run("pane.focus", { pane: a.pane });
+    }).child(h_flex().flex_1().min_w(0).gap(9).items_center().pl(depth === 1 ? 22 : 44).child(agentIcon(a.program, 13, t.muted) ?? div3().size(13).flex_none()).child(div3().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(rowLabel(a, name))).when(Boolean(name) && dupes.has(name), (el) => el.child(div3().id(`space-agent-same-${a.address}`).flex_none().text_size(11).text_color(t.dim).tooltip("Another session has this name too: a message by name may reach either").child("same name")))).when(Boolean(name) && hovered, (el) => el.child(div3().id(`space-agent-copy-${a.address}`).flex_none().ml(5).px(5).py(2).rounded(4).text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Copy the name other sessions message it by").on_click((_e, cx) => {
+      cx.stop_propagation();
+      cx.write_to_clipboard(name);
+      this.copiedAgent = a.address;
+      cx.notify();
+    }).child(copied ? "Copied" : "Copy"))).child(h_flex().w(16).ml(5).flex_none().items_center().justify_center().child(agentStatus(t, a, true)));
   }
   compact({ w, i }, t) {
     return railCell(h_flex().id(`space-${w.id}`).relative().w(RAIL_CELL).h(26).rounded(6).justify_center().items_center().when(w.active, (el) => el.bg(t.selected)).when(!w.active, (el) => el.hover((s) => s.bg(t.hover))).on_click(() => {
       showTerminal();
       run("space.select", { id: w.id });
-    }).child(div2().text_color(w.active ? t.foreground : t.muted).child(String(i + 1))).child(div2().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
+    }).child(div3().text_color(w.active ? t.foreground : t.muted).child(String(i + 1))).child(div3().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
-  // The header row (title and +). `onTitle`: what clicking the title does (collapsed: take focus).
-  header(t, collapsed, onTitle) {
-    return h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim).when(collapsed, (el) => el.pl(0).pr(0).justify_center()).when(!collapsed && !onTitle, (el) => el.child("Spaces")).when(!collapsed && Boolean(onTitle), (el) => el.child(div2().id("dock-spaces-title").flex_1().cursor_pointer().hover((s) => s.text_color(t.foreground)).tooltip("Show Spaces").on_click(() => onTitle()).child("Spaces"))).child(div2().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => run("space.new")).child(svg2("mods/workspace-chrome/plus.svg").size(14)));
+  // The header row (title and +). `onTitle`: what clicking the title does (collapsed: take focus). `exit`: this is the
+  // focused feature, so the title brings the other sections back.
+  header(t, collapsed, onTitle, exit = false) {
+    return h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim).when(collapsed, (el) => el.pl(0).pr(0).justify_center()).when(!collapsed && !onTitle, (el) => el.child(exit ? exitTitle(div3().flex_1(), t, "dock-spaces-title").child("Spaces") : "Spaces")).when(!collapsed && Boolean(onTitle), (el) => el.child(div3().id("dock-spaces-title").flex_1().cursor_pointer().hover((s) => s.text_color(t.foreground)).tooltip("Show Spaces").on_click(() => onTitle()).child("Spaces"))).child(div3().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click(() => run("space.new")).child(svg3("mods/workspace-chrome/plus.svg").size(14)));
   }
   render() {
     const t = theme();
@@ -466,8 +737,8 @@ var Spaces = class extends View {
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
     const ids = new Set(sp.map((p) => p.id));
-    const kept = Object.fromEntries(Object.entries(shared2("space.colors") ?? {}).filter(([id]) => ids.has(id)));
-    let changed = Object.keys(kept).length !== Object.keys(shared2("space.colors") ?? {}).length;
+    const kept = Object.fromEntries(Object.entries(shared3("space.colors") ?? {}).filter(([id]) => ids.has(id)));
+    let changed = Object.keys(kept).length !== Object.keys(shared3("space.colors") ?? {}).length;
     for (const p of sp) {
       if (kept[p.id] || p.name === "~") continue;
       const uses = (c) => Object.values(kept).filter((v) => v === c).length;
@@ -476,20 +747,38 @@ var Spaces = class extends View {
     }
     if (changed) setShared3("space.colors", kept);
     const myId = props()?.dockFeature ?? "dock-spaces";
-    const face = featureMode(shared2("dock.left.mode"), shared2("dock.left.focus"), myId, props()?.dockRegion);
+    const face = featureMode(shared3("dock.left.mode"), shared3("dock.left.focus"), myId, props()?.dockRegion);
     if (face !== "full") {
+      this.drawsAgents = false;
+      this.namesKey = null;
+      if (this.names.size) this.names = /* @__PURE__ */ new Map();
       this.ordered();
       if (face === "icon") return iconRail(t, "mods/dock-spaces/icon.svg", "Spaces", () => requestFocus(myId));
       return v_flex2().size_full().min_h(0).bg(t.chrome).text_size(13).child(this.header(t, false, () => requestFocus(myId)));
     }
+    this.drawsAgents = !collapsed;
+    if (!this.drawsAgents) {
+      this.namesKey = null;
+      if (this.names.size) this.names = /* @__PURE__ */ new Map();
+    }
     const list = this.grouped(t, collapsed);
     const active = sp.find((p) => p.active)?.id;
-    if (active !== this.revealed || this.activeAt !== this.revealedAt) {
+    const place2 = this.activeAt < 0 ? -1 : this.activeAt - this.agentsAbove;
+    if (this.foldMoved && active === this.revealed) {
+      this.revealedAt = place2;
+      this.revealedNarrow = collapsed;
+    }
+    this.foldMoved = false;
+    if (active !== this.revealed || place2 !== this.revealedAt || collapsed !== this.revealedNarrow) {
       this.revealed = active;
-      this.revealedAt = this.activeAt;
+      this.revealedAt = place2;
+      this.revealedNarrow = collapsed;
       if (this.activeAt >= 0) this.scroll.scroll_to_item(this.activeAt);
     }
-    return v_flex2().size_full().min_h(0).bg(t.chrome).text_size(13).child(this.header(t, collapsed, null)).child(v_flex2().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll).on_size_change((_size, cx) => {
+    return v_flex2().size_full().min_h(0).bg(t.chrome).text_size(13).child(this.header(t, collapsed, null, focusedNow(myId, props()?.dockRegion))).child(v_flex2().id("spaces-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll).on_size_change((size, cx) => {
+      const height = size?.height ?? 0;
+      if (Math.abs(height - (this.listHeight ?? -Infinity)) <= 2) return;
+      this.listHeight = height;
       if (this.activeAt >= 0) {
         this.scroll.scroll_to_item(this.activeAt);
         cx.notify();

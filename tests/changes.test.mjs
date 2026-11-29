@@ -445,3 +445,209 @@ test("createChangesSync keeps watch-triggered refreshes at least MIN_GAP_MS apar
   assert.equal(MIN_GAP_MS, 500);
   sync.close();
 });
+
+// ---- The branch it follows, and the branch view ----
+import { parsePorcelainStatus as parseStatus, fetchChanges as fetchBranch } from "../src/shared/changes.js";
+
+test("parsePorcelainStatus: the ## header gives the branch and isn't a file", () => {
+  const a = parseStatus("## feat...origin/feat\0 M a.js\0", {});
+  assert.equal(a.branch, "feat");
+  assert.deepEqual(a.files.map((f) => f.path), ["a.js"]);
+  assert.equal(parseStatus("## HEAD (no branch)\0", {}).branch, null);
+  const fresh = parseStatus("## No commits yet on main\0?? x\0", {});
+  assert.equal(fresh.branch, "main");
+  assert.deepEqual(fresh.files.map((f) => f.path), ["x"]);
+});
+
+// A fake git: `branch` checked out; refs: which local branches exist; originHead: origin/HEAD's target (or null).
+const fakeGit = ({ branch = "feat", refs = ["main"], originHead = "origin/main" } = {}) => async (_cmd, args) => {
+  const has = (x) => args.includes(x);
+  if (has("--show-toplevel")) return { code: 0, stdout: "/repo\n/repo/.git\n", stderr: "" };
+  if (has("status")) return { code: 0, stdout: `## ${branch}...origin/${branch}\0 M a.js\0?? n.js\0`, stderr: "" };
+  if (has("symbolic-ref")) return originHead ? { code: 0, stdout: `${originHead}\n`, stderr: "" } : { code: 1, stdout: "", stderr: "" };
+  if (has("--verify")) { const ref = args.at(-1).replace("refs/heads/", ""); return { code: refs.includes(ref) ? 0 : 1, stdout: "", stderr: "" }; }
+  if (has("merge-base")) return { code: 0, stdout: "abc123\n", stderr: "" };
+  if (has("diff") && has("abc123") && has("--name-status")) return { code: 0, stdout: "M\0a.js\0A\0b.js\0", stderr: "" };
+  if (has("diff") && has("abc123")) return { code: 0, stdout: "4\t1\ta.js\0" + "10\t0\tb.js\0", stderr: "" };
+  if (has("diff") && has("HEAD")) return { code: 0, stdout: "4\t1\ta.js\0", stderr: "" };
+  throw new Error(`unexpected: ${args.join(" ")}`);
+};
+
+test("fetchChanges: uncommitted view reports the branch it follows", async () => {
+  const r = await fetchBranch({ exec: fakeGit(), cwd: "/repo", on: null });
+  assert.equal(r.branch, "feat");
+  assert.deepEqual(r.files.map((f) => f.path).sort(), ["a.js", "n.js"]);
+});
+
+test("fetchChanges branch view: committed and uncommitted since the merge base, plus untracked", async () => {
+  const r = await fetchBranch({ exec: fakeGit(), cwd: "/repo", on: null, mode: "branch" });
+  assert.equal(r.base, "main");
+  assert.equal(r.mergeBase, "abc123");
+  assert.equal(r.onBase, false);
+  const by = Object.fromEntries(r.files.map((f) => [f.path, [f.status, f.add, f.del, f.fresh]]));
+  assert.deepEqual(by, { "a.js": ["M", 4, 1, false], "b.js": ["A", 10, 0, false], "n.js": ["A", 0, 0, true] });
+});
+
+test("fetchChanges branch view: on the default branch there's nothing to compare; base found by origin/HEAD, local first", async () => {
+  const on = await fetchBranch({ exec: fakeGit({ branch: "main" }), cwd: "/repo", on: null, mode: "branch" });
+  assert.equal(on.onBase, true);
+  assert.deepEqual(on.files, []);
+  const master = await fetchBranch({ exec: fakeGit({ refs: ["master"], originHead: null }), cwd: "/repo", on: null, mode: "branch" });
+  assert.equal(master.base, "master");
+  const remote = await fetchBranch({ exec: fakeGit({ refs: [], originHead: "origin/dev" }), cwd: "/repo", on: null, mode: "branch" });
+  assert.equal(remote.base, "origin/dev");
+  const none = await fetchBranch({ exec: fakeGit({ refs: [], originHead: null }), cwd: "/repo", on: null, mode: "branch" });
+  assert.equal(none.base, null);
+  assert.deepEqual(none.files, []);
+});
+
+// ---- The panel's header line and empty states ----
+import { followsLine, emptyText, FILE_LIMIT as LIMIT } from "../src/shared/changes.js";
+
+test("followsLine: folder and branch, detached, and the base in the branch view", () => {
+  assert.equal(followsLine({ root: "/Users/a/dev/herdr-dock", branch: "feat", view: "uncommitted", base: "main" }), "herdr-dock · feat");
+  assert.equal(followsLine({ root: "/r/repo", branch: null, view: "uncommitted" }), "repo · detached");
+  assert.equal(followsLine({ root: "C:/w/repo/", branch: "feat", view: "branch", base: "origin/dev" }), "repo · feat · vs origin/dev");
+  assert.equal(followsLine({ root: "/r/repo", branch: "main", view: "branch", base: null }), "repo · main");
+  assert.equal(followsLine({ root: null, branch: null, view: "uncommitted" }), "");
+});
+
+test("emptyText: says why the list is empty, in each view", () => {
+  const at = { root: "/r/repo", branch: "feat", loading: false, error: null };
+  assert.equal(emptyText({ ...at, view: "uncommitted" }), "No uncommitted changes");
+  assert.equal(emptyText({ ...at, view: "branch", base: "main", mergeBase: "abc", onBase: false }), "Nothing on feat that isn't on main");
+  assert.equal(emptyText({ ...at, branch: null, view: "branch", base: "main", mergeBase: "abc", onBase: false }), "Nothing on HEAD that isn't on main");
+  assert.equal(emptyText({ ...at, branch: "main", view: "branch", base: "main", mergeBase: null, onBase: true }), "On main: nothing to compare");
+  assert.equal(emptyText({ ...at, view: "branch", base: null }), "No main or master branch to compare with");
+  assert.equal(emptyText({ ...at, view: "branch", base: "main", mergeBase: null, onBase: false }), "No history shared with main");
+  assert.equal(emptyText({ ...at, root: null, view: "branch" }), "No folder");
+  assert.equal(emptyText({ ...at, loading: true, view: "branch" }), "Loading changes…");
+  assert.equal(emptyText({ ...at, error: "Not a git repository", view: "branch" }), "Not a git repository");
+});
+
+test("fetchChanges branch view: a branch with more files than the limit lists the first ones and says so", async () => {
+  const many = Array.from({ length: LIMIT + 5 }, (_, i) => `f${i}.js`);
+  const base = fakeGit();
+  const exec = async (cmd, args) => {
+    if (args.includes("diff") && args.includes("abc123")) {
+      return { code: 0, stdout: args.includes("--name-status") ? many.map((p) => `M\0${p}\0`).join("") : many.map((p) => `1\t0\t${p}\0`).join(""), stderr: "" };
+    }
+    return base(cmd, args);
+  };
+  const r = await fetchBranch({ exec, cwd: "/repo", on: null, mode: "branch" });
+  assert.equal(r.files.length, LIMIT);
+  assert.equal(r.limited, true);
+});
+
+test("fetchChanges branch view: compares with whichever of main and origin/main the branch left last", async () => {
+  // mbs: the merge base of HEAD with each of main and origin/main; "old" is an ancestor of "new".
+  const exec = (mbs) => {
+    const base = fakeGit({ refs: ["main"], originHead: "origin/main" });
+    return async (cmd, args) => {
+      if (args.includes("--verify") && args.at(-1) === "refs/remotes/origin/main") return { code: 0, stdout: "", stderr: "" };
+      if (args.includes("--is-ancestor")) { const [a, b] = args.slice(-2); return { code: a === "old" && b === "new" ? 0 : 1, stdout: "", stderr: "" }; }
+      if (args.includes("merge-base")) return { code: 0, stdout: `${mbs[args.at(-1)]}\n`, stderr: "" };
+      if (args.includes("diff") && ["old", "new", "same"].some((x) => args.includes(x))) return { code: 0, stdout: "", stderr: "" };
+      return base(cmd, args);
+    };
+  };
+  // Local main behind origin/main (fetched, not fast-forwarded): teammates' work isn't this branch's.
+  const behind = await fetchBranch({ exec: exec({ main: "old", "origin/main": "new" }), cwd: "/repo", on: null, mode: "branch" });
+  assert.deepEqual([behind.base, behind.mergeBase], ["origin/main", "new"]);
+  // Local main ahead (merged locally, not pushed): work already merged isn't shown again.
+  const ahead = await fetchBranch({ exec: exec({ main: "new", "origin/main": "old" }), cwd: "/repo", on: null, mode: "branch" });
+  assert.deepEqual([ahead.base, ahead.mergeBase], ["main", "new"]);
+  // Both the same: the local name.
+  const same = await fetchBranch({ exec: exec({ main: "same", "origin/main": "same" }), cwd: "/repo", on: null, mode: "branch" });
+  assert.deepEqual([same.base, same.mergeBase], ["main", "same"]);
+});
+
+// ---- The branch view's deferred minors ----
+import { folderOf } from "../src/shared/changes.js";
+
+test("folderOf: the follow key without the view", () => {
+  const a = JSON.stringify({ cwd: "/r", on: null, view: "branch" });
+  const b = JSON.stringify({ cwd: "/r", on: null, view: "uncommitted" });
+  const c = JSON.stringify({ cwd: "/s", on: null, view: "branch" });
+  assert.equal(folderOf(a), folderOf(b));
+  assert.notEqual(folderOf(a), folderOf(c));
+  assert.equal(folderOf(null), null);
+});
+
+// fakeGit, with a status listing `status` entries, a branch diff listing `names` ([letter, path]),
+// and `lone`: no history shared with the default branch.
+const bigGit = ({ status, names = [], lone = false, ...opts }) => {
+  const git = fakeGit(opts);
+  return async (cmd, args) => {
+    if (args.includes("status")) return { code: 0, stdout: `## ${opts.branch ?? "feat"}...origin/x\0${status.join("\0")}\0`, stderr: "" };
+    if (lone && args.includes("merge-base")) return { code: 1, stdout: "", stderr: "" };
+    if (args.includes("diff") && args.includes("abc123")) {
+      return { code: 0, stdout: args.includes("--name-status") ? names.map(([l, p]) => `${l}\0${p}\0`).join("") : names.map(([, p]) => `1\t0\t${p}\0`).join(""), stderr: "" };
+    }
+    return git(cmd, args);
+  };
+};
+
+test("fetchChanges branch view: its empty cases don't carry the uncommitted view's note", async () => {
+  const status = Array.from({ length: LIMIT + 1 }, (_, i) => ` M f${i}.js`);
+  const at = { cwd: "/repo", on: null, mode: "branch" };
+  const onMain = await fetchBranch({ ...at, exec: bigGit({ status, branch: "main" }) });
+  assert.deepEqual([onMain.onBase, onMain.limited], [true, false]);
+  const noBase = await fetchBranch({ ...at, exec: bigGit({ status, refs: [], originHead: null }) });
+  assert.deepEqual([noBase.base, noBase.limited], [null, false]);
+  const lone = await fetchBranch({ ...at, exec: bigGit({ status, lone: true }) });
+  assert.deepEqual([lone.base, lone.mergeBase, lone.limited], ["main", null, false]);
+});
+
+test("fetchChanges branch view: every new file counts toward the 1,000 cap; the uncommitted view keeps its cap", async () => {
+  const mods = Array.from({ length: 600 }, (_, i) => `m${i}.js`), news = Array.from({ length: 500 }, (_, i) => `n${i}.js`);
+  const exec = bigGit({ status: [...mods.map((p) => ` M ${p}`), ...news.map((p) => `?? ${p}`)], names: mods.map((p) => ["M", p]) });
+  const branch = await fetchBranch({ exec, cwd: "/repo", on: null, mode: "branch" });
+  assert.deepEqual([branch.files.length, branch.limited], [LIMIT, true]);
+  const uncommitted = await fetchBranch({ exec, cwd: "/repo", on: null });
+  assert.deepEqual([uncommitted.files.length, uncommitted.limited], [LIMIT, true]);
+});
+
+// Real git names a conflicted file M in a diff against a commit; only status says UU.
+test("fetchChanges branch view: a conflicted file shows U", async () => {
+  const r = await fetchBranch({ exec: bigGit({ status: ["UU a.js"], names: [["M", "a.js"]] }), cwd: "/repo", on: null, mode: "branch" });
+  assert.equal(r.files.find((f) => f.path === "a.js").status, "U");
+});
+
+test("fetchChanges: status doesn't count ahead/behind", async () => {
+  const calls = [], git = fakeGit();
+  await fetchBranch({ exec: async (cmd, args) => { calls.push(args); return git(cmd, args); }, cwd: "/repo", on: null });
+  assert.ok(calls.find((a) => a.includes("status")).includes("--no-ahead-behind"));
+});
+
+test("fetchChanges branch view: a default branch found once is reused; one not found is looked up again", async () => {
+  let calls = [];
+  const git = fakeGit();
+  const exec = async (cmd, args) => {
+    calls.push(args.join(" "));
+    if (args.includes("--verify") && args.at(-1) === "refs/remotes/origin/main") return { code: 0, stdout: "", stderr: "" };
+    return git(cmd, args);
+  };
+  const lookups = () => calls.filter((c) => c.includes("symbolic-ref") || c.includes("--verify")).length;
+  const first = await fetchBranch({ exec, cwd: "/repo", on: null, mode: "branch" });
+  assert.equal(first.base, "main");
+  assert.deepEqual(first.bases, { name: "main", remote: "origin/main" });
+  calls = [];
+  const again = await fetchBranch({ exec, cwd: "/repo", on: null, mode: "branch", bases: first.bases });
+  assert.equal(again.base, "main");
+  assert.equal(lookups(), 0);
+  calls = [];
+  await fetchBranch({ exec, cwd: "/repo", on: null, mode: "branch", bases: { name: null, remote: null } });
+  assert.ok(lookups() > 0);
+});
+
+import { branchStatus } from "../src/shared/changes.js";
+
+test("branchStatus: every conflict, and new files up to the limit that aren't listed already", () => {
+  const status = "## feat...origin/feat\0UU c.js\0 M m.js\0AA d.js\0?? n1.js\0?? n2.js\0?? n3.js\0?? n4.js\0";
+  const { conflicts, fresh } = branchStatus(status, 2, (path) => path === "n1.js");
+  assert.deepEqual([...conflicts].sort(), ["c.js", "d.js"]);
+  assert.deepEqual(fresh.map((f) => f.path), ["n2.js", "n3.js"]);
+  assert.deepEqual(fresh[0], { path: "n2.js", status: "A", fresh: true, add: 0, del: 0 });
+  assert.deepEqual(branchStatus("", 5).fresh, []);
+});

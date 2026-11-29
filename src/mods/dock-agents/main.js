@@ -5,24 +5,20 @@
 //
 // Agents in grouped or priority views; parents take their most urgent sub-agent's place.
 
-import { View, div, image, svg } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, panes, focused, spaces, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, layout, checking, hc, home, readTextFile } from "herdr";
-import { featureMode, iconRail, requestFocus } from "../_feature.js";
-import { parseStatusline, formatPercent, contextEntry, keepEntry, contextTooltip } from "../../shared/claude.js";
+import { exitTitle, featureMode, focusedNow, iconRail, requestFocus } from "../_feature.js";
+import { parseStatusline, formatPercent, contextEntry, keepEntry, contextTooltip, isLocalClaude, sigOf, claudeKey } from "../../shared/claude.js";
 import { slashPath } from "../../shared/path.js";
 import { showTerminal } from "../_page.js";
+import { agentIcon, agentStatus } from "../_agent.js";
+import { cleanTitle, spaceTags } from "../../shared/agent-rows.js";
 
 // herdr-dock: per-agent context, refreshed this often and when the Claude agents listed change.
 const CONTEXT_MS = 15000;
 const LIST_CHECK_MS = 1000;
 
-// A local Claude Code agent: its session record and the statusline cache are on this machine.
-const isLocalClaude = (a) => !a.address.includes("/") && (a.app === "claude-code" || a.program?.key === "claude");
-// What a row's cached context is tied to besides the address: a different program in the
-// terminal (or its pane) means the entry is not this agent's.
-const sigOf = (a) => `${a.app ?? ""}|${a.program?.key ?? ""}|${a.pane}`;
-const claudeKey = () => agents().filter(isLocalClaude).map((a) => `${a.address}=${sigOf(a)}`).join(",");
 const sameEntry = (x, y) => x.sig === y.sig && x.pid === y.pid && x.createdMs === y.createdMs
   && x.sessionId === y.sessionId && x.usedPercent === y.usedPercent && x.stale === y.stale && x.seenMs === y.seenMs;
 
@@ -40,11 +36,6 @@ function find(node, id) {
 // modes belong to dock-core and its top-bar toggle / Ctrl+Alt+B.)
 const narrow = () => (find(layout(), "dock-left")?.size?.px ?? Infinity) < 160;
 
-// Drops what an agent puts before its title: a status glyph or spinner and the separator
-// after it ("✦  Working", "⠋ - Thinking"), and Codex's blinking "[ ! ] " / "[ . ] " mark.
-// Stops at an opening bracket or quote, so a title that starts with one ("[web] login") keeps it.
-const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
-
 function leadPanes(all) {
   const leads = new Map();
   for (const p of all) {
@@ -58,8 +49,8 @@ function leadPanes(all) {
 
 function title(tab, l) {
   const prog = l?.program?.name;
-  const live = clean(l?.title);
-  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
+  const live = cleanTitle(l?.title);
+  // cleanTitle() would strip a path's leading ~ or /: test the title with only its status glyph gone.
   const path = /^[~/]|^[A-Za-z]:\\/.test((l?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
   const telling = live && live !== (l?.terminal ?? l?.address) && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
@@ -87,12 +78,6 @@ function duration(ms) {
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d`;
 }
 
-// The agent's icon from the app's program table: a one-color glyph or a picture.
-function icon(p, size, color) {
-  if (!p?.icon) return null;
-  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
-}
-
 export default class Agents extends View {
   init(_props, cx) {
     if (props()?.sortMenu) return;
@@ -109,7 +94,7 @@ export default class Agents extends View {
     this.contextKey = null;
     if (checking()) return;
     cx.timer.every(CONTEXT_MS, (cx) => this.refreshContext(cx));
-    cx.timer.every(LIST_CHECK_MS, (cx) => { if (claudeKey() !== this.contextKey) this.refreshContext(cx); });
+    cx.timer.every(LIST_CHECK_MS, (cx) => { if (claudeKey(agents()) !== this.contextKey) this.refreshContext(cx); });
   }
 
   // The row's context entry, only while it is still the same local Claude agent it was read for.
@@ -146,7 +131,7 @@ export default class Agents extends View {
   // One read at a time; a request meanwhile runs once more after it. Entries for agents that
   // left the list or changed program are dropped before the read; any failure clears them all.
   refreshContext(cx) {
-    const key = claudeKey();
+    const key = claudeKey(agents());
     if (key !== this.contextKey) {
       const now = new Map(agents().filter(isLocalClaude).map((a) => [a.address, sigOf(a)]));
       for (const [addr, e] of this.context) if (now.get(addr) !== e.sig) this.context.delete(addr);
@@ -264,7 +249,7 @@ export default class Agents extends View {
   subRow(t, s, shown, compact) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
-    const pic = icon(k.program, 14, t.foreground);
+    const pic = agentIcon(k.program, 14, t.foreground);
     const on = k.address === shown;
     return h_flex()
       .id(`sub-${k.address}`)
@@ -289,19 +274,14 @@ export default class Agents extends View {
 
   // compact: a ! for blocked where a header already says "Needs you".
   status(t, a, compact = false) {
-    const color = t[a.status] ?? t.dim;
-    if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
-    if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
-    if (a.status === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
-    // Idle: a ring; done: a dot.
-    if (a.status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
-    return div().size(7).mx(3).flex_none().rounded(4).bg(a.status === "done" ? color : t.dim + "00");
+    return agentStatus(t, a, compact);
   }
+
 
   // The "Agents" header with the sort button (the sort menu opens on this mod). `onTitle`
   // (collapsed): the title takes focus, and the row is 31 px instead of 41 so it fits the
-  // 32 px collapsed block.
-  header(t, sort, onTitle) {
+  // 32 px collapsed block. `exit`: this is the focused feature, so the title brings the other sections back.
+  header(t, sort, onTitle, exit = false) {
     const title = div().text_size(11.5).font_medium().text_color(t.dim).child("Agents");
     return h_flex()
       .px(16)
@@ -313,7 +293,7 @@ export default class Agents extends View {
       .justify_between()
       .child(onTitle
         ? title.id("dock-agents-title").flex_1().cursor_pointer().hover((s) => s.text_color(t.foreground)).tooltip("Show Agents").on_click(() => onTitle())
-        : title)
+        : exit ? exitTitle(title.flex_1(), t, "dock-agents-title") : title)
       .child(
         div()
           .id("ag-sort")
@@ -399,7 +379,12 @@ export default class Agents extends View {
     // agent's own title, never an automatic tab number unless two rows would
     // otherwise read the same.
     // Read the pane snapshot once: every host read copies the whole list into JS.
-    const leads = leadPanes(panes());
+    const ps = panes();
+    const leads = leadPanes(ps);
+    // herdr-dock: two spaces with one name (a checkout and its worktree) read apart by branch.
+    const branches = new Map(ps.map((p) => [p.pane, p.branch]));
+    const tags = spaceTags(list, (a) => branches.get(a.pane) ?? null);
+    const spaceName = (a) => tags.get(a.address) ?? a.space_name;
     const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
     const labels = new Map(list.map(a => {
       const tab = tabs.get(a.tab);
@@ -409,13 +394,13 @@ export default class Agents extends View {
     const label = (a) => labels.get(a.address);
     const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
     const seen = {};
-    for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
+    for (const a of list) { const k = `${spaceName(a)}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
     for (const a of list) {
-      if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
+      if (detail.get(a.address) == null && seen[`${spaceName(a)}\u0000`] > 1) detail.set(a.address, label(a));
     }
 
     const row = (a, i, subs = []) => {
-      const pic = icon(a.program, 16, t.foreground);
+      const pic = agentIcon(a.program, 16, t.foreground);
       const more = detail.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
@@ -456,7 +441,7 @@ export default class Agents extends View {
       // Under a space header the space goes without saying; an automatic tab number says nothing.
       // Without a space header above (priority, pinned) the row names its space.
       const full = byPriority || isPinned;
-      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+      const name = full ? spaceName(a) || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
       return h_flex()
         .id(`ag-${a.address}`)
         .px(8)
@@ -502,7 +487,7 @@ export default class Agents extends View {
       const r = rankOf(a) || RANK.idle;
       const id = byPriority ? `sec-${r}` : `sp-${a.space}`;
       if (groups.at(-1)?.id === id) groups.at(-1).members.push(a);
-      else groups.push({ id, label: byPriority ? SECTION[r] : a.space_name || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
+      else groups.push({ id, label: byPriority ? SECTION[r] : spaceName(a) || "", status: byPriority ? SECTION_STATUS[r] : null, members: [a] });
     }
 
     // A group's header; it folds the group. Folded, it says how many and the most urgent state.
@@ -543,7 +528,7 @@ export default class Agents extends View {
       .border_t(1)
       .border_color(t.border)
       .text_size(13)
-      .when(!collapsed, (el) => el.child(this.header(t, sort, null)))
+      .when(!collapsed, (el) => el.child(this.header(t, sort, null, focusedNow(myId, props()?.dockRegion))))
       .when(list.length === 0 && !collapsed, (el) =>
         el.child(div().px(12).text_size(12).text_color(t.dim).child("No agent status yet. Agents show up here when they report their status. Older versions and agents inside tmux may not.")),
       )

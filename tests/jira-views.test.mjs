@@ -2,7 +2,11 @@
 // sections a tab's rows are split into, and the count on a tab.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ALL_JQL, pickTab, sectionsFor, stepTab, tabCountText, tabList, todayCount } from "../src/shared/jira/views.js";
+import {
+  ALL_JQL, attentionFailure, attentionRejected, attentionTip, countTip, countTone, dropAttention, keepAttention, listSections, pickTab, sectionsFor, stepTab, tabAttentionJql, tabCountText, tabList,
+  tabReload, todayCount, withAttention,
+} from "../src/shared/jira/views.js";
+import { attentionJql, parseSeverity, severitySections } from "../src/shared/jira/severity.js";
 import { BUILTIN_FILTERS } from "../src/shared/jira/jql.js";
 
 const views = [{ id: "sec", name: "Security", jql: "project = SEC", group: "type" }, { id: "all", name: "Everything", jql: "assignee = currentUser()", group: null }];
@@ -17,14 +21,14 @@ test("tabList: Today, views, Mine, All; a view can replace a built-in", () => {
 
 test("tabList: the built-in tabs and what a view replaces", () => {
   const [today, sec, mine, all] = tabList(views, { today: true });
-  assert.deepEqual(today, { id: "today", name: "Today", kind: "today", jql: null, group: null, filters: false, button: null });
-  assert.deepEqual(sec, { id: "sec", name: "Security", kind: "search", jql: "project = SEC", group: "type", filters: false, button: null });
-  assert.deepEqual(mine, { id: "mine", name: "Mine", kind: "search", jql: BUILTIN_FILTERS[0].jql, group: null, filters: false, button: null });
-  assert.deepEqual(all, { id: "all", name: "Everything", kind: "search", jql: "assignee = currentUser()", group: null, filters: true, button: null });
+  assert.deepEqual(today, { id: "today", name: "Today", kind: "today", jql: null, group: null, filters: false, button: null, severity: null });
+  assert.deepEqual(sec, { id: "sec", name: "Security", kind: "search", jql: "project = SEC", group: "type", filters: false, button: null, severity: null });
+  assert.deepEqual(mine, { id: "mine", name: "Mine", kind: "search", jql: BUILTIN_FILTERS[0].jql, group: null, filters: false, button: null, severity: null });
+  assert.deepEqual(all, { id: "all", name: "Everything", kind: "search", jql: "assignee = currentUser()", group: null, filters: true, button: null, severity: null });
   assert.equal(ALL_JQL, "assignee = currentUser() ORDER BY updated DESC");
   const [m, a] = tabList([], { today: false });
   assert.deepEqual(m, mine);
-  assert.deepEqual(a, { id: "all", name: "All", kind: "search", jql: ALL_JQL, group: null, filters: true, button: null });
+  assert.deepEqual(a, { id: "all", name: "All", kind: "search", jql: ALL_JQL, group: null, filters: true, button: null, severity: null });
 });
 
 test("tabList: a view's button rides on its tab, a built-in's too", () => {
@@ -33,10 +37,21 @@ test("tabList: a view's button rides on its tab, a built-in's too", () => {
   assert.deepEqual(tabs.map((t) => [t.id, t.button]), [["today", null], ["sec", b], ["mine", null], ["all", b]]);
 });
 
+test("tabList: a view's severity rides on its tab, a built-in's too, and is null otherwise", () => {
+  const sev = { field: "customfield_10001", unrated: "No severity", levels: [{ values: ["High"], label: "S1", color: "red", attention: true }] };
+  const tabs = tabList([
+    { id: "sec", name: "Security", jql: "x", group: "severity", button: null, severity: sev },
+    { id: "mine", name: "My bugs", jql: "y", group: "severity", button: null, severity: sev },
+    { id: "ops", name: "Ops", jql: "z", group: null, button: null, severity: null },
+    { id: "web", name: "Web", jql: "w", group: null },
+  ], { today: true });
+  assert.deepEqual(tabs.map((t) => [t.id, t.group, t.severity]), [["today", null, null], ["sec", "severity", sev], ["ops", null, null], ["web", null, null], ["mine", "severity", sev], ["all", null, null]]);
+});
+
 test("tabList: a view with id mine replaces Mine in place, keeping its filters", () => {
   const tabs = tabList([{ id: "mine", name: "My bugs", jql: "type = Bug", group: "type" }], { today: false });
   assert.deepEqual(tabs.map((t) => t.id), ["mine", "all"]);
-  assert.deepEqual(tabs[0], { id: "mine", name: "My bugs", kind: "search", jql: "type = Bug", group: "type", filters: false, button: null });
+  assert.deepEqual(tabs[0], { id: "mine", name: "My bugs", kind: "search", jql: "type = Bug", group: "type", filters: false, button: null, severity: null });
 });
 
 test("pickTab: a removed tab falls back to the first", () => {
@@ -135,4 +150,120 @@ test("tabFilters: the All tab's own search first, then the page's filters", () =
   // A view that replaces All: its search, under its name.
   const replaced = tabList(views, { today: false }).find((t) => t.id === "all");
   assert.deepEqual(tabFilters(replaced, list)[0], { id: "all", name: "Everything", jql: "assignee = currentUser()", source: "builtin" });
+});
+
+test("countTone / attentionTip", () => {
+  assert.equal(countTone({ total: 3, attention: 1 }), "attention");
+  assert.equal(countTone({ problem: { message: "x" }, attention: 2 }), "problem");
+  assert.equal(countTone({ total: 3, attention: 0 }), "plain");
+  assert.equal(attentionTip({ attention: 2 }), "2 need attention now");
+  assert.equal(attentionTip({ total: 2 }), null);
+});
+
+test("countTone / attentionTip: no count at all, and a count that never heard of attention", () => {
+  assert.equal(countTone(undefined), "plain");
+  assert.equal(countTone(null), "plain");
+  assert.equal(countTone({}), "plain");
+  assert.equal(countTone({ total: 4 }), "plain");
+  assert.equal(attentionTip(undefined), null);
+  assert.equal(attentionTip({ attention: 0 }), null);
+  assert.equal(attentionTip({ attention: 1 }), "1 needs attention now");
+});
+
+const severity = parseSeverity({ field: "customfield_10001", levels: [
+  { values: ["Highest", "High"], label: "S1", color: "red", attention: true },
+  { values: ["Medium"], label: "S2", color: "orange" },
+  { values: ["Low"], label: "S3", color: "gray" } ] }, "v").severity;
+
+test("tabAttentionJql: a tab with severity asks for its source's open tickets at an attention level; any other, nothing", () => {
+  const jql = "project = X ORDER BY updated DESC";
+  assert.equal(tabAttentionJql({ id: "sec", severity }, jql), attentionJql(jql, severity));
+  assert.equal(tabAttentionJql({ id: "mine", severity: null }, jql), null);
+  const calm = { ...severity, levels: severity.levels.map((l) => ({ ...l, attention: false })) };
+  assert.equal(tabAttentionJql({ id: "sec", severity: calm }, jql), null);
+});
+
+test("keepAttention: a tab's new count keeps the attention number it had until its own attention search answers", () => {
+  const problem = { kind: "badjql", message: "x" };
+  assert.deepEqual(keepAttention({ total: 3, attention: 2 }, { total: 4 }, true), { total: 4, attention: 2 });
+  assert.deepEqual(keepAttention({ total: 3, attention: 2 }, { problem }, true), { problem, attention: 2 });
+  assert.deepEqual(keepAttention({ total: 3, attention: 0 }, { total: 4 }, true), { total: 4, attention: 0 });
+  assert.deepEqual(keepAttention({ total: 3 }, { total: 4 }, true), { total: 4 });
+  assert.deepEqual(keepAttention(undefined, { total: 4 }, true), { total: 4 });
+  // A tab with no attention search (now): none kept.
+  assert.deepEqual(keepAttention({ total: 3, attention: 2 }, { total: 4 }, false), { total: 4 });
+});
+
+test("withAttention: the attention search's answer on the tab's count; no count, or no number, changes nothing", () => {
+  assert.deepEqual(withAttention({ total: 4, loading: true }, 2), { total: 4, loading: true, attention: 2 });
+  assert.deepEqual(withAttention({ total: 4, attention: 2 }, 0), { total: 4, attention: 0 });
+  assert.deepEqual(withAttention({ total: 4, attention: 2 }, undefined), { total: 4, attention: 2 });
+  assert.equal(withAttention(undefined, 2), undefined);
+});
+
+test("countTip: a failed search says why; else the attention tip; else none", () => {
+  assert.equal(countTip({ problem: { message: "Bad JQL.", hint: "Fix it." }, attention: 2 }), "Bad JQL. Fix it.");
+  assert.equal(countTip({ problem: { message: "Bad JQL." } }), "Bad JQL.");
+  assert.equal(countTip({ total: 3, attention: 2 }), "2 need attention now");
+  assert.equal(countTip({ total: 3, attention: 1 }), "1 needs attention now");
+  assert.equal(countTip({ total: 3, attention: 0 }), null);
+  assert.equal(countTip({ total: 3 }), null);
+  assert.equal(countTip(undefined), null);
+});
+
+test("listSections: a tab grouped by severity gets the box and the severity sections; any other, no box and sectionsFor's", () => {
+  const rows = [
+    { key: "A-1", type: "Bug", severity: "High", category: "new" }, { key: "A-2", type: "Task", severity: "Low", category: "indeterminate" },
+    { key: "A-3", type: "Bug", severity: null, category: "done" },
+  ];
+  assert.deepEqual(listSections(rows, { group: "severity", severity }), severitySections(rows, severity));
+  assert.deepEqual(listSections(rows, { group: "type", severity }), { attention: null, sections: sectionsFor(rows, "type") });
+  assert.deepEqual(listSections(rows, { group: null, severity: null }), { attention: null, sections: sectionsFor(rows, null) });
+  // No level asks for attention: no box, the sections all the same.
+  const calm = { ...severity, levels: severity.levels.map((l) => ({ ...l, attention: false })) };
+  assert.deepEqual(listSections(rows, { group: "severity", severity: calm }), { attention: null, sections: severitySections(rows, calm).sections });
+  // "severity" without a block (the settings never give one): one section over every row, as before.
+  assert.deepEqual(listSections(rows, { group: "severity", severity: null }), { attention: null, sections: sectionsFor(rows, null) });
+});
+
+test("tabReload: a changed search starts a tab over; a changed severity alone searches it again; else it is kept", () => {
+  const tab = { id: "sec", jql: "project = SEC", severity: null };
+  // New, or another search: starts over (as before severity).
+  assert.equal(tabReload(undefined, tab), "restart");
+  assert.equal(tabReload(tab, { ...tab, jql: "project = X" }), "restart");
+  assert.equal(tabReload(tab, { ...tab, jql: "project = X", severity }), "restart");
+  // Nothing changed, or the same block parsed again (another object): kept.
+  assert.equal(tabReload(tab, { ...tab }), "keep");
+  assert.equal(tabReload({ ...tab, severity }, { ...tab, severity: JSON.parse(JSON.stringify(severity)) }), "keep");
+  // The same search with a block added, removed or changed: searched again.
+  assert.equal(tabReload(tab, { ...tab, severity }), "research");
+  assert.equal(tabReload({ ...tab, severity }, tab), "research");
+  assert.equal(tabReload({ ...tab, severity }, { ...tab, severity: { ...severity, field: "priority" } }), "research");
+  const calmer = { ...severity, levels: severity.levels.map((l) => ({ ...l, attention: false })) };
+  assert.equal(tabReload({ ...tab, severity }, { ...tab, severity: calmer }), "research");
+  const relabelled = { ...severity, levels: severity.levels.map((l, i) => (i ? l : { ...l, label: "Top" })) };
+  assert.equal(tabReload({ ...tab, severity }, { ...tab, severity: relabelled }), "research");
+});
+
+test("dropAttention: a tab's count without its attention number, the rest kept; no count stays none", () => {
+  const problem = { kind: "badjql", message: "x" };
+  assert.deepEqual(dropAttention({ total: 4, attention: 2 }), { total: 4 });
+  assert.deepEqual(dropAttention({ problem, attention: 2, loading: true }), { problem, loading: true });
+  assert.deepEqual(dropAttention({ total: 4 }), { total: 4 });
+  assert.equal(dropAttention(undefined), undefined);
+});
+
+test("attentionFailure: a rejected or forbidden token takes the page; Jira refusing the search is said; the rest stays quiet", () => {
+  assert.equal(attentionFailure("auth"), "page");
+  assert.equal(attentionFailure("forbidden"), "page");
+  assert.equal(attentionFailure("invalid"), "rejected");
+  for (const kind of ["offline", "timeout", "server", "tls", "notfound", "unknown"]) assert.equal(attentionFailure(kind), "quiet", kind);
+});
+
+test("attentionRejected: a rejection is said only while the tab asks the same search", () => {
+  const rejection = { jql: "(project = X) AND cf[10001] in (\"Critcal\") AND statusCategory != Done", message: "Jira refused the request." };
+  assert.equal(attentionRejected(rejection, rejection.jql), "Jira refused the request.");
+  assert.equal(attentionRejected(rejection, "(project = X) AND cf[10001] in (\"Critical\") AND statusCategory != Done"), null);
+  assert.equal(attentionRejected(rejection, null), null);
+  assert.equal(attentionRejected(undefined, rejection.jql), null);
 });

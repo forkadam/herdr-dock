@@ -3,25 +3,28 @@ import { dirname, join, resolve } from "node:path";
 import { homedir, hostname } from "node:os";
 import { spawnSync } from "node:child_process";
 import { buildAll, ROOT } from "./build.mjs";
-import { LOCAL_REL, mergeWithLocal, migrationPlan, parseConfig, parseLocal } from "../src/shared/config.js";
+import { LOCAL_REL, mergeWithLocal, migrationPlan, missingMods, parseConfig, parseLocal, withoutMissing } from "../src/shared/config.js";
 import { buildLayout } from "../src/shared/layout.js";
 import { rightStateFromShared } from "../src/shared/panel.js";
 import { slashPath } from "../src/shared/path.js";
 import { BINDINGS, mergeKeys, SECTION } from "./keys.mjs";
 import { resolveAppHome } from "./app-home.mjs";
 import { setupStatusline } from "../src/app/statusline-setup.js";
+import { setupHints } from "../src/app/hints-setup.js";
 import { AGY_MARK } from "../src/shared/statusline.js";
 import { browserOf } from "../src/shared/browser/config.js";
-import { binRel } from "../src/shared/browser/session.js";
-import { ensureChrome, installAgentBrowser, installSkills, removeBrowser, removeSkills, skillTargets, skillText } from "../src/app/browser-install.js";
+import { BROWSER_REL, binRel } from "../src/shared/browser/session.js";
+import { endResult, startResult } from "../src/shared/browser/setup-result.js";
+import { MISSING_CHROME, ensureChrome, installAgentBrowser, installSkills, removeBrowser, removeSkills, skillTargets, skillText, writeSetupResult } from "../src/app/browser-install.js";
 
 const args = process.argv.slice(2);
 const dry = args.includes("--dry-run");
 const noStatusline = args.includes("--no-statusline");
+const noHints = args.includes("--no-hints");
 const noSkills = args.includes("--no-skills");
 const appHome = resolveAppHome(args);
 if (!appHome) {
-  console.error("usage: node scripts/deploy.mjs [--app-home <dir>] [--dry-run] [--no-statusline] [--no-skills]");
+  console.error("usage: node scripts/deploy.mjs [--app-home <dir>] [--dry-run] [--no-statusline] [--no-hints] [--no-skills]");
   process.exit(1);
 }
 const say = (s) => console.log((dry ? "[dry-run] " : "") + s);
@@ -50,9 +53,30 @@ if (!local.ok) fail(`invalid local file ${slashPath(localPath)}: ${local.error}`
 // Build with this PC's right panel state (Herdr's shared.json) so a deploy keeps it.
 let sharedState = null;
 try { sharedState = JSON.parse(readFileSync(join(appHome, "shared.json"), "utf8").replace(/^\uFEFF/, "")); } catch { sharedState = null; }
-const merged = mergeWithLocal(parsed.config, host, local.local);
+// Placed mods that aren't installed in this app home are left out of the layout (a local file copied from another
+// machine, or a mod removed since): never a block naming a mod that isn't there.
+const placed = mergeWithLocal(parsed.config, host, local.local);
+const missing = missingMods(placed, (id) => existsSync(join(appHome, "mods", id, "mod.json")));
+if (missing.size) console.log(`left out of the layout (not installed): ${[...missing].join(", ")}`);
+const merged = withoutMissing(placed, missing);
 const layout = buildLayout(merged, rightStateFromShared(sharedState));
 const browser = browserOf(merged);
+
+// The browser setup records its outcome for the Dock layout dialog (herdr-dock/browser/setup-result.json): running now,
+// ok / failed / unsupported at the browser step. Only when the browser is on or has been set up here, so a deploy of a
+// never-enabled browser creates no folder; never on a dry run. A deploy that stops before the browser step ends it as failed.
+const browserAction = browser.enabled ? "on" : "off";
+const recordBrowser = !dry && (browser.enabled || existsSync(join(appHome, BROWSER_REL)));
+let browserEnded = false;
+const endBrowser = (outcome, message) => {
+  if (!recordBrowser) return;
+  browserEnded = true;
+  writeSetupResult(appHome, endResult(browserAction, outcome, message, Date.now()));
+};
+if (recordBrowser) {
+  writeSetupResult(appHome, startResult(browserAction, Date.now()));
+  process.on("exit", () => { if (!browserEnded) endBrowser("failed", "deploy stopped before the browser step finished"); });
+}
 
 // Read and validate keys.json before any write.
 const keysPath = join(appHome, "keys.json");
@@ -133,14 +157,26 @@ if (existsSync(claudeHome)) {
   say(`install the status-line writer: ${join(claudeHome, "herdr-statusline-cache.mjs")}`);
   if (!dry) cpSync(join(ROOT, "scripts/herdr-statusline-cache.mjs"), join(claudeHome, "herdr-statusline-cache.mjs"));
   // Claude Code's statusLine runs the writer installed with dock-quotas (no status line of your own needed).
-  if (noStatusline) console.log("--no-statusline: leaving ~/.claude/settings.json alone");
+  let statusChanged = false; // the status line backed settings.json up and changed it: the hints keep that backup
+  if (noStatusline) console.log("--no-statusline: leaving the status line alone");
   else {
     const writer = slashPath(join(appHome, "mods/dock-quotas/herdr-statusline-cache.mjs"));
     try {
       const r = setupStatusline({ claudeHome, writer, dry });
+      statusChanged = r.changed;
       say(`status line: ${r.message}`);
     } catch (e) {
       console.error(`status line setup failed (Quotas offers Set up): ${e.message}`);
+    }
+  }
+  // The Render panel's diagram hints: Claude Code's SessionStart and UserPromptSubmit hooks run herdr-hint.mjs.
+  if (noHints) console.log("--no-hints: leaving the diagram-hint hooks out");
+  else {
+    try {
+      const r = setupHints({ claudeHome, script: slashPath(join(appHome, "mods/dock-render/herdr-hint.mjs")), dry, backup: !statusChanged });
+      say(`diagram hints: ${r.message}`);
+    } catch (e) {
+      console.error(`diagram hints setup failed: ${e.message}`);
     }
   }
 } else {
@@ -163,11 +199,17 @@ if (existsSync(agyHome) && !noStatusline) {
 // the binary and the skill are removed. The signed-in profile is left alone either way.
 const skillTargetList = skillTargets({});
 try {
+  let outcome = ["ok", ""];
   if (browser.enabled) {
     const r = await installAgentBrowser({ appHome, dry, say });
-    if (r !== "unsupported") {
+    if (r === "unsupported") outcome = ["unsupported", "no agent-browser build for this computer"];
+    else {
       // A browser that can't start is a failed deploy, even though everything else went in.
-      if (ensureChrome({ bin: join(appHome, binRel(process.platform)), chrome: browser.chrome, dry, say }) === "failed") process.exitCode = 1;
+      const chrome = ensureChrome({ bin: join(appHome, binRel(process.platform)), chrome: browser.chrome, dry, say });
+      if (chrome === "failed") {
+        process.exitCode = 1;
+        outcome = ["failed", "Chrome couldn't be set up"];
+      } else if (chrome === "missing") outcome = ["failed", MISSING_CHROME]; // recorded only: the exit code stays 0
       if (noSkills) console.log("--no-skills: not writing the dock-browser skill");
       else {
         const template = readFileSync(join(ROOT, "src/app/browser-skill.md"), "utf8");
@@ -178,9 +220,11 @@ try {
     removeSkills({ targets: skillTargetList, dry, say });
     removeBrowser({ appHome, dry, say });
   }
+  endBrowser(...outcome);
 } catch (e) {
   console.error(`browser setup failed (run node mods/dock-browser/herdr-browser-setup.mjs to retry): ${e.message}`);
   process.exitCode = 1;
+  endBrowser("failed", String(e.message).split("\n")[0]);
 }
 
 if (!hasKeys) {

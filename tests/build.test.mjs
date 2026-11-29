@@ -1,3 +1,4 @@
+import { agyWriterCommand } from "../src/shared/statusline.js";
 import { slashPath } from "../src/shared/path.js";
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
@@ -164,8 +165,25 @@ test("deploy installs the status-line writer into an existing Claude folder, and
     assert.ok(existsSync(writer) && existsSync(join(tmp, "mods/dock-quotas/herdr-statusline-setup.mjs")));
     assert.equal(JSON.parse(readFileSync(join(claude, "settings.json"), "utf8")).statusLine.command, `node "${slashPath(writer)}"`);
     assert.match(r.stdout, /status line: Add a status line/);
+    // The diagram hints: both hook entries run the script installed with dock-render. There was no settings.json
+    // before this deploy, so there is nothing to back up.
+    const settings = JSON.parse(readFileSync(join(claude, "settings.json"), "utf8"));
+    const script = slashPath(join(tmp, "mods/dock-render/herdr-hint.mjs"));
+    assert.ok(existsSync(script));
+    assert.deepEqual(settings.hooks.SessionStart.map((g) => g.hooks[0].command), [`node "${script}" session`]);
+    assert.deepEqual(settings.hooks.UserPromptSubmit.map((g) => g.hooks[0].command), [`node "${script}" prompt`]);
+    assert.equal(existsSync(join(claude, "settings.json.bak-herdr-dock")), false);
     const again = run(["--app-home", tmp], { DOCK_SKIP_CHECK: "1", DOCK_CLAUDE_HOME: claude });
     assert.match(again.stdout, /status line: the Claude status line already feeds herdr-dock/);
+    assert.match(again.stdout, /diagram hints: already/);
+    assert.deepEqual(JSON.parse(readFileSync(join(claude, "settings.json"), "utf8")), settings);
+    // --no-hints leaves the hooks out.
+    const plain = mkdtempSync(join(tmpdir(), "dock-claude-"));
+    try {
+      const r3 = run(["--app-home", tmp, "--no-hints"], { DOCK_SKIP_CHECK: "1", DOCK_CLAUDE_HOME: plain });
+      assert.equal(r3.status, 0, r3.stderr);
+      assert.equal(JSON.parse(readFileSync(join(plain, "settings.json"), "utf8")).hooks, undefined);
+    } finally { rmSync(plain, { recursive: true, force: true }); }
     const missing = join(tmpdir(), "dock-claude-missing-" + process.pid);
     const r2 = run(["--app-home", tmp], { DOCK_SKIP_CHECK: "1", DOCK_CLAUDE_HOME: missing });
     assert.equal(r2.status, 0, r2.stderr);
@@ -272,7 +290,7 @@ test("deploy sets up Antigravity's status line too, when its folder exists", () 
     assert.equal(r.status, 0, r.stderr);
     const s = JSON.parse(readFileSync(join(agy, "settings.json"), "utf8"));
     assert.deepEqual(s.trustedWorkspaces, ["/p"]);
-    assert.equal(s.statusLine.command, `node "${slashPath(join(tmp, "mods/dock-quotas/herdr-agy-statusline.mjs"))}"`);
+    assert.equal(s.statusLine.command, agyWriterCommand(slashPath(join(tmp, "mods/dock-quotas/herdr-agy-statusline.mjs"))));
     assert.ok(existsSync(join(tmp, "mods/dock-quotas/herdr-agy-statusline.mjs")));
     assert.match(r.stdout, /Antigravity status line: /);
     // No Antigravity folder: nothing is created.
@@ -338,5 +356,87 @@ test("deploy exits 1 when the browser can't be set up (Chrome install fails), af
     assert.equal(r.status, 1, r.stderr + r.stdout);
     assert.match(r.stdout + r.stderr, /Chrome install failed \(exit 3\)/);
     assert.ok(existsSync(join(tmp, "mods/dock-core/main.js")));
+    const res = JSON.parse(readFileSync(join(tmp, "herdr-dock/browser/setup-result.json"), "utf8"));
+    assert.deepEqual({ ...res, at: typeof res.at }, { state: "failed", at: "number", action: "on", message: "Chrome couldn't be set up" });
   } finally { rmSync(tmp, { recursive: true, force: true }); }
+});
+
+// A deploy with the browser on, agent-browser already at the pinned version in `tmp` and a Chrome path that exists.
+function browserReadyHome(tmp, local) {
+  const pins = JSON.parse(readFileSync("src/shared/browser/pins.json", "utf8"));
+  const bin = join(tmp, "herdr-dock/browser/bin/agent-browser");
+  mkdirSync(join(tmp, "herdr-dock/browser/bin"), { recursive: true });
+  writeFileSync(bin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  writeFileSync(`${bin}.version`, `${pins.version}\n`);
+  writeFileSync(join(tmp, "herdr-dock/local.json"), JSON.stringify({ v: 1, browser: local }));
+}
+const setupResult = (tmp) => JSON.parse(readFileSync(join(tmp, "herdr-dock/browser/setup-result.json"), "utf8"));
+
+test("deploy records the browser setup: ok when it is on, ok with action off when it is turned off; a dry run writes nothing", () => {
+  const tmp = tmpHome();
+  try {
+    browserReadyHome(tmp, { enabled: true, chrome: process.execPath });
+    const dry = run(["--app-home", tmp, "--dry-run", "--no-skills", "--no-statusline"]);
+    assert.equal(dry.status, 0, dry.stderr + dry.stdout);
+    assert.equal(existsSync(join(tmp, "herdr-dock/browser/setup-result.json")), false);
+    const on = run(["--app-home", tmp, "--no-skills", "--no-statusline"], { DOCK_SKIP_CHECK: "1" });
+    assert.equal(on.status, 0, on.stderr + on.stdout);
+    const a = setupResult(tmp);
+    assert.deepEqual({ ...a, at: typeof a.at }, { state: "ok", at: "number", action: "on", message: "" });
+    writeFileSync(join(tmp, "herdr-dock/local.json"), JSON.stringify({ v: 1, browser: { enabled: false } }));
+    const off = run(["--app-home", tmp, "--no-statusline"], { DOCK_SKIP_CHECK: "1" });
+    assert.equal(off.status, 0, off.stderr + off.stdout);
+    const b = setupResult(tmp);
+    assert.deepEqual({ ...b, at: typeof b.at }, { state: "ok", at: "number", action: "off", message: "" });
+    assert.equal(existsSync(join(tmp, "herdr-dock/browser/bin")), false);
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test("deploy: a configured Chrome that isn't there is recorded failed, and the exit code stays 0", () => {
+  const tmp = tmpHome();
+  try {
+    browserReadyHome(tmp, { enabled: true, chrome: join(tmp, "no-such-chrome") });
+    const r = run(["--app-home", tmp, "--no-skills", "--no-statusline"], { DOCK_SKIP_CHECK: "1" });
+    assert.equal(r.status, 0, r.stderr + r.stdout);
+    const res = setupResult(tmp);
+    assert.deepEqual({ ...res, at: typeof res.at }, { state: "failed", at: "number", action: "on", message: "the Chrome set in browser.chrome was not found" });
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test("deploy that stops before the browser step leaves a failed result, not a running one", () => {
+  const tmp = tmpHome();
+  try {
+    mkdirSync(join(tmp, "herdr-dock"), { recursive: true });
+    writeFileSync(join(tmp, "herdr-dock/local.json"), JSON.stringify({ v: 1, browser: { enabled: true } }));
+    writeFileSync(join(tmp, "keys.json"), "{nope");
+    const r = run(["--app-home", tmp, "--no-statusline"], { DOCK_SKIP_CHECK: "1" });
+    assert.equal(r.status, 1, r.stderr + r.stdout);
+    assert.match(r.stderr, /keys\.json is not valid JSON/);
+    const res = setupResult(tmp);
+    assert.deepEqual({ ...res, at: typeof res.at }, { state: "failed", at: "number", action: "on", message: "deploy stopped before the browser step finished" });
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test("deploy's first run into Claude settings keeps one backup of the original, and --no-statusline says what it leaves", () => {
+  const tmp = tmpHome();
+  const claude = mkdtempSync(join(tmpdir(), "dock-claude-"));
+  try {
+    const original = JSON.stringify({ theme: "dark" }, null, 2) + "\n";
+    writeFileSync(join(claude, "settings.json"), original);
+    const r = run(["--app-home", tmp], { DOCK_SKIP_CHECK: "1", DOCK_CLAUDE_HOME: claude });
+    assert.equal(r.status, 0, r.stderr);
+    // Both the status line and the hints changed the file; the backup is still the file as it was.
+    const now = JSON.parse(readFileSync(join(claude, "settings.json"), "utf8"));
+    assert.ok(now.statusLine && now.hooks);
+    assert.equal(readFileSync(join(claude, "settings.json.bak-herdr-dock"), "utf8"), original);
+    const plain = mkdtempSync(join(tmpdir(), "dock-claude-"));
+    try {
+      const r2 = run(["--app-home", tmp, "--no-statusline"], { DOCK_SKIP_CHECK: "1", DOCK_CLAUDE_HOME: plain });
+      assert.match(r2.stdout, /--no-statusline: leaving the status line alone/);
+      assert.doesNotMatch(r2.stdout, /settings\.json alone/);
+    } finally { rmSync(plain, { recursive: true, force: true }); }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+    rmSync(claude, { recursive: true, force: true });
+  }
 });

@@ -1,27 +1,36 @@
-// The Render panel's helper: an agent's session log (or a Markdown file) in, Markdown segments and rendered Mermaid
-// diagrams out, for dock-render. Bundled with beautiful-mermaid (MIT) into mods/dock-render/herdr-render.mjs, so
-// nothing needs installing. Run with one JSON argument; prints one JSON line.
+// The Render panel's helper: an agent's session log (or a Markdown file) in, the conversation, reply blocks with their
+// copies and rendered Mermaid diagrams out, for dock-render. Bundled with beautiful-mermaid and marked (MIT) into
+// mods/dock-render/herdr-render.mjs, so nothing needs installing. Run with one JSON argument; prints one JSON line.
 //
-//   { mode: "claude", transcript, cacheDir, relBase, theme }        Claude Code's session transcript
-//   { mode: "codex", cwd, codexHome?, now?, cacheDir, relBase, theme } the newest Codex rollout started in cwd
-//   { mode: "file", path, cacheDir, relBase, theme }                a Markdown file
+//   { mode: "claude", transcript, open?, cacheDir, relBase, theme, runsDir? } Claude Code's session transcript
+//   { mode: "codex", cwd, codexHome?, now?, open?, cacheDir, relBase, theme } the newest Codex rollout started in cwd
+//       -> { exchanges: rows (newest first), open: { [id]: { reply: blocks, buttons } }, diagrams, canHtml }, and for
+//          Claude hints: { state: "ok" | "silent" | "unknown", checked, at?, run? } (transcript.js, hintReach; run:
+//          the hint hook's record of its last run in the session, from runsDir — sent by the panel)
+//          open: exchanges opened by hand, whose blocks to send besides the newest three's; ids not there are ignored
+//   { mode: "file", path, cacheDir, relBase, theme }                a Markdown file -> { blocks, buttons, canHtml }
 //   { mode: "list", cwd }                                           the Markdown files under cwd
 //   { mode: "clear", cacheDir }                                     delete every rendered diagram
+//   { mode: "clip", html, text }                                    HTML and its plain text onto the macOS clipboard
 // After each read the cache is tidied: diagrams not shown for 14 days go, and past the 300 most recently used.
 //
 // Each picture (a Mermaid diagram, painted after rendering, or a ```figure) is drawn once:
 // <cacheDir>/<its id>-<hash of theme and look version>.svg, shown by the mod as image("<relBase>/<that file>"). One that
 // doesn't draw gives { error, source } instead (a figure's error is why, as prismantis words it).
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { renderMermaidSVG } from "beautiful-mermaid";
 import { flattenSvg } from "../shared/render/flatten.js";
-import { splitSegments } from "../shared/render/markdown.js";
+import { toBlocks, replyButtons } from "../shared/render/blocks.js";
+import { paginate } from "../shared/render/pages.js";
+import { collectFootnotes, footnotesBlock } from "../shared/render/footnotes.js";
+import { OPEN_NEWEST } from "../shared/render/view.js";
+import { copyHtml } from "./clipboard.js";
 import { cacheToPrune, themeKey } from "../shared/render/cache.js";
 import { mermaidColors, paintDiagram } from "../shared/render/paint.js";
 import { decideFigure, figureSvg } from "../shared/render/figure.js";
-import { codexCwd, readClaude, readCodex } from "../shared/render/transcript.js";
+import { codexCwd, exchangeRow, hintReach, readClaude, readCodex, replyText } from "../shared/render/transcript.js";
 import { slashPath } from "../shared/path.js";
 
 const MAX_LOG = 64 * 1024 * 1024; // a session log bigger than this is read from its last 64 MB
@@ -72,16 +81,64 @@ function render(seg, req, themeId) {
   }
 }
 
-function segments(text, req, themeId) {
-  return splitSegments(text).map((s) => (s.kind === "md" ? s : { ...s, ...render(s, req, themeId) }));
+// Formatted copies work through macOS's pasteboard only; elsewhere the panel hides the html buttons.
+const CAN_HTML = process.platform === "darwin";
+
+// A list of blocks with its pictures rendered.
+const drawn = (list, req, themeId) => list.map((b) => (b.kind === "mermaid" || b.kind === "figure" ? { ...b, ...render(b, req, themeId) } : b));
+
+// Text -> blocks, pictures rendered.
+function blocks(text, req, themeId) {
+  return drawn(toBlocks(text), req, themeId);
 }
+
+// An exchange's reply (not yet rendered): runs of text as blocks, with what arrived while Claude worked as markers
+// between them.
+function replyBlocks(ex) {
+  const out = [];
+  let run = [];
+  // Footnotes over the whole reply, so a note at its end matches a reference before a mid-turn marker.
+  const { marks, notes } = collectFootnotes(replyText(ex));
+  const flush = () => { if (run.length) out.push(...toBlocks(run.join("\n\n"), { marks })); run = []; };
+  for (const p of ex.parts) {
+    if (p.type === "text") { run.push(p.text); continue; }
+    flush();
+    out.push({ kind: "marker", by: p.by, event: p.event, text: p.text, bytes: new TextEncoder().encode(p.text).length });
+  }
+  flush();
+  if (notes.length) out.push(footnotesBlock(notes));
+  return out;
+}
+
+// One page of a list of blocks: { page, pageCount, list } (the page asked for, kept in range).
+function pageOf(list, asked) {
+  const pages = paginate(list);
+  const page = Math.max(0, Math.min(pages.length - 1, Number.isInteger(asked) ? asked : 0));
+  return { page, pageCount: pages.length, list: pages[page] };
+}
+
+const TURN_LINES = 12;
 
 function fromLog(read, lines, req, extra) {
   const themeId = themeKey(req.theme);
   const r = read(lines);
+  // The newest always come with their blocks (the panel can't know the ids of exchanges that arrived since its last
+  // read), plus the ones opened by hand.
+  const wanted = new Set([...r.exchanges.slice(0, OPEN_NEWEST).map((e) => e.id), ...(Array.isArray(req.open) ? req.open : [])]);
+  const open = {};
+  for (const ex of r.exchanges) {
+    if (!wanted.has(ex.id)) continue;
+    const lines = String(ex.text ?? "").split("\n");
+    const turnMore = lines.length > TURN_LINES && !(Array.isArray(req.full) && req.full.includes(ex.id));
+    const { page, pageCount, list } = pageOf(replyBlocks(ex), req.pages?.[ex.id]);
+    open[ex.id] = {
+      turn: blocks(turnMore ? lines.slice(0, TURN_LINES).join("\n") : ex.text, req, themeId), turnMore,
+      reply: drawn(list, req, themeId), page, pageCount, buttons: replyButtons(replyText(ex)),
+    };
+  }
   return {
-    ok: true, ...extra, prompt: r.prompt,
-    answer: r.answer ? { at: r.answer.at, segments: segments(r.answer.text, req, themeId) } : null,
+    ok: true, ...extra, canHtml: CAN_HTML,
+    exchanges: r.exchanges.map(exchangeRow), open,
     diagrams: r.diagrams.slice(0, MAX_DIAGRAMS).map((d) => ({ ...d, ...render(d, req, themeId) })),
   };
 }
@@ -125,10 +182,62 @@ function prune(cacheDir, options) {
   return n;
 }
 
+// hintReach, plus the hint hook's record of its run for the newest typed prompt (render-hint.js:
+// <runsDir>/<session id>/<prompt id>.json, the session id being the transcript's file name), when one reads.
+const ID = /^[A-Za-z0-9-]{1,128}$/;
+function reach(lines, transcript, runsDir) {
+  const r = hintReach(lines);
+  const id = basename(String(transcript)).replace(/\.jsonl$/, "");
+  if (!runsDir || !ID.test(id) || !ID.test(r.promptId ?? "")) return r;
+  try {
+    const run = JSON.parse(readFileSync(join(runsDir, id, `${r.promptId}.json`), "utf8"));
+    if (run && typeof run === "object" && !Array.isArray(run)) return { ...r, run };
+  } catch {}
+  return r;
+}
+
+// The hook's records not written for RUNS_MAX_AGE_MS (their sessions are over) and temp files an interrupted write
+// left (after an hour) deleted, in session folders and, from the earlier one-file-per-session layout, at the top; a
+// session folder left empty goes too. Other files are left alone. At most once a PRUNE_EVERY_MS (a marker file's date
+// says when), so a refresh doesn't list every record each time.
+const RUNS_MAX_AGE_MS = 14 * 86400e3;
+const PRUNE_EVERY_MS = 60e3;
+const PRUNE_MARK = ".pruned";
+const RECORD = /\.json(\.\d+\.tmp)?$/;
+function pruneRuns(runsDir) {
+  const mark = join(runsDir, PRUNE_MARK);
+  const now = Date.now();
+  try { if (now - statSync(mark).mtimeMs < PRUNE_EVERY_MS) return; } catch {}
+  let entries;
+  try { entries = readdirSync(runsDir); } catch { return; }
+  try { writeFileSync(mark, ""); } catch {}
+  const stale = (path, name) => {
+    if (!RECORD.test(name)) return false;
+    try {
+      if (now - statSync(path).mtimeMs <= (name.endsWith(".tmp") ? 3600e3 : RUNS_MAX_AGE_MS)) return false;
+      rmSync(path, { force: true });
+      return true;
+    } catch { return false; }
+  };
+  for (const s of entries) {
+    if (s === PRUNE_MARK) continue;
+    const dir = join(runsDir, s);
+    let isDir;
+    try { isDir = statSync(dir).isDirectory(); } catch { continue; }
+    if (!isDir) { stale(dir, s); continue; }
+    let names;
+    try { names = readdirSync(dir); } catch { continue; }
+    let left = names.length;
+    for (const name of names) if (stale(join(dir, name), name)) left--;
+    if (left === 0) try { rmdirSync(dir); } catch {}
+  }
+}
+
 function main(req) {
   const out = run(req);
   // After each read, the cache is tidied (unused for 14 days, past the newest 300): cheap, a folder listing.
   if (req?.cacheDir && ["claude", "codex", "file"].includes(req.mode)) prune(req.cacheDir);
+  if (req?.runsDir && req.mode === "claude") pruneRuns(req.runsDir);
   return out;
 }
 
@@ -136,8 +245,10 @@ function run(req) {
   switch (req?.mode) {
     case "clear":
       return { ok: true, removed: req.cacheDir ? prune(req.cacheDir, { maxAgeMs: 0 }) : 0 };
-    case "claude":
-      return fromLog(readClaude, readText(req.transcript, MAX_LOG).split("\n"), req, { source: "claude", file: req.transcript });
+    case "claude": {
+      const lines = readText(req.transcript, MAX_LOG).split("\n");
+      return fromLog(readClaude, lines, req, { source: "claude", file: req.transcript, hints: reach(lines, req.transcript, req.runsDir) });
+    }
     case "codex": {
       const home = req.codexHome || join(homedir(), ".codex");
       for (const file of codexRollouts(home, req.now ?? Date.now())) {
@@ -147,9 +258,15 @@ function run(req) {
       return { ok: false, error: "no Codex session started in this folder in the last two weeks" };
     }
     case "file": {
-      const themeId = themeKey(req.theme);
-      return { ok: true, path: req.path, segments: segments(readText(req.path, MAX_FILE), req, themeId) };
+      const text = readText(req.path, MAX_FILE);
+      const { marks, notes } = collectFootnotes(text);
+      const all = [...toBlocks(text, { marks }), ...(notes.length ? [footnotesBlock(notes)] : [])];
+      const { page, pageCount, list } = pageOf(all, req.page);
+      return { ok: true, path: req.path, canHtml: CAN_HTML, blocks: drawn(list, req, themeKey(req.theme)), page, pageCount, buttons: replyButtons(text) };
     }
+    case "clip":
+      if (typeof req.html !== "string" || typeof req.text !== "string") return { ok: false, error: "clip needs html and text" };
+      return copyHtml(req);
     case "list":
       return { ok: true, files: listMarkdown(req.cwd).sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 80) };
     default:
