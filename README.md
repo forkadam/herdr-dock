@@ -75,7 +75,8 @@ Read ~/.config/herdr-app/AGENTS.md, then add this layout: https://github.com/for
   didn't, Quotas says "Claude: status line not set up" with a **Set up** button. See "Where the quota and context
   numbers come from".
 - **Updates.** The Updates strip in the Dock layout dialog compares the installed `VERSION.json` with the published
-  one. **Update** opens a tab running `mods/dock-core/update-app.mjs`: it clones the repo into a temp folder,
+  one, read at the branch's live commit (`git ls-remote`), so a check right after a push sees it (never GitHub's
+  5-minute cached copy of the branch). **Update** opens a tab running `mods/dock-core/update-app.mjs`: it clones the repo into a temp folder,
   checks every mod, swaps the mods in, rolls back if anything fails, and reports. Your layout, your `keys.json`
   bindings and `local.json` are untouched; missing keys are added.
 

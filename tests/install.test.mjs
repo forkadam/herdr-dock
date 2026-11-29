@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ghVersionArgs, installOf, modeOf, parseVersionJson, publishedUrl } from "../src/shared/install.js";
+import { ghVersionArgs, installOf, lsRemoteArgs, modeOf, parseLsRemote, parseVersionJson, publishedUrl } from "../src/shared/install.js";
 
 const HOME = "C:/Users/me/.config/herdr-app";
 
@@ -36,11 +36,27 @@ test("installOf: no usable source.json is null", () => {
   assert.equal(installOf({ mode: "nope" }, HOME), null);
 });
 
-test("publishedUrl and ghVersionArgs name app/VERSION.json on the branch", () => {
+test("the published version is read at the branch's live commit: ls-remote, then app/VERSION.json at that commit", () => {
   const v = { repo: "forkadam/herdr-dock", branch: "main" };
-  assert.equal(publishedUrl(v), "https://raw.githubusercontent.com/forkadam/herdr-dock/main/app/VERSION.json");
+  const sha = "270e31c0d9f4a1b2c3d4e5f60718293a4b5c6d7e";
+  assert.deepEqual(lsRemoteArgs(v),
+    ["-c", "credential.interactive=never", "ls-remote", "--", "https://github.com/forkadam/herdr-dock.git", "refs/heads/main"]);
+  // A commit's file never changes, so a cached copy of this address is never an old version.
+  assert.equal(publishedUrl(v, sha), `https://raw.githubusercontent.com/forkadam/herdr-dock/${sha}/app/VERSION.json`);
+  assert.deepEqual(ghVersionArgs(v, sha),
+    ["api", `repos/forkadam/herdr-dock/contents/app/VERSION.json?ref=${sha}`, "-H", "Accept: application/vnd.github.raw"]);
+  // Without a commit (ls-remote failed), gh asks for the branch: the API answers live.
   assert.deepEqual(ghVersionArgs(v),
     ["api", "repos/forkadam/herdr-dock/contents/app/VERSION.json?ref=main", "-H", "Accept: application/vnd.github.raw"]);
+});
+
+test("parseLsRemote: the commit of the first ref line, or null", () => {
+  const sha = "270e31c0d9f4a1b2c3d4e5f60718293a4b5c6d7e";
+  assert.equal(parseLsRemote(`${sha}\trefs/heads/main\n`), sha);
+  assert.equal(parseLsRemote(`${sha}\trefs/heads/main\r\n`), sha);
+  assert.equal(parseLsRemote(""), null); // no such branch
+  assert.equal(parseLsRemote("fatal: repository not found"), null);
+  assert.equal(parseLsRemote(null), null);
 });
 
 test("parseVersionJson: needs repo, branch and version", () => {

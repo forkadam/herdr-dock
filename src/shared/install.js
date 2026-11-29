@@ -28,13 +28,26 @@ export function installOf(src, home) {
   return { mode, configPath, repo, versionPath: null };
 }
 
-// The published app/VERSION.json: a plain download first, then gh (while the repo is private).
-export function publishedUrl({ repo, branch }) {
-  return `https://raw.githubusercontent.com/${repo}/${branch}/app/VERSION.json`;
+// The published app/VERSION.json, read as the branch is right now: git ls-remote gives the branch's live commit,
+// then the file at that commit is downloaded. Never by branch name: GitHub serves that address from a cache up to
+// 5 minutes old, so a check just after a push saw the old version. A commit's file never changes, so its cached
+// copy is always right. gh api (the repo may be private) answers live, by commit or, without one, by branch.
+export function lsRemoteArgs({ repo, branch }) {
+  return ["-c", "credential.interactive=never", "ls-remote", "--", `https://github.com/${repo}.git`, `refs/heads/${branch}`];
 }
 
-export function ghVersionArgs({ repo, branch }) {
-  return ["api", `repos/${repo}/contents/app/VERSION.json?ref=${encodeURIComponent(branch)}`, "-H", "Accept: application/vnd.github.raw"];
+// ls-remote's output -> the commit of its first line, or null (no such branch, or not ls-remote output).
+export function parseLsRemote(text) {
+  const m = /^([0-9a-f]{40})\s/.exec(String(text ?? ""));
+  return m ? m[1] : null;
+}
+
+export function publishedUrl({ repo }, sha) {
+  return `https://raw.githubusercontent.com/${repo}/${sha}/app/VERSION.json`;
+}
+
+export function ghVersionArgs({ repo, branch }, sha = null) {
+  return ["api", `repos/${repo}/contents/app/VERSION.json?ref=${encodeURIComponent(sha ?? branch)}`, "-H", "Accept: application/vnd.github.raw"];
 }
 
 // A VERSION.json's text -> { repo, branch, version, source, mods }, or null without repo, branch and version.

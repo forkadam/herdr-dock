@@ -2473,11 +2473,18 @@ function installOf(src, home) {
   const repo = isText(src.repo) ? slashPath(src.repo) : configPath.split("/").slice(0, -2).join("/");
   return { mode, configPath, repo, versionPath: null };
 }
-function publishedUrl({ repo, branch }) {
-  return `https://raw.githubusercontent.com/${repo}/${branch}/app/VERSION.json`;
+function lsRemoteArgs({ repo, branch }) {
+  return ["-c", "credential.interactive=never", "ls-remote", "--", `https://github.com/${repo}.git`, `refs/heads/${branch}`];
 }
-function ghVersionArgs({ repo, branch }) {
-  return ["api", `repos/${repo}/contents/app/VERSION.json?ref=${encodeURIComponent(branch)}`, "-H", "Accept: application/vnd.github.raw"];
+function parseLsRemote(text) {
+  const m = /^([0-9a-f]{40})\s/.exec(String(text ?? ""));
+  return m ? m[1] : null;
+}
+function publishedUrl({ repo }, sha) {
+  return `https://raw.githubusercontent.com/${repo}/${sha}/app/VERSION.json`;
+}
+function ghVersionArgs({ repo, branch }, sha = null) {
+  return ["api", `repos/${repo}/contents/app/VERSION.json?ref=${encodeURIComponent(sha ?? branch)}`, "-H", "Accept: application/vnd.github.raw"];
 }
 function parseVersionJson(text) {
   let v;
@@ -2932,8 +2939,9 @@ var DockCore = class extends View {
     }
     cx.notify();
   }
-  // What appUpdateState needs: the installed mods/dock-core/VERSION.json and the published app/VERSION.json, a plain
-  // download first, then gh api (the repo may be private), each bounded by FETCH_TIMEOUT_MS.
+  // What appUpdateState needs: the installed mods/dock-core/VERSION.json and the published app/VERSION.json as the
+  // branch is right now: its live commit (git ls-remote), the file at that commit downloaded, else gh api (the repo
+  // may be private; by commit, or by branch when ls-remote failed). Each step bounded by FETCH_TIMEOUT_MS.
   async appUpdateInfo(cx) {
     const installed = parseVersionJson(await readTextFile(this.versionPath).catch(() => null));
     if (!installed) return { fetchOk: false, fetchError: "mods/dock-core/VERSION.json is missing or unreadable" };
@@ -2946,18 +2954,23 @@ var DockCore = class extends View {
       return Promise.race([p, timer]);
     };
     let published = null;
+    let sha = null;
     let why = null;
     try {
-      const r = await bounded(globalThis.fetch(publishedUrl(installed), { headers: { "User-Agent": "herdr-dock" } }));
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      published = parseVersionJson(await bounded(r.text()));
+      const r = await bounded(exec("git", lsRemoteArgs(installed), { timeout: FETCH_TIMEOUT_MS }));
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout || `exit ${r.code}`).trim().split(/\r?\n/)[0]);
+      sha = parseLsRemote(r.stdout);
+      if (!sha) throw new Error(`no branch ${installed.branch}`);
+      const d = await bounded(globalThis.fetch(publishedUrl(installed, sha), { headers: { "User-Agent": "herdr-dock" } }));
+      if (!d.ok) throw new Error(`HTTP ${d.status}`);
+      published = parseVersionJson(await bounded(d.text()));
       if (!published) throw new Error("not a VERSION.json");
     } catch (e) {
-      why = `download: ${e?.message ?? e}`;
+      why = `${sha ? "download" : "git ls-remote"}: ${e?.message ?? e}`;
     }
     if (!published) {
       try {
-        const r = await bounded(exec("gh", ghVersionArgs(installed), { timeout: FETCH_TIMEOUT_MS }));
+        const r = await bounded(exec("gh", ghVersionArgs(installed, sha), { timeout: FETCH_TIMEOUT_MS }));
         if (r.code !== 0) throw new Error((r.stderr || r.stdout || `exit ${r.code}`).trim());
         published = parseVersionJson(r.stdout);
         if (!published) throw new Error("not a VERSION.json");
