@@ -92,7 +92,7 @@ function quotaRows(usage, nowMs, provider) {
       };
     }
     const pace = paceOf(w, nowMs);
-    const detail = w.resetsMs == null ? age : `${formatReset(w.resetsMs, nowMs)} \xB7 ${age}`;
+    const detail = w.resetsMs != null ? `${formatReset(w.resetsMs, nowMs)} \xB7 ${age}` : w.usedPercent === 0 ? `not started \xB7 ${age}` : age;
     return {
       label,
       short,

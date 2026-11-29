@@ -331,7 +331,7 @@ function quotaRows(usage, nowMs, provider) {
       };
     }
     const pace = paceOf(w, nowMs);
-    const detail = w.resetsMs == null ? age : `${formatReset(w.resetsMs, nowMs)} \xB7 ${age}`;
+    const detail = w.resetsMs != null ? `${formatReset(w.resetsMs, nowMs)} \xB7 ${age}` : w.usedPercent === 0 ? `not started \xB7 ${age}` : age;
     return {
       label,
       short,
@@ -439,7 +439,7 @@ var AGY_CACHE_REL = ".gemini/antigravity-cli/statusline-cache/agy-statusline.jso
 var AGY_STALE_MS = 15 * 6e4;
 var HOUR2 = 36e5;
 var ALWAYS = { "gemini-5h": "five_hour", "gemini-weekly": "weekly" };
-var NAMED = { "3p-5h": ["other models 5-hour", "3p 5h"], "3p-weekly": ["other models weekly", "3p wk"] };
+var NAMED = { "3p-5h": "3p 5h", "3p-weekly": "3p wk" };
 var isNum4 = (v) => typeof v === "number" && Number.isFinite(v);
 var durationOf = (key) => /5h$/.test(key) ? 5 * HOUR2 : /weekly$/.test(key) ? 7 * 24 * HOUR2 : /daily$/.test(key) ? 24 * HOUR2 : null;
 function parseAgyCache(text, nowMs) {
@@ -451,15 +451,15 @@ function parseAgyCache(text, nowMs) {
   }
   if (!d || d.provider !== "antigravity" || !isNum4(d.fetched_at_unix) || typeof d.buckets !== "object" || !d.buckets) return null;
   const windows = [];
-  const order = (k) => k === "gemini-5h" ? 0 : k === "gemini-weekly" ? 1 : 2;
+  const order = (k) => k === "gemini-5h" ? 0 : k === "gemini-weekly" ? 1 : NAMED[k] ? 2 : 3;
   for (const key of Object.keys(d.buckets).sort((a, b) => order(a) - order(b) || a.localeCompare(b))) {
     const b = d.buckets[key];
     if (!isNum4(b?.remaining_fraction)) continue;
     const usedPercent = Math.max(0, Math.min(100, (1 - b.remaining_fraction) * 100));
-    if (!ALWAYS[key] && usedPercent <= 0) continue;
+    if (!ALWAYS[key] && !NAMED[key] && usedPercent <= 0) continue;
     const t = Date.parse(b.reset_time ?? "");
-    const w = { kind: ALWAYS[key] ?? "bucket", usedPercent, resetsMs: Number.isFinite(t) ? t : null, durationMs: durationOf(key) };
-    if (!ALWAYS[key]) Object.assign(w, { label: NAMED[key]?.[0] ?? key, short: NAMED[key]?.[1] ?? key });
+    const w = { kind: ALWAYS[key] ?? "bucket", usedPercent, resetsMs: t > 0 ? t : null, durationMs: durationOf(key) };
+    if (!ALWAYS[key]) Object.assign(w, { label: key, short: NAMED[key] ?? key });
     windows.push(w);
   }
   if (!windows.length) return null;

@@ -43,7 +43,7 @@ test("writer: a payload without quota keeps the last buckets; junk never breaks 
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test("parseAgyCache: Gemini 5-hour and weekly always, other buckets once used; the plan; stale after a while", () => {
+test("parseAgyCache: Gemini and 3p 5-hour and weekly always, other buckets once used; the plan; stale after a while", () => {
   const now = Date.parse("2026-11-22T15:10:00Z");
   const cache = (buckets) => JSON.stringify({ provider: "antigravity", source: "agy-statusline", plan: "Google AI Pro", fetched_at_unix: now / 1000 - 60, buckets });
   const r = parseAgyCache(cache({
@@ -57,14 +57,22 @@ test("parseAgyCache: Gemini 5-hour and weekly always, other buckets once used; t
   assert.equal(r.source, "agy-statusline");
   assert.equal(r.stale, false);
   assert.deepEqual(r.windows.map((w) => [w.kind, w.label ?? null, w.short ?? null, Math.round(w.usedPercent)]),
-    [["five_hour", null, null, 3], ["weekly", null, null, 2], ["bucket", "other models weekly", "3p wk", 50]]);
+    [["five_hour", null, null, 3], ["weekly", null, null, 2], ["bucket", "3p-5h", "3p 5h", 0], ["bucket", "3p-weekly", "3p wk", 50]]);
   assert.equal(r.windows[0].durationMs, 5 * 3600e3);
-  assert.equal(r.windows[2].durationMs, 7 * 86400e3);
+  assert.equal(r.windows[3].durationMs, 7 * 86400e3);
   assert.equal(r.windows[0].resetsMs, Date.parse("2026-11-22T20:05:03Z"));
   assert.equal(parseAgyCache(cache({ "gemini-5h": { remaining_fraction: 1, reset_time: null } }), now + AGY_STALE_MS + 60e3).stale, true);
   // An unknown bucket in use shows under its own name.
   const u = parseAgyCache(cache({ "gemini-ultra-daily": { remaining_fraction: 0.25, reset_time: null } }), now);
   assert.deepEqual(u.windows.map((w) => [w.label, Math.round(w.usedPercent)]), [["gemini-ultra-daily", 75]]);
+  // An unused window: agy sends a 1970 reset time (no window running yet), read as no reset time at all.
+  const idle = parseAgyCache(cache({
+    "gemini-5h": { remaining_fraction: 0.87, reset_time: "2026-11-22T17:52:59Z" },
+    "3p-5h": { remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+    "3p-weekly": { remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+  }), now);
+  assert.deepEqual(idle.windows.map((w) => [w.label ?? w.kind, Math.round(w.usedPercent), w.resetsMs]),
+    [["five_hour", 13, Date.parse("2026-11-22T17:52:59Z")], ["3p-5h", 0, null], ["3p-weekly", 0, null]]);
   assert.equal(parseAgyCache("junk", now), null);
   assert.equal(parseAgyCache(cache({}), now), null);
 });

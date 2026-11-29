@@ -147,11 +147,20 @@ test("Antigravity: its group, a bucket's own label and short label, the status l
   const now = 1_000_000;
   const agy = { source: "agy-statusline", plan: "Google AI Pro", fetchedMs: now, stale: false, windows: [
     { kind: "five_hour", usedPercent: 3, resetsMs: null, durationMs: 5 * 3600e3 },
-    { kind: "bucket", label: "other models weekly", short: "3p wk", usedPercent: 50, resetsMs: null, durationMs: 7 * 86400e3 }] };
+    { kind: "bucket", label: "3p-weekly", short: "3p wk", usedPercent: 50, resetsMs: null, durationMs: 7 * 86400e3 }] };
   const g = quotaGroups({ antigravity: agy }, now);
   assert.deepEqual(g.map((x) => [x.id, x.title, x.agent, x.plan]), [["antigravity", "Antigravity", "antigravity", "Google AI Pro"]]);
-  assert.deepEqual(g[0].rows.map((r) => [r.label, r.short]), [["5-hour", "5h"], ["other models weekly", "3p wk"]]);
+  assert.deepEqual(g[0].rows.map((r) => [r.label, r.short]), [["5-hour", "5h"], ["3p-weekly", "3p wk"]]);
   assert.match(g[0].rows[0].tooltip, /source: Antigravity status line$/);
+});
+
+test("Antigravity: an unused window (no reset time, 0%) reads 0%, no countdown or pace, \"not started\" in its tooltip", () => {
+  const now = 1_000_000;
+  const agy = { source: "agy-statusline", plan: null, fetchedMs: now, stale: false, windows: [
+    { kind: "bucket", label: "3p-5h", short: "3p 5h", usedPercent: 0, resetsMs: null, durationMs: 5 * 3600e3 }] };
+  const [r] = quotaGroups({ antigravity: agy }, now)[0].rows;
+  assert.deepEqual([r.usage, r.reset, r.pace, r.percent], ["0%", null, null, 0]);
+  assert.match(r.tooltip, /^Antigravity · 3p-5h: 0% used · not started · /);
 });
 
 test("Antigravity's group carries Herdr's shipped icon as a fallback (its agent key may not be in the table)", () => {

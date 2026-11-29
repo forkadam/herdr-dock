@@ -49,7 +49,8 @@ export function quotaRows(usage, nowMs, provider) {
         tooltip: `${provider.title} · ${label}: reset since this reading · ${age} · source: ${source}`, percent: null, pace: null, usage: "reset", reset: null, short };
     }
     const pace = paceOf(w, nowMs);
-    const detail = w.resetsMs == null ? age : `${formatReset(w.resetsMs, nowMs)} · ${age}`;
+    // No reset time and nothing used: the window hasn't started (Antigravity's 3p buckets before a 3p model is used).
+    const detail = w.resetsMs != null ? `${formatReset(w.resetsMs, nowMs)} · ${age}` : w.usedPercent === 0 ? `not started · ${age}` : age;
     return {
       label,
       short,
