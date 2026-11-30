@@ -201,3 +201,44 @@ test("dock-jira: the first run draws Settings with Connection only, and no tab r
   assert.equal(handlers()["jira-settings-tab:on_click"], undefined);
   assert.equal(handlers()["jira-settings-section-tabs:on_click"], undefined);
 });
+
+test("dock-jira: Connection's curl choice and General's board edit the draft", async () => {
+  const p = await page();
+  p.command("settings", cx);
+  p.render(cx);
+  handlers()["jira-transport-curl:on_click"]({}, cx);
+  assert.equal(p.draft.value.transport, "curl");
+  p.pickBoard({ id: 7, name: "Team" }, cx);
+  assert.equal(p.draft.value.board, 7);
+  p.settingsSection = "general"; clearTexts(); p.render(cx);
+  assert.ok(texts().includes("Brief's bugs search"));
+  assert.ok(texts().includes("Scrum board: Team"));
+  handlers()["jira-board-none:on_click"]({}, cx);
+  assert.equal("board" in p.draft.value, false);
+});
+
+test("dock-jira: CA file shows only with curl; filters add and remove rows", async () => {
+  const p = await page();
+  p.command("settings", cx);
+  clearTexts(); p.render(cx);
+  assert.equal(texts().includes("Company CA file"), false);
+  handlers()["jira-transport-curl:on_click"]({}, cx);
+  clearTexts(); p.render(cx);
+  assert.ok(texts().includes("Company CA file"));
+  p.settingsSection = "general"; p.render(cx);
+  handlers()["jira-filter-add:on_click"]({}, cx);
+  assert.deepEqual(p.draft.value.filters, [{ name: "", jql: "" }]);
+  assert.ok(inputFor(p.fieldInputs, "filters[0].jql"));
+  p.render(cx);
+  handlers()["jira-filter-remove-0:on_click"]({}, cx);
+  assert.deepEqual(p.draft.value.filters, []);
+  assert.equal(inputFor(p.fieldInputs, "filters[0].jql"), null);
+});
+
+test("dock-jira: a problem no section draws shows at the top of General", async () => {
+  const p = await page(JSON.stringify({ v: 1, baseUrl: "https://j.example.com", views: "nope" }));
+  p.command("settings", cx);
+  assert.deepEqual(p.problemKeys(), ["views"]);
+  p.settingsSection = "general"; clearTexts(); p.render(cx);
+  assert.ok(texts().includes("views: not a list") || texts().includes("not a list"));
+});

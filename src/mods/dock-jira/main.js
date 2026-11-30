@@ -19,8 +19,8 @@ import {
   CLEARED_VIEW, PAGE_SIZE, actionOutcome, afterProblem, canAssignToMe, commentReady, countFailure, countText, filterList, finishWork, keyColumnWidth, needsDetail,
   boardProjects, dragColumns, keepMoved, stepFields, stepNeeds, dragStarted, dropPlan, dropTargets, pageState, refusedDropText, workflowStatuses, pickFilter, pollDue, previewTask, REFRESH_CAP, refreshSize, startTemplate, startWork, tabButtonWork, todayFailure, withComment,
 } from "../../shared/jira/page.js";
-import { DEFAULT_HIGH_PRIORITIES, jiraOptions, normalizeBaseUrl, parseSettings, settingsReload, siteName } from "../../shared/jira/settings.js";
-import { canSave, draftProblems, draftReload, editField, fieldText, openDraft, toSettings } from "../../shared/jira/settings-draft.js";
+import { jiraOptions, normalizeBaseUrl, parseSettings, settingsReload, siteName } from "../../shared/jira/settings.js";
+import { canSave, draftProblems, draftReload, editField, fieldText, openDraft, setAt, toSettings } from "../../shared/jira/settings-draft.js";
 import { attentionLine, chipOf, chipWidth, colorOf, severityFields, severityRow, tint } from "../../shared/jira/severity.js";
 import { folderProbe, normPath, openCommand, parseFolderProbe, pickerChoices, pickerKey, pickerReason, probePaths, remember, spaceFor, startPlace } from "../../shared/jira/start-in.js";
 import { closedNeeded, columnDrop, laneCells, pickSprint, shownSprint, sprintCacheDue, sprintColumns, sprintJql, sprintMineJql, sprintRows } from "../../shared/jira/sprint.js";
@@ -61,8 +61,6 @@ const HEADER_BUTTONS = 2;
 // (src/shared/fit-height.js).
 const FILTER_MENU = { w: 300, maxH: 360 };
 const STATUS_MENU = { w: 260, maxH: 320 };
-const BOARD_HITS_MAX_H = 200;
-const BOARD_HITS_W = 560; // the settings form's width at most: the width a note there wraps at
 // Scroll handles made when the page starts: ScrollHandle.new() can't run while the page draws, and a tab's list can
 // first be drawn before its settings are read. Enough for a few tabs' lists, boards and board columns.
 const SCROLL_POOL = 64;
@@ -183,11 +181,8 @@ export default class Jira extends View {
     this.scrolls = new Map();
     this.searchInput = InputState.new({ placeholder: "Search this filter…" });
     this.searchInput.on("submit", (_e, cx) => { const s = this.shown(); s.query = this.searchInput.value().trim(); s.moved = new Map(); this.refresh(cx); });
-    this.urlInput = InputState.new({ placeholder: "https://jira.example.com" });
     this.tokenInput = InputState.new({ placeholder: "Personal access token" });
     this.tokenInput.set_masked(true);
-    this.taskInput = InputState.new({ placeholder: "Work on Jira issue {key}: {summary}\\n{url}" });
-    this.caInput = InputState.new({ placeholder: "Optional: path to the company CA file (curl)" });
     // Settings' Scrum board: the board picked ({ id, name }, null: none) and the scrum boards whose name holds what's
     // typed (null, "loading", [{ id, name }] or { problem }); the newest search wins. Enter picks the first.
     this.boardChoice = null;
@@ -196,15 +191,12 @@ export default class Jira extends View {
     this.boardInput = InputState.new({ placeholder: "Type part of the board's name" });
     this.boardInput.on("change", (_e, cx) => this.searchBoards(cx));
     this.boardInput.on("submit", (_e, cx) => { if (Array.isArray(this.boardHits) && this.boardHits.length) this.pickBoard(this.boardHits[0], cx); });
-    this.prioInput = InputState.new({ placeholder: DEFAULT_HIGH_PRIORITIES.join(", ") });
     // A one-line box, as Herdr's own prompt uses: TextareaState.value() came back empty in Herdr (typed text never
     // reached Send). Enter sends.
     this.commentInput = InputState.new({ placeholder: "Add a comment… (Enter sends)" });
     this.commentInput.on("submit", (_e, cx) => this.sendComment(cx));
-    for (const input of [this.urlInput, this.tokenInput, this.taskInput, this.caInput, this.prioInput]) input.on("submit", (_e, cx) => this.saveDraft(cx));
+    this.tokenInput.on("submit", (_e, cx) => this.saveDraft(cx));
     this.tokenInput.on("change", (_e, cx) => cx.notify()); // a typed token enables Save
-    this.taskInput.on("change", (_e, cx) => cx.notify()); // the preview follows the typing
-    this.transportChoice = "fetch";
 
     if (checking()) return;
     cx.spawn(async (cx) => {
@@ -362,11 +354,6 @@ export default class Jira extends View {
       this.briefTried = undefined;
       this.histories = new Map();
     }
-    const s = this.jira.settings;
-    this.urlInput.set_value(s.baseUrl);
-    this.taskInput.set_value(s.startTask);
-    this.caInput.set_value(s.caFile);
-    this.transportChoice = s.transport;
   }
 
   client(cx) {
@@ -1419,6 +1406,12 @@ export default class Jira extends View {
     return this.problems.get(key) ?? [];
   }
 
+  // Every key a problem is placed at (see problemsAt).
+  problemKeys() {
+    this.problemsAt("");
+    return this.draft ? [...this.problems.keys()] : [];
+  }
+
   // The settings file changed on disk (reloadSettings, with this.jira read again): the draft follows it when it has
   // nothing to lose, else the conflict bar asks. With no draft yet, the first-run screen's is opened when needed.
   draftFollows(text) {
@@ -1457,6 +1450,7 @@ export default class Jira extends View {
     this.boardHits = null;
     this.boardSeq.next();
     this.boardInput.set_value("");
+    this.edit((d) => setAt(d, ["board"], b.id), cx);
     cx.notify();
   }
 
@@ -1561,57 +1555,11 @@ export default class Jira extends View {
       .child(label);
   }
 
-  field(t, label, input, hint) {
-    return v_flex().gap(5)
-      .child(div().text_size(11.5).text_color(t.dim).child(label))
-      .child(Input.new(input).h(34).px(10).rounded(8).border_1().border_color(t.input ?? t.border).bg(t.background).text_size(12.8).text_color(t.foreground))
-      .when(Boolean(hint), (el) => el.child(div().text_size(11).text_color(t.dim).child(hint)));
-  }
-
-  // The Scrum board: the one picked (its name), a search box over Jira's scrum boards and the ones found, to pick.
-  boardField(t) {
-    const c = this.boardChoice;
-    const hits = this.boardHits;
-    const note = (text, color = t.dim) => div().px(8).py(6).text_size(11.5).text_color(color).child(text);
-    const hit = (b) => h_flex().id(`jira-board-hit-${b.id}`).h(28).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer()
-      .hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.pickBoard(b, cx))
-      .child(div().flex_1().min_w(0).truncate().child(b.name ?? `Board ${b.id}`))
-      .child(div().flex_none().text_size(11).text_color(t.dim).child(`#${b.id}`));
-    // A line instead of the boards (searching, a problem, none), else the boards.
-    const said = hits === "loading" ? { text: "Searching…" }
-      : hits?.problem ? { text: `${hits.problem.message} ${hits.problem.hint ?? ""}`.trim(), color: t.blocked }
-        : Array.isArray(hits) && !hits.length ? { text: "No scrum board has that in its name." } : null;
-    const found = said ? [note(said.text, said.color)] : Array.isArray(hits) ? hits.map(hit) : [];
-    // Boards are 28 with 1 between; the box's padding 4 and border 1 all round; a line is px 8, py 6 (11.5px, wrapping).
-    const height = fitHeight({ rows: said ? 0 : found.length, rowH: 28, gap: 1, pad: 10, max: BOARD_HITS_MAX_H,
-      extra: said ? textHeight(said.text, { width: BOARD_HITS_W - 2 - 8 - 16, size: 11.5 }) + 12 : 0 });
-    return v_flex().gap(5)
-      .child(this.field(t, c ? `Scrum board: ${c.name ?? `#${c.id}`}` : "Scrum board: none", this.boardInput, null))
-      .when(found.length > 0, (el) => el.child(v_flex().flex_none().h(height).min_h(0).rounded(8)
-        .border_1().border_color(t.border).bg(t.background).text_size(12.5).text_color(t.foreground)
-        .child(v_flex().id("jira-board-hits").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(found))))
-      .child(h_flex().gap(8).items_center()
-        .child(div().flex_1().text_size(11).text_color(t.dim).child("With a board, the Today tab shows its current sprint in its own columns under the brief. Type part of its name, then pick it."))
-        .when(Boolean(c), (el) => el.child(this.button(t, "jira-board-none", "No board", (cx) => { this.boardChoice = null; cx.notify(); }))));
-  }
-
   // Settings' last line: where it saves, and that the file can be edited by hand too.
   fileNote(t) {
     const path = this.jira?.paths.settingsPath;
     if (!path) return div();
     return div().text_size(11).text_color(t.dim).child(`Saved to ${path}; editing that file by hand works too.`);
-  }
-
-  // What Start work would send for the open issue (else the first one listed): its action rule's message, else as typed.
-  preview(t) {
-    const issue = this.detail ?? this.shown().rows[0];
-    if (!issue) return div();
-    const typed = this.taskInput.value();
-    const template = startTemplate(this.options.actions, issue, typed);
-    const text = previewTask(issue, template);
-    return v_flex().gap(4).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(t.border)
-      .child(div().text_size(11).text_color(t.dim).child(template === typed ? `Preview for ${issue.key}` : `Preview for ${issue.key}, from its action rule`))
-      .children(text.split("\n").map((l) => div().text_size(12).text_color(t.muted).child(l || " ")));
   }
 
   problemView(t) {

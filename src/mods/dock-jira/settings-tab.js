@@ -5,6 +5,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Editor, EditorState } from "gpui-base";
 import { canSave } from "../../shared/jira/settings-draft.js";
+import { connectionSection, generalSection } from "./settings-general.js";
 
 const WARN = "#d29922";
 
@@ -23,9 +24,12 @@ export const makeJsonState = (text) => EditorState.new({ language: "json", value
 export const jsonBox = (state, t, { h = 260 } = {}) =>
   Editor.new(state).h(h).rounded(8).border_1().border_color(t.border).bg(t.background).text_size(12.5);
 
-// The shown section's body: `first` on the first-run screen, `readOnly` while the file isn't valid JSON. Empty until
-// the sections' own modules draw them.
-function sectionBody(_page, _t, _section, _opts) {
+// The shown section's body: `first` on the first-run screen. The Tabs, Start/Finish and Projects sections are empty
+// until their own modules draw them.
+function sectionBody(page, t, section, { first }) {
+  if (!page.draft) return div();
+  if (section === "connection") return connectionSection(page, t, { first });
+  if (section === "general") return generalSection(page, t);
   return div();
 }
 
