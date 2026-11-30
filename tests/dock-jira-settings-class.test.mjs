@@ -9,6 +9,7 @@ import { formatSettings } from "../src/shared/jira/settings.js";
 const herdr = await import("herdr");
 const { default: Jira } = await import("../src/mods/dock-jira/main.js");
 const { syncInputs, inputFor } = await import("../src/mods/dock-jira/settings-inputs.js");
+const { sectionOf } = await import("../src/mods/dock-jira/settings-tab.js");
 
 const cx = { spawn: (f) => { const p = f(cx); cx.tasks.push(p); cx.last = p; }, tasks: [], notify() {}, stop_propagation() {}, timer: { every() {} }, focus_handle: () => ({ focus() {} }), sleep: async () => {} };
 const settingsPath = "C:/home/app/herdr-dock/jira-work.json";
@@ -366,6 +367,44 @@ test("dock-jira: with a broken file Connection and General are read-only; the to
   p.settingsSection = "general"; clearTexts(); p.render(cx);
   assert.equal(handlers()["jira-filter-add:on_click"], undefined);
   assert.equal(handlers()["jira-board-none:on_click"], undefined);
+});
+
+test("dock-jira: a section with a problem is marked in the list, and the save bar says why Save is off", async () => {
+  const p = await page(JSON.stringify({ v: 1, baseUrl: "https://j.example.com", views: [{ id: "a", name: "A" }] }));
+  p.command("settings", cx);
+  assert.ok(p.problemsAt("views[0]").length > 0);
+  p.edit((d) => setAt(d, ["startTask"], "changed"), cx);
+  clearTexts(); p.render(cx);
+  const after = (label) => texts()[texts().indexOf(label) + 1];
+  assert.equal(after("Tabs"), "•");
+  assert.notEqual(after("General"), "•");
+  assert.notEqual(after("Projects"), "•");
+  assert.ok(texts().includes("Fix the problems marked in the sections first"));
+  assert.equal(handlers()["jira-save:on_click"], undefined);
+  // Without the problem: no mark, no line.
+  p.edit((d) => setAt(d, ["views", 0, "jql"], "project = SEC"), cx);
+  clearTexts(); p.render(cx);
+  assert.notEqual(after("Tabs"), "•");
+  assert.equal(texts().includes("Fix the problems marked in the sections first"), false);
+});
+
+test("dock-jira: sectionOf puts each problem's key in its section", () => {
+  assert.deepEqual(["baseUrl", "caFile", "transport", "startTask", "filters[0]", "", "views", "actions", "projects", "views[2].buttons[0]", "actions[1]", "projects[0]"].map(sectionOf),
+    ["connection", "connection", "connection", "general", "general", "general", "general", "general", "general", "tabs", "rules", "projects"]);
+});
+
+test("dock-jira: the first-run screen shows the other sections' problems, so Connect is never refused unexplained", async () => {
+  resetHost();
+  herdr.data.checking = false;
+  herdr.data.files.set(settingsPath, JSON.stringify({ v: 1, baseUrl: "https://j.example.com", views: [{ id: "a", name: "A" }] }));
+  cx.tasks = [];
+  const p = new Jira(); p.init({}, cx);
+  await cx.tasks[0];
+  const [problem] = p.problemsAt("views[0]");
+  assert.ok(problem);
+  clearTexts(); p.render(cx);
+  assert.ok(texts().includes("Connect Jira"));
+  assert.ok(texts().includes(`views[0]: ${problem}`));
 });
 
 // ---- Tabs ----
