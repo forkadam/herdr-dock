@@ -37,11 +37,9 @@ export async function loadJira(io, site) {
   };
 }
 
-// Saves the settings. `expectedText`: the text they were loaded from, so an edit made elsewhere meanwhile isn't
-// overwritten (undefined: write whatever is there).
-export async function saveSettings(io, site, settings, expectedText) {
-  const paths = jiraPaths(io.appHome, site);
-  const text = formatSettings(settings);
+// Writes the settings file's text. `expectedText`: the text it was loaded from, so an edit made elsewhere meanwhile
+// isn't overwritten (undefined: write whatever is there, making the folder if needed).
+async function writeSettingsText(io, paths, text, expectedText) {
   try {
     if (expectedText === undefined) {
       try { await put(io, paths.settingsPath, text); } catch {
@@ -56,6 +54,22 @@ export async function saveSettings(io, site, settings, expectedText) {
   } catch (e) {
     return { ok: false, error: /stale/i.test(String(e?.message ?? e)) ? "the settings changed on disk meanwhile; reopen Settings and save again" : `couldn't save: ${e?.message ?? e}` };
   }
+}
+
+// Saves the settings. `expectedText`: the text they were loaded from (undefined: write whatever is there). A file
+// that was loaded but isn't valid JSON is never replaced; it has to be fixed first (saveRawSettings).
+export async function saveSettings(io, site, settings, expectedText) {
+  if (typeof expectedText === "string" && !parseSettings(expectedText).ok) {
+    return { ok: false, error: "the settings file isn't valid JSON; fix it in Settings first" };
+  }
+  return writeSettingsText(io, jiraPaths(io.appHome, site), formatSettings(settings), expectedText);
+}
+
+// Saves hand-edited text as typed, only if it parses. Same stale check as saveSettings.
+export async function saveRawSettings(io, site, text, expectedText) {
+  const parsed = parseSettings(text);
+  if (!parsed.ok) return { ok: false, error: parsed.error };
+  return writeSettingsText(io, jiraPaths(io.appHome, site), text, expectedText);
 }
 
 // Saves the token: the secrets folder made private first (only you can open it), then the token and its curl

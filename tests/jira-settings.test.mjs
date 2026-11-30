@@ -3,11 +3,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { DEFAULT_BRIEF_BUGS, DEFAULT_CHECK_TASK, DEFAULT_HIGH_PRIORITIES, DEFAULT_SETTINGS, formatSettings, jiraOptions, jiraPaths, normalizeBaseUrl, parseSettings, siteName, validateToken } from "../src/shared/jira/settings.js";
-import { clearToken, loadJira, saveSettings, saveToken, syncCurlConfig } from "../src/shared/jira/store.js";
+import { clearToken, loadJira, saveRawSettings, saveSettings, saveToken, syncCurlConfig } from "../src/shared/jira/store.js";
 import { curlConfig } from "../src/shared/jira/transport.js";
 
 const POSIX = process.platform !== "win32";
@@ -444,6 +444,37 @@ test("saveSettings: creates the folder, writes the file, keeps unknown keys, ref
     assert.equal(stale.ok, false);
     assert.match(stale.error, /changed/);
     assert.equal((await loadJira(h.io, "work")).settings.startTask, "/t {key}");
+  } finally { h.done(); }
+});
+
+test("saveSettings refuses to replace a file that isn't JSON", async () => {
+  const h = fakeHerdr();
+  try {
+    const { settingsPath, dir } = jiraPaths(h.home, "work");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(settingsPath, "{ broken");
+    const j = await loadJira(h.io, "work");
+    const r = await saveSettings(h.io, "work", { baseUrl: "https://j.example.com" }, j.settingsText);
+    assert.deepEqual(r, { ok: false, error: "the settings file isn't valid JSON; fix it in Settings first" });
+    assert.equal(readFileSync(settingsPath, "utf8"), "{ broken");
+  } finally { h.done(); }
+});
+
+test("saveRawSettings writes fixed text as typed, and refuses text that still doesn't parse", async () => {
+  const h = fakeHerdr();
+  try {
+    const { settingsPath, dir } = jiraPaths(h.home, "work");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(settingsPath, "{ broken");
+    assert.match((await saveRawSettings(h.io, "work", "{ still", "{ broken")).error, /^not valid JSON/);
+    assert.equal(readFileSync(settingsPath, "utf8"), "{ broken");
+    const ok = await saveRawSettings(h.io, "work", '{ "v": 1, "custom": 1 }\n', "{ broken");
+    assert.equal(ok.ok, true);
+    assert.equal(readFileSync(settingsPath, "utf8"), '{ "v": 1, "custom": 1 }\n');
+    // Stale: the file is no longer what the editor started from.
+    const stale = await saveRawSettings(h.io, "work", "{}", "{ broken");
+    assert.equal(stale.ok, false);
+    assert.match(stale.error, /changed/);
   } finally { h.done(); }
 });
 
