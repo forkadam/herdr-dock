@@ -266,3 +266,25 @@ test("draftReload: same text is nothing; a clean draft reloads; a changed draft 
   assert.equal(draftReload(d, "B"), "load");
   assert.equal(draftReload(setAt(d, ["startTask"], "x"), "B"), "conflict");
 });
+
+test("draftProblems: a filter with a name and no JQL (or the reverse) is a problem; an empty row is none", () => {
+  let d = openDraft(loaded({ v: 1 }));
+  d = insertAt(d, ["filters"], { name: "Mine", jql: "" });
+  d = insertAt(d, ["filters"], { name: " ", jql: "project = SEC" });
+  d = insertAt(d, ["filters"], { name: "", jql: "" });
+  d = insertAt(d, ["filters"], { name: "Ok", jql: "q" });
+  const p = draftProblems(d);
+  assert.deepEqual(p.get("filters[0]"), ["needs a name and a JQL"]);
+  assert.deepEqual(p.get("filters[1]"), ["needs a name and a JQL"]);
+  assert.equal(p.has("filters[2]"), false);
+  assert.equal(p.has("filters[3]"), false);
+  assert.equal(draftProblems(insertAt(openDraft(loaded({ v: 1 })), ["filters"], { name: "", jql: "" })).size, 0);
+});
+
+test("toSettings drops filter rows with neither a name nor a JQL", () => {
+  let d = openDraft(loaded({ v: 1, filters: [{ name: "F", jql: "q" }] }));
+  d = insertAt(d, ["filters"], { name: "", jql: "" });
+  d = insertAt(d, ["filters"], { name: " ", jql: " " }, 0);
+  assert.deepEqual(toSettings(d).filters, [{ name: "F", jql: "q" }]);
+  assert.equal(d.value.filters.length, 3); // the draft keeps its rows
+});

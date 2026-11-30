@@ -188,10 +188,14 @@ export const removeProject = (draft, i) => editRows(draft, (rows) => { rows.spli
 
 // ---- back to settings ----
 
+const filled = (v) => String(v ?? "").trim() !== "";
+
 // The settings to write: `value` with `projects` rebuilt from the rows (a row without a key or without a folder is
-// left out, the key too when none is left) and one way to say buttons (`button` goes where `buttons` is).
+// left out, the key too when none is left), the All filters without a row that has neither a name nor a JQL (what
+// Add filter starts with), and one way to say buttons (`button` goes where `buttons` is).
 export function toSettings(draft) {
   const out = structuredClone(draft.value);
+  if (Array.isArray(out.filters)) out.filters = out.filters.filter((f) => !isObj(f) || filled(f.name) || filled(f.jql));
   const projects = {};
   for (const { key, folder } of draft.projects) {
     if (String(key).trim() && String(folder).trim()) projects[String(key).trim()] = folder;
@@ -235,6 +239,11 @@ export function draftProblems(draft) {
     }
     add(key, message);
   }
+
+  // A filter with a name and no JQL, or the reverse, would be dropped when the file is read again.
+  (Array.isArray(draft.value.filters) ? draft.value.filters : []).forEach((f, i) => {
+    if (isObj(f) && filled(f.name) !== filled(f.jql)) add(`filters[${i}]`, "needs a name and a JQL");
+  });
 
   const seen = new Set();
   draft.projects.forEach((row, i) => {
