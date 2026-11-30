@@ -1453,10 +1453,12 @@ export default class Jira extends View {
   }
 
   // Typing in a field: the draft takes the text (nothing else changes, so the inputs aren't synced). The same text
-  // again (an input set from the draft) changes nothing.
+  // again (an input set from the draft) changes nothing. A new tab's name fills in its id (renameView), so the id's
+  // input follows.
   editText(field, text, cx) {
     if (!this.draft || this.draft.broken || fieldText(this.draft, field) === text) return;
     this.draft = editField(this.draft, field, text);
+    if (field.path[0] === "views" && field.path[2] === "name") this.syncFields();
     cx.notify();
   }
 

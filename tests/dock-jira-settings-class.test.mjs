@@ -303,6 +303,19 @@ test("dock-jira Tabs: add a tab and a coloured button; Mine's edit creates an ov
   assert.equal(p.openView, null);
 });
 
+test("dock-jira Tabs: typing a new tab's name fills in its id field", async () => {
+  const p = await tabsPage();
+  handlers()["jira-set-view-add:on_click"]({}, cx);
+  const i = p.openView;
+  const type = (key, text) => { const e = p.fieldInputs.get(key); e.state._v = text; p.editText(e.field, text, cx); };
+  type(`views[${i}].name`, "Security");
+  assert.equal(p.draft.value.views[i].id, "security");
+  assert.equal(inputFor(p.fieldInputs, `views[${i}].id`).value(), "security");
+  type(`views[${i}].id`, "sec");
+  type(`views[${i}].name`, "Security bugs");
+  assert.equal(inputFor(p.fieldInputs, `views[${i}].id`).value(), "sec");
+});
+
 test("dock-jira Tabs: while a JSON box is open, rows can't move or go", async () => {
   const p = await page(TWO_VIEWS);
   p.command("settings", cx);

@@ -147,6 +147,23 @@ export function addView(draft, name = "New tab") {
   return { draft: insertAt(draft, ["views"], view), index: views(draft).length };
 }
 
+// The ids of the tabs in the file the draft was opened from (its `base` text).
+const fileViewIds = (draft) => {
+  const list = typeof draft.base === "string" ? parseSettings(draft.base).settings.views : null;
+  return Array.isArray(list) ? list.map((v) => v?.id) : [];
+};
+
+// A tab's new name. A new tab's id (one the file doesn't have, and not Mine / All) follows its name while it is still
+// the id its name gave; once the id is typed by hand, it stays.
+export function renameView(draft, i, name) {
+  const view = getAt(draft, ["views", i]);
+  const renamed = setAt(draft, ["views", i, "name"], name);
+  if (!isObj(view) || BUILTIN_IDS.includes(view.id) || fileViewIds(draft).includes(view.id)) return renamed;
+  const taken = views(draft).filter((_v, j) => j !== i).map((v) => v?.id);
+  if (view.id !== viewIdFrom(view.name, taken)) return renamed;
+  return setAt(renamed, ["views", i, "id"], viewIdFrom(name, taken));
+}
+
 export const builtinIndex = (draft, id) => views(draft).findIndex((v) => v?.id === id);
 
 // The Mine / All override's index; it is added (with the built-in's name and search) when the file has none.
@@ -297,6 +314,7 @@ export function editField(draft, field, text) {
     const [, i, prop] = field.path;
     return setProject(draft, i, { ...draft.projects[i], [prop]: text });
   }
+  if (field.path.length === 3 && field.path[0] === "views" && field.path[2] === "name") return renameView(draft, field.path[1], text);
   return field.list ? setList(draft, field.path, text) : setAt(draft, field.path, text);
 }
 

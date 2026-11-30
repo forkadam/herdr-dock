@@ -5,7 +5,7 @@ import { parseSettings } from "../src/shared/jira/settings.js";
 import {
   addProject, addView, applyBlockJson, blockJson, builtinIndex, canSave, draftFields, draftProblems, draftReload, editField,
   effectiveGroup, ensureBuiltin, fieldText, getAt, insertAt, listText, moveAt, moveOwnView, openDraft,
-  ownViews, pathKey, removeAt, removeProject, resetBuiltin, setAt, setGroup, setList, setProject, toSettings, viewIdFrom,
+  ownViews, pathKey, removeAt, removeProject, renameView, resetBuiltin, setAt, setGroup, setList, setProject, toSettings, viewIdFrom,
 } from "../src/shared/jira/settings-draft.js";
 
 const loaded = (settings, text = JSON.stringify(settings)) => ({ settings, settingsText: text });
@@ -287,4 +287,29 @@ test("toSettings drops filter rows with neither a name nor a JQL", () => {
   d = insertAt(d, ["filters"], { name: " ", jql: " " }, 0);
   assert.deepEqual(toSettings(d).filters, [{ name: "F", jql: "q" }]);
   assert.equal(d.value.filters.length, 3); // the draft keeps its rows
+});
+
+test("a new tab's id follows its name until the id is edited by hand", () => {
+  const start = openDraft(loaded({ v: 1, views: [{ id: "bugs", name: "Bugs", jql: "x" }] }));
+  const { draft, index } = addView(start, "New tab");
+  const name = draftFields(draft).find((f) => f.key === `views[${index}].name`);
+  const id = draftFields(draft).find((f) => f.key === `views[${index}].id`);
+  let d = editField(draft, name, "Security");
+  assert.equal(getAt(d, ["views", index, "id"]), "security");
+  d = editField(d, name, "Bugs"); // "bugs" is taken by the other tab
+  assert.equal(getAt(d, ["views", index, "id"]), "bugs-2");
+  assert.equal(renameView(d, index, "").value.views[index].id, "tab");
+  d = editField(d, id, "mine-own");
+  d = editField(d, name, "Other");
+  assert.equal(getAt(d, ["views", index, "id"]), "mine-own");
+  assert.equal(getAt(d, ["views", index, "name"]), "Other");
+});
+
+test("renaming a tab the file already has, or Mine / All, never changes its id", () => {
+  const d = openDraft(loaded({ v: 1, views: [{ id: "bugs", name: "Bugs", jql: "x" }, { id: "mine", name: "Mine" }] }));
+  assert.equal(renameView(d, 0, "Security").value.views[0].id, "bugs");
+  assert.equal(renameView(d, 0, "Security").value.views[0].name, "Security");
+  assert.equal(renameView(d, 1, "Me").value.views[1].id, "mine");
+  const all = ensureBuiltin(d, "all");
+  assert.equal(renameView(all.draft, all.index, "Everything").value.views[all.index].id, "all");
 });
