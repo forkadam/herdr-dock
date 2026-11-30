@@ -209,6 +209,23 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
   so if the page says it can't reach Jira but Jira opens in your browser, the certificate is the likely cause:
   **Switch to curl**, which uses this computer's certificates (and a company CA file if you give one). The token
   reaches curl only through the private `-K` file, never on its command line.
+- **Settings tab**: the last tab in the row (the gear in the header opens the same view). Its sections, listed on the
+  left, are **Connection** (address, token, Herdr fetch or curl, CA file, Disconnect), **General** (Start work
+  message with a preview, Scrum board, high priorities, the brief's bugs search, check message, extra filters for
+  All), **Tabs** (your own tabs and the built-in ones: name, JQL with a Test button that counts what it finds, group,
+  coloured buttons, severity levels), **Start/Finish** (the action rules, in order: ▲ ▼ move one) and **Projects**
+  (a project key and the folder its tickets open in).
+  - **One Save and one Revert** cover every section. The tab reads `Settings •` while there are unsaved changes.
+    Save is off while a field has a problem (it is shown under the field), and a save keeps the keys the form
+    doesn't know. The token is saved only to its private file, never into `jira-work.json`.
+  - **The file changed on disk** while you have unsaved changes: a bar says so, with **Load file** (drop your changes)
+    and **Keep editing**. Saving over a changed file is refused until you load it.
+  - **Edit as JSON**, on a tab, its severity block or a rule, opens that one block's JSON to edit as
+    text; **Apply** puts it back in the form, **Cancel** closes it. Save waits while a block's box is open.
+  - **A broken file** (not valid JSON) is shown with its error and its text in a box on the Settings tab: fix it
+    there and Save. The other fields are read-only until it parses; the token can still be changed.
+  - **Editing the file by hand still works**: the page reads `jira-work.json` again when it changes, and everything
+    Settings shows can be written there too.
 - **Tabs** under the header, each with its count: **Today** (the brief, and your sprint board when a Scrum board is
   set; its count is the brief's unread items), your own tabs (`views` in the settings file, in their order), then
   **Mine** (assigned to you, unresolved) and **All** (everything assigned to you, resolved too: the place to find an
