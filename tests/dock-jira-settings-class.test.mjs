@@ -182,6 +182,24 @@ test("dock-jira: a save refused as stale brings the conflict bar back, with Load
   assert.equal(typeof handlers()["jira-conflict-load:on_click"], "function");
 });
 
+test("dock-jira: after a stale refusal, Load file shows the file as changed on disk, not the one the page read before", async () => {
+  const p = await page();
+  p.command("settings", cx);
+  p.edit((d) => setAt(d, ["startTask"], "changed"), cx);
+  const byHand = JSON.stringify({ v: 1, baseUrl: "https://j.example.com", checkTask: "by hand" });
+  herdr.data.files.set(settingsPath, byHand); // edited by hand; no tick has read it yet
+  const io = p.io();
+  p.io = () => ({ ...io, writeTextFile: async () => { throw new Error("stale snapshot"); } });
+  p.saveDraft(cx); await cx.last;
+  assert.equal(p.conflict, true);
+  assert.equal(p.draft.value.startTask, "changed"); // the unsaved edits stay until Load file
+  p.render(cx);
+  handlers()["jira-conflict-load:on_click"]({}, cx);
+  assert.equal(p.draft.base, byHand);
+  assert.equal(p.draft.value.checkTask, "by hand");
+  assert.equal(p.conflict, false);
+});
+
 test("dock-jira: edits typed while Save runs stay unsaved, on top of the saved text, with no conflict", async () => {
   for (const tickFirst of [false, true]) {
     const p = await page();

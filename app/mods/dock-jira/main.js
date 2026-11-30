@@ -4269,6 +4269,7 @@ var Jira = class extends View {
           const s = d.broken ? await saveRawSettings(io, this.site, fileText, d.base) : await saveSettings(io, this.site, settings, d.base ?? void 0);
           if (!s.ok) {
             if (s.stale) {
+              await this.reloadSettings(cx2);
               this.conflict = true;
               this.formError = "The settings file changed on disk. Load file to see it (your unsaved changes go), or Revert.";
             } else this.formError = s.error;

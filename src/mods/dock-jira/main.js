@@ -1570,8 +1570,13 @@ export default class Jira extends View {
         if (d.broken || settings) {
           const s = d.broken ? await saveRawSettings(io, this.site, fileText, d.base) : await saveSettings(io, this.site, settings, d.base ?? undefined);
           if (!s.ok) {
-            // The file changed on disk since the draft was opened: the conflict bar comes back, so Load file shows it.
-            if (s.stale) { this.conflict = true; this.formError = "The settings file changed on disk. Load file to see it (your unsaved changes go), or Revert."; } else this.formError = s.error;
+            // The file changed on disk since the draft was opened: the conflict bar comes back, and the page reads the
+            // file now (not at the next tick), so Load file shows it as it is on disk.
+            if (s.stale) {
+              await this.reloadSettings(cx);
+              this.conflict = true;
+              this.formError = "The settings file changed on disk. Load file to see it (your unsaved changes go), or Revert.";
+            } else this.formError = s.error;
             return;
           }
           // Saved as it is: clean, so the reload opens it from the file. Edits typed while it saved stay unsaved, on
