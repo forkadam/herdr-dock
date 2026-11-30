@@ -1536,7 +1536,8 @@ export default class Jira extends View {
   // Save (Connect on the first run). A file that isn't valid JSON is written back as fixed in its box. Otherwise a typed
   // token goes first (to secrets/ only), then the draft when it has changes, over the text it was loaded from; while
   // a field has a problem nothing is written. Then the page reads the file as after a hand edit, which opens the
-  // draft afresh, and another address reconnects there. A new token for the same address reconnects too. Refused while
+  // draft afresh, and another address reconnects there. The same address reconnects after a new token, a save while
+  // not connected, or a change of transport or CA file. Refused while
   // a block's JSON box is open: its text isn't in the draft, and the reload after a save would close the box.
   saveDraft(cx) {
     const d = this.draft;
@@ -1554,6 +1555,7 @@ export default class Jira extends View {
     if (settings?.baseUrl) settings.baseUrl = normalizeBaseUrl(settings.baseUrl).url;
     const nextUrl = d.broken ? parseSettings(fileText).settings.baseUrl : settings ? settings.baseUrl ?? "" : this.jira.settings.baseUrl;
     const sameSite = nextUrl === this.jira.settings.baseUrl;
+    const was = this.jira.settings;
     this.formBusy = true;
     this.formError = null;
     cx.notify();
@@ -1583,9 +1585,12 @@ export default class Jira extends View {
           this.draftFollows(this.jira.settingsText);
           if (this.draft?.base === this.jira.settingsText) this.conflict = false;
         }
-        if (typed && sameSite) {
-          await this.load(); // the new token
-          if (this.jira.settings.baseUrl) { this.connected = false; await this.connect(cx); }
+        // The same address connects again: with a new token, after a save while not connected (a connection fixed
+        // after a problem), or with another way to connect (curl, the CA file).
+        const how = (s) => `${s.transport}\n${s.caFile}`;
+        if (sameSite && (typed || !this.connected || how(was) !== how(this.jira.settings))) {
+          if (typed) await this.load(); // the new token
+          if (this.jira.settings.baseUrl && this.jira.token) { this.connected = false; await this.connect(cx); }
         }
       } finally {
         this.formBusy = false;
@@ -1600,7 +1605,8 @@ export default class Jira extends View {
       if (!r.ok) this.formError = r.error;
       await this.load();
       this.clearView();
-      Object.assign(this, { connected: false, problem: null, paused: false });
+      // Settings closes: with no token the page is the first-run screen.
+      Object.assign(this, { connected: false, problem: null, paused: false, settingsShown: false });
       setShared(BADGE_KEY, null);
       cx.notify();
     });
@@ -1665,12 +1671,16 @@ export default class Jira extends View {
           .child(this.button(t, "jira-open-settings", p.kind === "auth" || p.kind === "forbidden" ? "Connect again" : "Settings", (cx) => this.openSettings(cx)))));
   }
 
-  // Settings' header: the page's name and Jira's host, without a tab's search, buttons, count or List / Board.
+  // Settings' header: the page's name and Jira's host, without a tab's search, buttons, count or List / Board. Close
+  // while not connected (no tab row to leave by) once Jira is set up: back to the problem or the connecting screen.
   settingsHeader(t) {
     const host = (() => { try { return new URL(this.jira.settings.baseUrl).host; } catch { return ""; } })();
+    const close = !this.connected && Boolean(this.jira.settings.baseUrl && this.jira.token);
     return h_flex().flex_none().h(52).px(16).gap(10).items_center().border_b(1).border_color(t.border)
       .child(div().text_size(16).font_semibold().child("Jira"))
-      .child(div().text_size(12).text_color(t.dim).max_w(180).truncate().child(host));
+      .child(div().text_size(12).text_color(t.dim).max_w(180).truncate().child(host))
+      .when(close, (el) => el.child(div().flex_1())
+        .child(this.button(t, "jira-settings-close", "Close", (cx) => { this.settingsShown = false; this.formError = null; cx.notify(); })));
   }
 
   header(t) {

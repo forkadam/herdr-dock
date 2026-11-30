@@ -224,6 +224,71 @@ test("dock-jira: a typed token is saved first; when that fails nothing else is w
   assert.equal(p.draft.dirty, true);
 });
 
+// Writes land in herdr.data.files (the stub only records them), node runs, and connect is counted, not run.
+function liveFiles(p) {
+  const io = p.io();
+  p.io = () => ({ ...io, exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    writeTextFile: async (path, text, expected) => { herdr.data.writes.push([path, text, expected]); herdr.data.files.set(path, text); } });
+  const connects = [];
+  p.connect = async () => { connects.push(p.jira.settings.baseUrl); };
+  return connects;
+}
+
+test("dock-jira: Save with a new address reconnects there", async () => {
+  const p = await page();
+  const connects = liveFiles(p);
+  p.command("settings", cx);
+  p.edit((d) => setAt(d, ["baseUrl"], "https://other.example.com"), cx);
+  p.saveDraft(cx); await cx.last;
+  assert.equal(p.formError, null);
+  assert.deepEqual(connects, ["https://other.example.com"]);
+});
+
+test("dock-jira: a typed token for the same address reconnects with it", async () => {
+  const p = await page();
+  const connects = liveFiles(p);
+  p.command("settings", cx);
+  p.tokenInput.set_value("new-token");
+  p.saveDraft(cx); await cx.last;
+  assert.equal(p.formError, null);
+  assert.equal(p.jira.token, "new-token");
+  assert.deepEqual(connects, ["https://j.example.com"]);
+});
+
+test("dock-jira: while not connected any Save reconnects; while connected only a connection change does", async () => {
+  for (const [connected, path, value, want] of [
+    [false, ["transport"], "curl", 1], [false, ["startTask"], "changed", 1],
+    [true, ["transport"], "curl", 1], [true, ["caFile"], "/ca.pem", 1], [true, ["startTask"], "changed", 0],
+  ]) {
+    const p = await page(FILE, { connected });
+    const connects = liveFiles(p);
+    p.command("settings", cx);
+    p.edit((d) => setAt(d, path, value), cx);
+    p.saveDraft(cx); await cx.last;
+    assert.equal(p.formError, null);
+    assert.equal(connects.length, want, `${connected} ${path}`);
+  }
+});
+
+test("dock-jira: Settings has Close while the tab row isn't drawn; Disconnect leaves Settings", async () => {
+  const p = await page(FILE, { connected: false });
+  p.command("settings", cx);
+  clearTexts(); p.render(cx);
+  assert.ok(texts().includes("Close"));
+  handlers()["jira-settings-close:on_click"]({}, cx);
+  assert.equal(p.settingsShown, false);
+  // Connected: the tab row is the way out, no Close.
+  const q = await page();
+  q.command("settings", cx);
+  clearTexts(); q.render(cx);
+  assert.equal(texts().includes("Close"), false);
+  assert.equal(handlers()["jira-settings-close:on_click"], undefined);
+  liveFiles(q);
+  handlers()["jira-disconnect:on_click"]({}, cx); await cx.last;
+  assert.equal(q.settingsShown, false);
+  assert.equal(q.jira.token, null);
+});
+
 test("dock-jira: the first run draws Settings with Connection only, and no tab row", async () => {
   resetHost();
   herdr.data.checking = false;
