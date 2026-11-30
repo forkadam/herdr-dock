@@ -1357,10 +1357,13 @@ export default class Jira extends View {
   }
 
   // A fresh draft from the file as loaded: no conflict, every JSON box closed, the inputs following it, and a file
-  // that isn't valid JSON in a box of its own to fix ("#file"; typing there marks the draft unsaved).
+  // that isn't valid JSON in a box of its own to fix ("#file"; typing there marks the draft unsaved). The tab being
+  // edited stays open only while the same tab (by id) stands at its place.
   reopenDraft() {
     this.closeJsonEditors();
+    const openId = this.draft && this.openView != null ? getAt(this.draft, ["views", this.openView, "id"]) : undefined;
     this.draft = openDraft(this.jira);
+    if (openId == null || getAt(this.draft, ["views", this.openView, "id"]) !== openId) this.openView = null;
     this.conflict = false;
     if (this.draft.broken) {
       const box = makeJsonState(this.draft.broken.text);
@@ -1392,8 +1395,8 @@ export default class Jira extends View {
     return false;
   }
 
-  // A button that changes the draft's shape (add, remove, move, reset, open another block): off while a JSON box is
-  // open, saying why.
+  // A button that changes the draft's shape (add, remove, move, reset, open another block), and Save: off while a
+  // JSON box is open, saying why.
   shapeButton(t, id, label, onClick, options = {}) {
     const locked = this.jsonLocked();
     return this.button(t, id, label, onClick, { ...options, enabled: (options.enabled ?? true) && !locked, tip: locked ? "Apply or close the JSON box first" : options.tip });
@@ -1481,12 +1484,13 @@ export default class Jira extends View {
   }
 
   // The settings file changed on disk (reloadSettings, with this.jira read again): the draft follows it when it has
-  // nothing to lose, else the conflict bar asks. With no draft yet, the first-run screen's is opened when needed.
+  // nothing to lose, else the conflict bar asks. An open JSON box's text is something to lose too (reopening would
+  // close it). With no draft yet, the first-run screen's is opened when needed.
   draftFollows(text) {
     if (!this.draft) { this.needDraft(); return; }
     const plan = draftReload(this.draft, text);
-    if (plan === "load") this.reopenDraft();
-    else if (plan === "conflict") this.conflict = true;
+    if (plan === "conflict" || (plan === "load" && this.jsonLocked())) this.conflict = true;
+    else if (plan === "load") this.reopenDraft();
   }
 
   // Revert, or the conflict bar's Load file: the unsaved changes go, the file as loaded comes back.
@@ -1525,10 +1529,12 @@ export default class Jira extends View {
   // Save (Connect on the first run). A file that isn't valid JSON is written back as fixed in its box. Otherwise a typed
   // token goes first (to secrets/ only), then the draft when it has changes, over the text it was loaded from; while
   // a field has a problem nothing is written. Then the page reads the file as after a hand edit, which opens the
-  // draft afresh, and another address reconnects there. A new token for the same address reconnects too.
+  // draft afresh, and another address reconnects there. A new token for the same address reconnects too. Refused while
+  // a block's JSON box is open: its text isn't in the draft, and the reload after a save would close the box.
   saveDraft(cx) {
     const d = this.draft;
     if (this.formBusy || !this.jira || !d) return;
+    if (this.jsonLocked()) { this.formError = "Apply or close the JSON box first"; cx.notify(); return; }
     const typed = this.tokenInput.value().trim();
     const fileText = d.broken ? this.jsonEditors.get("#file")?.value() ?? d.broken.text : null;
     if (!d.broken) {

@@ -1,7 +1,7 @@
 // The Jira page's Settings tab: a list of sections on the left, the shown section's body, a bar when the settings
 // file changed under unsaved edits, and Save / Revert at the bottom. Everything edits `page.draft`
 // (src/shared/jira/settings-draft.js) until Save. `page` is the Jira view: draft, settingsSection, conflict,
-// jsonEditors, formError, formBusy, tokenInput, problemsAt(key), saveDraft(cx), revertDraft(cx), button(), fileNote().
+// jsonEditors, formError, formBusy, tokenInput, problemsAt(key), saveDraft(cx), revertDraft(cx), button(), shapeButton(), fileNote().
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Editor, EditorState } from "gpui-base";
 import { canSave } from "../../shared/jira/settings-draft.js";
@@ -57,7 +57,8 @@ function saveBar(page, t, first) {
   const saveable = Boolean(d) && (Boolean(d.broken) || canSave(d) || typed) && !page.formBusy;
   const label = first ? (page.formBusy ? "Connecting…" : "Connect") : page.formBusy ? "Saving…" : "Save";
   return h_flex().flex_none().min_h(52).px(16).py(10).gap(8).items_center().border_t(1).border_color(t.border)
-    .child(page.button(t, "jira-save", label, (cx) => page.saveDraft(cx), { primary: true, enabled: saveable }))
+    // Off while a block's JSON box is open (its text isn't in the draft yet).
+    .child(page.shapeButton(t, "jira-save", label, (cx) => page.saveDraft(cx), { primary: true, enabled: saveable }))
     .when(!first, (el) => el.child(page.button(t, "jira-revert", "Revert", (cx) => page.revertDraft(cx), { enabled: Boolean(d?.dirty) && !page.formBusy })))
     .when(Boolean(page.formError), (el) => el.child(div().flex_1().min_w(0).text_size(12.5).text_color(t.blocked).child(page.formError)));
 }

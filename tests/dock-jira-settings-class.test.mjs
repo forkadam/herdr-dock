@@ -457,6 +457,53 @@ test("dock-jira Tabs: a tab's own problems show at it, and its row says so when 
   assert.ok(texts().includes("Its options are in General"));
 });
 
+test("dock-jira Tabs: Save is off while a JSON box is open, and refuses if called anyway", async () => {
+  const p = await page(TWO_VIEWS);
+  p.command("settings", cx);
+  p.settingsSection = "tabs";
+  p.edit((d) => setAt(d, ["startTask"], "changed"), cx); // Save would be on
+  p.openView = 0;
+  p.toggleJson("views[0]", ["views", 0], cx);
+  p.jsonEditors.get("views[0]").set_value('{ "id": "a", "name": "Typed", "jql": "x" }');
+  p.render(cx);
+  assert.equal(handlers()["jira-save:on_click"], undefined);
+  p.saveDraft(cx);
+  assert.equal(p.formError, "Apply or close the JSON box first");
+  assert.deepEqual(herdr.data.writes, []);
+  assert.equal(p.jsonEditors.get("views[0]").value(), '{ "id": "a", "name": "Typed", "jql": "x" }');
+});
+
+test("dock-jira Tabs: a hand edit while a JSON box is open on a clean draft is a conflict; the box and its text stay", async () => {
+  const p = await tabsPage();
+  p.openView = 0;
+  p.toggleJson("views[0]", ["views", 0], cx);
+  const box = p.jsonEditors.get("views[0]");
+  box.set_value("{ typed");
+  assert.equal(p.draft.dirty, false);
+  herdr.data.files.set(settingsPath, JSON.stringify({ v: 1, baseUrl: "https://j.example.com", checkTask: "by hand" }));
+  await p.reloadSettings(cx);
+  assert.equal(p.conflict, true);
+  assert.equal(p.jsonEditors.get("views[0]"), box);
+  assert.equal(box.released, undefined);
+  assert.equal(box.value(), "{ typed");
+});
+
+test("dock-jira Tabs: Revert keeps the open tab only while the same tab stands at its place", async () => {
+  const p = await tabsPage();
+  p.openView = 1;
+  p.edit((d) => setAt(d, ["startTask"], "changed"), cx);
+  p.revertDraft(cx);
+  assert.equal(p.openView, 1); // still "b"
+  handlers()["jira-set-view-add:on_click"]({}, cx); // the new tab, at 2, is open
+  assert.equal(p.openView, 2);
+  p.revertDraft(cx); // the file has no third tab
+  assert.equal(p.openView, null);
+  p.openView = 1;
+  p.edit((d) => setAt(d, ["views", 1, "id"], "renamed"), cx);
+  p.revertDraft(cx); // "b" again at 1, but the open tab was "renamed"
+  assert.equal(p.openView, null);
+});
+
 test("dock-jira Tabs: with a broken file the section is read-only", async () => {
   const p = await page("{ nope");
   p.command("settings", cx);
