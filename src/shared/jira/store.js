@@ -33,7 +33,7 @@ export async function loadJira(io, site) {
   const token = typeof raw === "string" && raw.trim() ? raw.trim() : null;
   return {
     paths, settings: parsed.settings, settingsText,
-    token, problem: parsed.ok ? null : `herdr-dock/${paths.settingsPath.split("/").pop()} ${parsed.error}; using defaults until it's saved again`,
+    token, problem: parsed.ok ? null : `herdr-dock/${paths.settingsPath.split("/").pop()} ${parsed.error}; the page works from the defaults; Settings shows the file to fix (it is never overwritten)`,
   };
 }
 

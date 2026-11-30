@@ -498,6 +498,8 @@ test("loadJira reports a broken settings file and still gives defaults", async (
     const j = await loadJira(h.io, "work");
     assert.deepEqual(j.settings, DEFAULT_SETTINGS);
     assert.match(j.problem, /jira-work\.json/);
+    assert.match(j.problem, /the page works from the defaults; Settings shows the file to fix \(it is never overwritten\)$/);
+    assert.doesNotMatch(j.problem, /saved again/);
   } finally { h.done(); }
 });
 
