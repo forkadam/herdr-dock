@@ -554,6 +554,44 @@ test("dock-jira Tabs: Revert keeps the open tab only while the same tab stands a
   assert.equal(p.openView, null);
 });
 
+test("dock-jira Tabs: a round trip to another tab keeps an open JSON box's text on a clean draft", async () => {
+  const p = await tabsPage();
+  p.openView = 0;
+  p.toggleJson("views[0]", ["views", 0], cx);
+  const box = p.jsonEditors.get("views[0]");
+  box.set_value("{ typed");
+  assert.equal(p.draft.dirty, false);
+  p.state("mine").fetchedAt = Date.now();
+  p.showTab("mine", cx);
+  p.openSettings(cx); // back through the Settings tab
+  assert.equal(p.jsonEditors.get("views[0]"), box);
+  assert.equal(box.released, undefined);
+  assert.equal(box.value(), "{ typed");
+  p.openSettings(cx); // the Settings tab clicked while on it
+  assert.equal(p.jsonEditors.get("views[0]"), box);
+});
+
+test("dock-jira: opening Settings again keeps a typed token and the board search; a fresh draft clears them", async () => {
+  const p = await page();
+  p.tokenInput.set_value("left over");
+  p.command("settings", cx); // no draft yet: a fresh one
+  assert.equal(p.tokenInput.value(), "");
+  p.tokenInput.set_value("new-token");
+  p.boardInput.set_value("Tea");
+  p.boardHits = [{ id: 7, name: "Team" }];
+  p.openSettings(cx); // already shown
+  assert.equal(p.tokenInput.value(), "new-token");
+  assert.equal(p.boardInput.value(), "Tea");
+  assert.deepEqual(p.boardHits, [{ id: 7, name: "Team" }]);
+  // A clean draft opened from older text than the page has: opened afresh, the inputs cleared.
+  p.draft = { ...p.draft, base: "older" };
+  p.openSettings(cx);
+  assert.equal(p.draft.base, FILE);
+  assert.equal(p.tokenInput.value(), "");
+  assert.equal(p.boardInput.value(), "");
+  assert.equal(p.boardHits, null);
+});
+
 test("dock-jira Tabs: with a broken file the section is read-only", async () => {
   const p = await page("{ nope");
   p.command("settings", cx);

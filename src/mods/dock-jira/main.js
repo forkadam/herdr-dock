@@ -1339,19 +1339,24 @@ export default class Jira extends View {
 
   // ---- settings ----
 
-  // The gear, the Settings tab, or Connect again: Settings shown, on the draft kept from before when it has unsaved
-  // changes, else on one opened from the file as loaded.
+  // The gear, the Settings tab, or Connect again: Settings shown, on the draft kept from before (draftFollows keeps a
+  // clean one in step with the file, an open JSON box and its text included), else on one opened from the file as
+  // loaded. Only a fresh draft clears the typed token and the board search.
   openSettings(cx) {
     if (!this.jira) return;
-    if (!this.draft?.dirty) this.reopenDraft();
+    const d = this.draft;
+    const fresh = !d || (!d.dirty && d.base !== this.jira.settingsText && !this.jsonLocked());
+    if (fresh) {
+      this.reopenDraft();
+      this.tokenInput.set_value("");
+      // The Scrum board search starts empty; the board's name is known once Today has read its configuration.
+      this.boardChoice = this.options.board != null ? { id: this.options.board, name: this.sprint.board?.name ?? null } : null;
+      this.boardHits = null;
+      this.boardSeq.next();
+      this.boardInput.set_value("");
+    }
     this.syncFields();
-    this.tokenInput.set_value("");
     this.formError = null;
-    // The Scrum board search starts empty; the board's name is known once Today has read its configuration.
-    this.boardChoice = this.options.board != null ? { id: this.options.board, name: this.sprint.board?.name ?? null } : null;
-    this.boardHits = null;
-    this.boardSeq.next();
-    this.boardInput.set_value("");
     this.settingsShown = true;
     cx.notify();
   }
