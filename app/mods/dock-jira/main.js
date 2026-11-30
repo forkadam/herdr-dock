@@ -1643,6 +1643,18 @@ function addView(draft, name = "New tab") {
   const view = { id: viewIdFrom(name, ids), name, jql: "" };
   return { draft: insertAt(draft, ["views"], view), index: views(draft).length };
 }
+var fileViewIds = (draft) => {
+  const list3 = typeof draft.base === "string" ? parseSettings(draft.base).settings.views : null;
+  return Array.isArray(list3) ? list3.map((v) => v?.id) : [];
+};
+function renameView(draft, i, name) {
+  const view = getAt(draft, ["views", i]);
+  const renamed = setAt(draft, ["views", i, "name"], name);
+  if (!isObj4(view) || BUILTIN_IDS.includes(view.id) || fileViewIds(draft).includes(view.id)) return renamed;
+  const taken = views(draft).filter((_v, j) => j !== i).map((v) => v?.id);
+  if (view.id !== viewIdFrom(view.name, taken)) return renamed;
+  return setAt(renamed, ["views", i, "id"], viewIdFrom(name, taken));
+}
 var builtinIndex = (draft, id) => views(draft).findIndex((v) => v?.id === id);
 function ensureBuiltin(draft, id) {
   const at = builtinIndex(draft, id);
@@ -1675,8 +1687,10 @@ var addProject = (draft) => editRows(draft, (rows) => {
 var removeProject = (draft, i) => editRows(draft, (rows) => {
   rows.splice(i, 1);
 });
+var filled = (v) => String(v ?? "").trim() !== "";
 function toSettings(draft) {
   const out = structuredClone(draft.value);
+  if (Array.isArray(out.filters)) out.filters = out.filters.filter((f) => !isObj4(f) || filled(f.name) || filled(f.jql));
   const projects = {};
   for (const { key, folder } of draft.projects) {
     if (String(key).trim() && String(folder).trim()) projects[String(key).trim()] = folder;
@@ -1714,6 +1728,9 @@ function draftProblems(draft) {
     }
     add(key, message);
   }
+  (Array.isArray(draft.value.filters) ? draft.value.filters : []).forEach((f, i) => {
+    if (isObj4(f) && filled(f.name) !== filled(f.jql)) add(`filters[${i}]`, "needs a name and a JQL");
+  });
   const seen = /* @__PURE__ */ new Set();
   draft.projects.forEach((row2, i) => {
     const k = String(row2.key).trim();
@@ -1763,6 +1780,7 @@ function editField(draft, field2, text) {
     const [, i, prop] = field2.path;
     return setProject(draft, i, { ...draft.projects[i], [prop]: text });
   }
+  if (field2.path.length === 3 && field2.path[0] === "views" && field2.path[2] === "name") return renameView(draft, field2.path[1], text);
   return field2.list ? setList(draft, field2.path, text) : setAt(draft, field2.path, text);
 }
 var blockJson = (draft, path) => JSON.stringify(getAt(draft, path), null, 2);
@@ -1928,7 +1946,7 @@ async function loadJira(io, site) {
     settings: parsed.settings,
     settingsText,
     token,
-    problem: parsed.ok ? null : `herdr-dock/${paths.settingsPath.split("/").pop()} ${parsed.error}; using defaults until it's saved again`
+    problem: parsed.ok ? null : `herdr-dock/${paths.settingsPath.split("/").pop()} ${parsed.error}; the page works from the defaults; Settings shows the file to fix (it is never overwritten)`
   };
 }
 async function writeSettingsText(io, paths, text, expectedText) {
@@ -1946,7 +1964,8 @@ async function writeSettingsText(io, paths, text, expectedText) {
     }
     return { ok: true, text };
   } catch (e) {
-    return { ok: false, error: /stale/i.test(String(e?.message ?? e)) ? "the settings changed on disk meanwhile; reopen Settings and save again" : `couldn't save: ${e?.message ?? e}` };
+    if (/stale/i.test(String(e?.message ?? e))) return { ok: false, stale: true, error: "the settings changed on disk meanwhile; reopen Settings and save again" };
+    return { ok: false, error: `couldn't save: ${e?.message ?? e}` };
   }
 }
 async function saveSettings(io, site, settings, expectedText) {
@@ -2574,6 +2593,13 @@ var SECTIONS = [
   { id: "rules", label: "Start/Finish" },
   { id: "projects", label: "Projects" }
 ];
+function sectionOf(key) {
+  if (/^(baseUrl|caFile|transport)$/.test(key)) return "connection";
+  if (key.startsWith("views[")) return "tabs";
+  if (key.startsWith("actions[")) return "rules";
+  if (key.startsWith("projects[")) return "projects";
+  return "general";
+}
 var makeJsonState = (text) => EditorState.new({ language: "json", value: text });
 var jsonBox = (state, t, { h = 260 } = {}) => Editor.new(state).h(h).rounded(8).border_1().border_color(t.border).bg(t.background).text_size(12.5);
 function sectionBody(page, t, section, { first, readOnly }) {
@@ -2600,17 +2626,21 @@ function saveBar(page, t, first) {
   const typed = page.tokenInput.value().trim() !== "";
   const saveable = Boolean(d) && (Boolean(d.broken) || canSave(d) || typed) && !page.formBusy;
   const label3 = first ? page.formBusy ? "Connecting\u2026" : "Connect" : page.formBusy ? "Saving\u2026" : "Save";
-  return h_flex7().flex_none().min_h(52).px(16).py(10).gap(8).items_center().border_t(1).border_color(t.border).child(page.shapeButton(t, "jira-save", label3, (cx) => page.saveDraft(cx), { primary: true, enabled: saveable })).when(!first, (el) => el.child(page.button(t, "jira-revert", "Revert", (cx) => page.revertDraft(cx), { enabled: Boolean(d?.dirty) && !page.formBusy }))).when(Boolean(page.formError), (el) => el.child(div7().flex_1().min_w(0).text_size(12.5).text_color(t.blocked).child(page.formError)));
+  const held = !first && !saveable && Boolean(d) && !d.broken && d.dirty && page.problemKeys().length > 0;
+  return h_flex7().flex_none().min_h(52).px(16).py(10).gap(8).items_center().border_t(1).border_color(t.border).child(page.shapeButton(t, "jira-save", label3, (cx) => page.saveDraft(cx), { primary: true, enabled: saveable })).when(!first, (el) => el.child(page.button(t, "jira-revert", "Revert", (cx) => page.revertDraft(cx), { enabled: Boolean(d?.dirty) && !page.formBusy }))).when(Boolean(page.formError), (el) => el.child(div7().flex_1().min_w(0).text_size(12.5).text_color(t.blocked).child(page.formError))).when(!page.formError && held, (el) => el.child(div7().flex_1().min_w(0).text_size(12.5).text_color(WARN4).child("Fix the problems marked in the sections first")));
 }
 function settingsTab(page, t, { first = false } = {}) {
   const d = page.draft;
   const section = first ? "connection" : page.settingsSection;
+  const keys = page.problemKeys();
+  const marked = new Set(keys.map(sectionOf));
   const item = (s) => h_flex7().id(`jira-settings-section-${s.id}`).h(28).px(10).flex_none().items_center().rounded(7).text_size(12.5).cursor_pointer().when(s.id === section, (el) => el.bg(t.raised ?? t.selected).text_color(t.foreground)).when(s.id !== section, (el) => el.text_color(t.muted).hover((st) => st.bg(t.hover))).on_click((_e, cx) => {
     page.settingsSection = s.id;
     cx.notify();
-  }).child(s.label);
+  }).child(s.label).when(marked.has(s.id), (el) => el.child(div7().ml(6).text_color(WARN4).child("\u2022")));
+  const elsewhere = first ? keys.filter((k) => k !== "" && sectionOf(k) !== "connection").flatMap((k) => page.problemsAt(k).map((p) => `${k}: ${p}`)) : [];
   const title = first ? "Connect Jira" : SECTIONS.find((s) => s.id === section)?.label ?? "";
-  const body = v_flex7().id("jira-settings").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().py(24).px(24).child(v_flex7().w_full().max_w(640).gap(16).child(div7().text_size(18).font_semibold().child(title)).when(Boolean(d?.broken), (el) => el.child(brokenBox(page, t))).children(page.problemsAt("").map((p) => div7().text_size(11.5).text_color(WARN4).child(p))).child(sectionBody(page, t, section, { first, readOnly: Boolean(d?.broken) })).child(page.fileNote(t)));
+  const body = v_flex7().id("jira-settings").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().py(24).px(24).child(v_flex7().w_full().max_w(640).gap(16).child(div7().text_size(18).font_semibold().child(title)).when(Boolean(d?.broken), (el) => el.child(brokenBox(page, t))).children([...page.problemsAt(""), ...elsewhere].map((p) => div7().text_size(11.5).text_color(WARN4).child(p))).child(sectionBody(page, t, section, { first, readOnly: Boolean(d?.broken) })).child(page.fileNote(t)));
   return v_flex7().flex_1().min_h(0).when(page.conflict, (el) => el.child(conflictBar(page, t))).child(div7().flex().flex_row().flex_1().min_h(0).when(!first, (el) => el.child(v_flex7().w(168).flex_none().p(12).gap(2).border_r(1).border_color(t.border).children(SECTIONS.map(item)))).child(body)).child(saveBar(page, t, first));
 }
 
@@ -3992,18 +4022,23 @@ var Jira = class extends View {
     exec(c.command, c.args).catch((e) => console.log(`dock-jira: open failed: ${e}`));
   }
   // ---- settings ----
-  // The gear, the Settings tab, or Connect again: Settings shown, on the draft kept from before when it has unsaved
-  // changes, else on one opened from the file as loaded.
+  // The gear, the Settings tab, or Connect again: Settings shown, on the draft kept from before (draftFollows keeps a
+  // clean one in step with the file, an open JSON box and its text included), else on one opened from the file as
+  // loaded. Only a fresh draft clears the typed token and the board search.
   openSettings(cx) {
     if (!this.jira) return;
-    if (!this.draft?.dirty) this.reopenDraft();
+    const d = this.draft;
+    const fresh = !d || !d.dirty && d.base !== this.jira.settingsText && !this.jsonLocked();
+    if (fresh) {
+      this.reopenDraft();
+      this.tokenInput.set_value("");
+      this.boardChoice = this.options.board != null ? { id: this.options.board, name: this.sprint.board?.name ?? null } : null;
+      this.boardHits = null;
+      this.boardSeq.next();
+      this.boardInput.set_value("");
+    }
     this.syncFields();
-    this.tokenInput.set_value("");
     this.formError = null;
-    this.boardChoice = this.options.board != null ? { id: this.options.board, name: this.sprint.board?.name ?? null } : null;
-    this.boardHits = null;
-    this.boardSeq.next();
-    this.boardInput.set_value("");
     this.settingsShown = true;
     cx.notify();
   }
@@ -4105,10 +4140,12 @@ var Jira = class extends View {
     syncInputs(this.fieldInputs, this.draft, (field2, text, cx) => this.editText(field2, text, cx));
   }
   // Typing in a field: the draft takes the text (nothing else changes, so the inputs aren't synced). The same text
-  // again (an input set from the draft) changes nothing.
+  // again (an input set from the draft) changes nothing. A new tab's name fills in its id (renameView), so the id's
+  // input follows.
   editText(field2, text, cx) {
     if (!this.draft || this.draft.broken || fieldText(this.draft, field2) === text) return;
     this.draft = editField(this.draft, field2, text);
+    if (field2.path[0] === "views" && field2.path[2] === "name") this.syncFields();
     cx.notify();
   }
   // A structural change to the draft (add, remove, move, reset, group, colour, toggle): `fn` takes the draft and gives
@@ -4183,7 +4220,8 @@ var Jira = class extends View {
   // Save (Connect on the first run). A file that isn't valid JSON is written back as fixed in its box. Otherwise a typed
   // token goes first (to secrets/ only), then the draft when it has changes, over the text it was loaded from; while
   // a field has a problem nothing is written. Then the page reads the file as after a hand edit, which opens the
-  // draft afresh, and another address reconnects there. A new token for the same address reconnects too. Refused while
+  // draft afresh, and another address reconnects there. The same address reconnects after a new token, a save while
+  // not connected, or a change of transport or CA file. Refused while
   // a block's JSON box is open: its text isn't in the draft, and the reload after a save would close the box.
   saveDraft(cx) {
     const d = this.draft;
@@ -4212,6 +4250,7 @@ var Jira = class extends View {
     if (settings?.baseUrl) settings.baseUrl = normalizeBaseUrl(settings.baseUrl).url;
     const nextUrl = d.broken ? parseSettings(fileText).settings.baseUrl : settings ? settings.baseUrl ?? "" : this.jira.settings.baseUrl;
     const sameSite = nextUrl === this.jira.settings.baseUrl;
+    const was = this.jira.settings;
     this.formBusy = true;
     this.formError = null;
     cx.notify();
@@ -4229,16 +4268,25 @@ var Jira = class extends View {
         if (d.broken || settings) {
           const s = d.broken ? await saveRawSettings(io, this.site, fileText, d.base) : await saveSettings(io, this.site, settings, d.base ?? void 0);
           if (!s.ok) {
-            this.formError = s.error;
+            if (s.stale) {
+              this.conflict = true;
+              this.formError = "The settings file changed on disk. Load file to see it (your unsaved changes go), or Revert.";
+            } else this.formError = s.error;
             return;
           }
           if (this.draft === d) this.draft = { ...d, dirty: false };
+          else if (this.draft?.dirty) this.draft = { ...this.draft, base: s.text };
         }
         await this.reloadSettings(cx2);
-        if (d.broken || settings) this.draftFollows(this.jira.settingsText);
-        if (typed && sameSite) {
-          await this.load();
-          if (this.jira.settings.baseUrl) {
+        if (d.broken || settings) {
+          this.draftFollows(this.jira.settingsText);
+          if (this.draft?.base === this.jira.settingsText) this.conflict = false;
+        }
+        const how = (s) => `${s.transport}
+${s.caFile}`;
+        if (sameSite && (typed || !this.connected || how(was) !== how(this.jira.settings))) {
+          if (typed) await this.load();
+          if (this.jira.settings.baseUrl && this.jira.token) {
             this.connected = false;
             await this.connect(cx2);
           }
@@ -4255,7 +4303,7 @@ var Jira = class extends View {
       if (!r.ok) this.formError = r.error;
       await this.load();
       this.clearView();
-      Object.assign(this, { connected: false, problem: null, paused: false });
+      Object.assign(this, { connected: false, problem: null, paused: false, settingsShown: false });
       setShared2(BADGE_KEY, null);
       cx2.notify();
     });
@@ -4312,7 +4360,8 @@ var Jira = class extends View {
     const p = this.problem;
     return v_flex8().size_full().items_center().justify_center().p(24).child(v_flex8().max_w(520).gap(10).items_center().child(div9().text_size(16).font_semibold().child(p.message.split(". ")[0].replace(/\.$/, "") + ".")).when(p.message.includes(". "), (el) => el.child(div9().text_size(12.5).text_color(t.muted).child(p.message.slice(p.message.indexOf(". ") + 2)))).child(div9().text_size(12.5).text_color(t.dim).child(p.hint ?? "")).child(h_flex9().gap(8).pt(8).child(this.button(t, "jira-retry", "Try again", (cx) => cx.spawn(async (cx2) => this.reload(cx2)), { primary: true })).when((p.kind === "tls" || p.kind === "offline") && this.jira?.settings.transport !== "curl", (el) => el.child(this.button(t, "jira-use-curl", "Switch to curl", (cx) => this.useCurl(cx)))).child(this.button(t, "jira-open-settings", p.kind === "auth" || p.kind === "forbidden" ? "Connect again" : "Settings", (cx) => this.openSettings(cx)))));
   }
-  // Settings' header: the page's name and Jira's host, without a tab's search, buttons, count or List / Board.
+  // Settings' header: the page's name and Jira's host, without a tab's search, buttons, count or List / Board. Close
+  // while not connected (no tab row to leave by) once Jira is set up: back to the problem or the connecting screen.
   settingsHeader(t) {
     const host = (() => {
       try {
@@ -4321,7 +4370,12 @@ var Jira = class extends View {
         return "";
       }
     })();
-    return h_flex9().flex_none().h(52).px(16).gap(10).items_center().border_b(1).border_color(t.border).child(div9().text_size(16).font_semibold().child("Jira")).child(div9().text_size(12).text_color(t.dim).max_w(180).truncate().child(host));
+    const close = !this.connected && Boolean(this.jira.settings.baseUrl && this.jira.token);
+    return h_flex9().flex_none().h(52).px(16).gap(10).items_center().border_b(1).border_color(t.border).child(div9().text_size(16).font_semibold().child("Jira")).child(div9().text_size(12).text_color(t.dim).max_w(180).truncate().child(host)).when(close, (el) => el.child(div9().flex_1()).child(this.button(t, "jira-settings-close", "Close", (cx) => {
+      this.settingsShown = false;
+      this.formError = null;
+      cx.notify();
+    })));
   }
   header(t) {
     const tab = this.tab();
