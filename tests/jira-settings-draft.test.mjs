@@ -129,3 +129,53 @@ test("toSettings drops button where buttons exists and an empty buttons list", (
   assert.deepEqual(out.views[0].buttons, [{ label: "Go", task: "/go" }]);
   assert.equal("buttons" in out.views[1], false);
 });
+
+test("every editor leaves the draft it was given untouched and returns a dirty one", () => {
+  const sev = { field: "f", levels: [{ values: ["H"], label: "H", color: "red" }] };
+  const input = openDraft(loaded({
+    v: 1, caFile: "/ca.pem",
+    projects: { SEC: "~/sec" },
+    views: [{ id: "a", name: "A", jql: "x", severity: sev, buttons: [{ label: "One", task: "/1" }, { label: "Two", task: "/2" }] }, { id: "b", name: "B", jql: "y" }],
+  }));
+  const editors = {
+    setAt: (d) => setAt(d, ["caFile"], "/other.pem"),
+    setAtDelete: (d) => setAt(d, ["caFile"], ""),
+    setList: (d) => setList(d, ["highPriorities"], "P1, P2"),
+    insertAt: (d) => insertAt(d, ["views", 0, "buttons"], { label: "Three", task: "/3" }),
+    removeAt: (d) => removeAt(d, ["views", 0, "buttons", 0]),
+    moveAt: (d) => moveAt(d, ["views", 0, "buttons"], 0, 1),
+    moveOwnView: (d) => moveOwnView(d, 0, 1),
+    addView: (d) => addView(d).draft,
+    ensureBuiltin: (d) => ensureBuiltin(d, "mine").draft,
+    resetBuiltin: (d) => resetBuiltin(ensureBuiltin(d, "all").draft, "all"),
+    setGroup: (d) => setGroup(d, 0, "type"),
+    setProject: (d) => setProject(d, 0, { key: "SEC", folder: "/new" }),
+    addProject: (d) => addProject(d),
+    removeProject: (d) => removeProject(d, 0),
+  };
+  const before = structuredClone(input);
+  for (const [name, run] of Object.entries(editors)) {
+    const out = run(input);
+    assert.deepEqual(input, before, `${name} changed its input`);
+    assert.notEqual(out, input, name);
+    assert.equal(out.dirty, true, `${name} is not dirty`);
+  }
+});
+
+test("openDraft leaves the settings it was given untouched", () => {
+  const settings = { v: 1, projects: { SEC: "~/sec" }, views: [{ id: "a", name: "A", jql: "x", button: { label: "Go", task: "/go" } }] };
+  const before = structuredClone(settings);
+  const d = openDraft(loaded(settings));
+  setAt(d, ["views", 0, "name"], "Z");
+  assert.deepEqual(settings, before);
+});
+
+test("removing what isn't there creates nothing and changes nothing", () => {
+  const d = openDraft(loaded({ v: 1, views: [{ id: "a", name: "A", jql: "x" }] }));
+  assert.equal(setAt(d, ["views", 0, "severity", "field"], ""), d);
+  assert.equal("severity" in d.value.views[0], false);
+  assert.equal(removeAt(d, ["views", 5]), d);
+  assert.equal(d.value.views.length, 1);
+  assert.equal(setGroup(d, 7, "type"), d);
+  assert.equal(d.value.views.length, 1);
+});

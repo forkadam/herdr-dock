@@ -58,14 +58,17 @@ export function getAt(draft, path) {
   return node;
 }
 
-// `""`, null, undefined or [] removes the key (in an object); in a list the slot is set as given.
+// `""`, null, undefined or [] removes the key (in an object); in a list the slot is set as given. Removing what isn't
+// there changes nothing, and never makes the containers on the way.
 export function setAt(draft, path, value) {
-  return edit(draft, (root) => {
-    const last = path[path.length - 1];
-    const parent = parentOf(root, path);
-    if (isEmpty(value) && !Array.isArray(parent)) delete parent[last];
-    else parent[last] = value;
-  });
+  const last = path[path.length - 1];
+  const parentPath = path.slice(0, -1);
+  if (isEmpty(value)) {
+    const parent = getIn(draft.value, parentPath);
+    if (parent == null || typeof parent !== "object") return draft;
+    if (!Array.isArray(parent)) return last in parent ? edit(draft, (root) => { delete getIn(root, parentPath)[last]; }) : draft;
+  }
+  return edit(draft, (root) => { parentOf(root, path)[last] = value; });
 }
 
 const items = (text) => String(text ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -81,12 +84,16 @@ export function insertAt(draft, listPath, item, index) {
   });
 }
 
+// Removing an item that isn't there changes nothing.
 export function removeAt(draft, path) {
+  const last = path[path.length - 1];
+  const parentPath = path.slice(0, -1);
+  const parent = getIn(draft.value, parentPath);
+  if (parent == null || typeof parent !== "object" || !(last in parent)) return draft;
   return edit(draft, (root) => {
-    const parent = parentOf(root, path);
-    const last = path[path.length - 1];
-    if (Array.isArray(parent)) parent.splice(last, 1);
-    else delete parent[last];
+    const p = getIn(root, parentPath);
+    if (Array.isArray(p)) p.splice(last, 1);
+    else delete p[last];
   });
 }
 
@@ -162,7 +169,9 @@ export const effectiveGroup = (view) => view?.group ?? impliedGroup(view);
 
 // The key is written only when it differs from what no key would give.
 export function setGroup(draft, i, g) {
-  const implied = impliedGroup(getAt(draft, ["views", i]));
+  const view = getAt(draft, ["views", i]);
+  if (!isObj(view)) return draft;
+  const implied = impliedGroup(view);
   return setAt(draft, ["views", i, "group"], g === implied ? undefined : g);
 }
 
