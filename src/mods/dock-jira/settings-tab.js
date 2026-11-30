@@ -24,12 +24,13 @@ export const makeJsonState = (text) => EditorState.new({ language: "json", value
 export const jsonBox = (state, t, { h = 260 } = {}) =>
   Editor.new(state).h(h).rounded(8).border_1().border_color(t.border).bg(t.background).text_size(12.5);
 
-// The shown section's body: `first` on the first-run screen. The Tabs, Start/Finish and Projects sections are empty
+// The shown section's body: `first` on the first-run screen, `readOnly` while the file isn't valid JSON (only the token
+// field and Disconnect stay live). The Tabs, Start/Finish and Projects sections are empty
 // until their own modules draw them.
-function sectionBody(page, t, section, { first }) {
+function sectionBody(page, t, section, { first, readOnly }) {
   if (!page.draft) return div();
-  if (section === "connection") return connectionSection(page, t, { first });
-  if (section === "general") return generalSection(page, t);
+  if (section === "connection") return connectionSection(page, t, { first, readOnly });
+  if (section === "general") return generalSection(page, t, { readOnly });
   return div();
 }
 

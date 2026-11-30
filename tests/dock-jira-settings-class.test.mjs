@@ -240,5 +240,28 @@ test("dock-jira: a problem no section draws shows at the top of General", async 
   p.command("settings", cx);
   assert.deepEqual(p.problemKeys(), ["views"]);
   p.settingsSection = "general"; clearTexts(); p.render(cx);
-  assert.ok(texts().includes("views: not a list") || texts().includes("not a list"));
+  assert.ok(texts().includes("not a list"));
+});
+
+test("dock-jira: a field's own problem draws under it", async () => {
+  const p = await page();
+  p.command("settings", cx);
+  p.edit((d) => setAt(d, ["baseUrl"], "not a url"), cx);
+  const [message] = p.problemsAt("baseUrl");
+  assert.ok(message);
+  clearTexts(); p.render(cx);
+  assert.ok(texts().includes(message));
+});
+
+test("dock-jira: with a broken file Connection and General are read-only; the token field and Disconnect stay", async () => {
+  const p = await page("{ nope");
+  p.command("settings", cx);
+  assert.ok(p.draft.broken);
+  clearTexts(); p.render(cx);
+  assert.equal(handlers()["jira-transport-curl:on_click"], undefined);
+  assert.ok(texts().includes("Personal access token (saved; paste a new one to replace it)"));
+  assert.equal(typeof handlers()["jira-disconnect:on_click"], "function");
+  p.settingsSection = "general"; clearTexts(); p.render(cx);
+  assert.equal(handlers()["jira-filter-add:on_click"], undefined);
+  assert.equal(handlers()["jira-board-none:on_click"], undefined);
 });
