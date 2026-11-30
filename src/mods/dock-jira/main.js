@@ -19,11 +19,12 @@ import {
   CLEARED_VIEW, PAGE_SIZE, actionOutcome, afterProblem, canAssignToMe, commentReady, countFailure, countText, filterList, finishWork, keyColumnWidth, needsDetail,
   boardProjects, dragColumns, keepMoved, stepFields, stepNeeds, dragStarted, dropPlan, dropTargets, pageState, refusedDropText, workflowStatuses, pickFilter, pollDue, previewTask, REFRESH_CAP, refreshSize, startTemplate, startWork, tabButtonWork, todayFailure, withComment,
 } from "../../shared/jira/page.js";
-import { DEFAULT_HIGH_PRIORITIES, jiraOptions, normalizeBaseUrl, prioritiesText, settingsReload, siteName, withFormOptions } from "../../shared/jira/settings.js";
+import { DEFAULT_HIGH_PRIORITIES, jiraOptions, normalizeBaseUrl, parseSettings, settingsReload, siteName } from "../../shared/jira/settings.js";
+import { canSave, draftProblems, draftReload, editField, fieldText, openDraft, toSettings } from "../../shared/jira/settings-draft.js";
 import { attentionLine, chipOf, chipWidth, colorOf, severityFields, severityRow, tint } from "../../shared/jira/severity.js";
 import { folderProbe, normPath, openCommand, parseFolderProbe, pickerChoices, pickerKey, pickerReason, probePaths, remember, spaceFor, startPlace } from "../../shared/jira/start-in.js";
 import { closedNeeded, columnDrop, laneCells, pickSprint, shownSprint, sprintCacheDue, sprintColumns, sprintJql, sprintMineJql, sprintRows } from "../../shared/jira/sprint.js";
-import { clearToken, loadJira, saveSettings, saveToken, syncCurlConfig } from "../../shared/jira/store.js";
+import { clearToken, loadJira, saveRawSettings, saveSettings, saveToken, syncCurlConfig } from "../../shared/jira/store.js";
 import {
   attentionFailure, attentionRejected, countsDue, dropAttention, keepAttention, listSections, pickTab, stepTab, tabAttentionJql, tabFilters, tabLayout, tabList, tabReload, todayCount,
   withAttention,
@@ -33,6 +34,8 @@ import { slashPath } from "../../shared/path.js";
 import { briefView, changeView } from "./brief-view.js";
 import { sprintBoard } from "./sprint-view.js";
 import { startPicker } from "./start-picker.js";
+import { syncInputs } from "./settings-inputs.js";
+import { makeJsonState, settingsTab } from "./settings-tab.js";
 import { tabBar } from "./tabs.js";
 
 const MOD = "dock-jira";
@@ -94,7 +97,16 @@ export default class Jira extends View {
     this.connected = false;
     this.checkingNow = false;
     this.problem = null; // page-level: can't talk to Jira
-    this.editing = false; // the Settings form, opened by hand
+    // The Settings tab (settings-tab.js): shown or not, its section, and the draft it edits until Save
+    // (settings-draft.js; kept when another tab is shown, until Save or Revert). `fieldInputs`: the draft's text
+    // fields' inputs (settings-inputs.js). `conflict`: the file changed on disk under unsaved edits. `jsonEditors`:
+    // the open JSON boxes by key ("#file": a settings file that isn't valid JSON). `formError`: why Save failed.
+    this.settingsShown = false;
+    this.settingsSection = "connection";
+    this.draft = null;
+    this.fieldInputs = new Map();
+    this.conflict = false;
+    this.jsonEditors = new Map();
     this.formError = null;
     this.formBusy = false;
     this.favourites = [];
@@ -189,13 +201,15 @@ export default class Jira extends View {
     // reached Send). Enter sends.
     this.commentInput = InputState.new({ placeholder: "Add a comment… (Enter sends)" });
     this.commentInput.on("submit", (_e, cx) => this.sendComment(cx));
-    for (const input of [this.urlInput, this.tokenInput, this.taskInput, this.caInput, this.prioInput]) input.on("submit", (_e, cx) => this.saveForm(cx));
+    for (const input of [this.urlInput, this.tokenInput, this.taskInput, this.caInput, this.prioInput]) input.on("submit", (_e, cx) => this.saveDraft(cx));
+    this.tokenInput.on("change", (_e, cx) => cx.notify()); // a typed token enables Save
     this.taskInput.on("change", (_e, cx) => cx.notify()); // the preview follows the typing
     this.transportChoice = "fetch";
 
     if (checking()) return;
     cx.spawn(async (cx) => {
       await this.load();
+      this.needDraft();
       cx.notify();
       if (this.jira.settings.baseUrl && this.jira.token) await this.connect(cx);
     });
@@ -226,7 +240,7 @@ export default class Jira extends View {
     else if (c === "refresh") cx.spawn(async (cx) => this.reload(cx));
     else if (c === "settings") this.openSettings(cx);
     else if (c === "close" && this.picker) this.picker = null;
-    else if (c === "close") { if (this.editing) { this.editing = false; this.formError = null; } else { this.selected = null; this.detail = null; } }
+    else if (c === "close") { if (this.settingsShown) { this.settingsShown = false; this.formError = null; } else { this.selected = null; this.detail = null; } }
     else if (c === "next" || c === "prev") {
       const order = this.visibleOrder();
       if (!order.length) return;
@@ -290,10 +304,11 @@ export default class Jira extends View {
   attentionSearch(tab) { return tabAttentionJql(tab, this.source(tab).jql); }
 
   // Shows a tab as it was left: its search, rows, selection and open issue. Asks Jira again when it was never loaded
-  // or its rows are older than a poll of the shown page.
+  // or its rows are older than a poll of the shown page. Leaves the Settings tab (its draft is kept).
   showTab(id, cx) {
     const before = this.selected;
     const tab = pickTab(this.tabs(), id);
+    if (this.settingsShown) { this.settingsShown = false; cx.notify(); }
     if (tab.id === this.tab().id) return;
     this.tabId = tab.id;
     setShared(TAB_KEY, tab.id);
@@ -879,12 +894,12 @@ export default class Jira extends View {
   }
 
   tick(cx) {
-    if (!this.jira || this.editing) return;
+    if (!this.jira) return;
     // The settings file edited by hand (its views, say) shows within a tick; then the hidden tabs' counts and, with
     // another tab shown, Today's brief (for the badge), when due.
     cx.spawn(async (cx) => {
       await this.reloadSettings(cx);
-      if (!this.editing && !this.checkingNow && !this.paused) { await this.refreshCounts(cx); await this.refreshBriefHidden(cx); }
+      if (!this.checkingNow && !this.paused) { await this.refreshCounts(cx); await this.refreshBriefHidden(cx); }
     });
     if (this.checkingNow || this.paused) return;
     const shown = pageShown(MOD);
@@ -902,19 +917,20 @@ export default class Jira extends View {
   // parse keeps the settings and tabs in use, with the problem in the form. Another address starts over, as Save does
   // for one. Otherwise it loads and rebuilds the tabs: a tab whose search changed starts over, one whose severity alone
   // changed is searched again (tabReload, researchTab), every tab is counted again, and the shown one (maybe another
-  // now: its view may have gone) is loaded if it never was or is to be searched again.
+  // now: its view may have gone) is loaded if it never was or is to be searched again. Settings' draft follows the
+  // file (draftFollows).
   async reloadSettings(cx) {
     const path = this.jira?.paths.settingsPath;
     if (!path) return;
     const text = await readTextFile(path).catch(() => null);
-    if (text === this.jira.settingsText || this.editing) return;
+    if (text === this.jira.settingsText) return;
     const plan = settingsReload(this.jira.settings, text, path.split("/").pop());
     if (plan.kind === "keep") {
-      // The text is remembered so the next tick doesn't ask again; Save writes over it, as when the page starts with
-      // a file that doesn't parse.
+      // The text is remembered so the next tick doesn't ask again; Settings shows it to be fixed (never saved over).
       const warnings = [...this.options.warnings.filter((w) => w !== this.jira.problem), plan.problem];
       this.jira = { ...this.jira, settingsText: text, problem: plan.problem };
       this.options = { ...this.options, warnings };
+      this.draftFollows(text);
       cx.notify();
       return;
     }
@@ -924,6 +940,7 @@ export default class Jira extends View {
       this.connected = false;
       setShared(BADGE_KEY, null);
       await this.load();
+      this.draftFollows(text);
       cx.notify();
       if (this.jira.settings.baseUrl && this.jira.token) await this.connect(cx);
       return;
@@ -940,6 +957,7 @@ export default class Jira extends View {
     this.countsAt = undefined;
     if (this.selected !== before) this.followSelection(cx);
     if (this.shown().query !== query) this.searchInput.set_value(this.shown().query);
+    this.draftFollows(text);
     cx.notify();
     const s = this.shown();
     if (!s.fetchedAt && !s.loading) await this.refresh(cx);
@@ -1327,22 +1345,93 @@ export default class Jira extends View {
 
   // ---- settings ----
 
+  // The gear, the Settings tab, or Connect again: Settings shown, on the draft kept from before when it has unsaved
+  // changes, else on one opened from the file as loaded.
   openSettings(cx) {
-    this.editing = true;
-    this.formError = null;
+    if (!this.jira) return;
+    if (!this.draft?.dirty) this.reopenDraft();
+    this.syncFields();
     this.tokenInput.set_value("");
-    if (this.jira) {
-      this.urlInput.set_value(this.jira.settings.baseUrl);
-      this.taskInput.set_value(this.jira.settings.startTask);
-      this.caInput.set_value(this.jira.settings.caFile);
-      this.transportChoice = this.jira.settings.transport;
-      // The board's name is known once Today has read its configuration.
-      this.boardChoice = this.options.board != null ? { id: this.options.board, name: this.sprint.board?.name ?? null } : null;
-      this.boardHits = null;
-      this.boardSeq.next();
-      this.boardInput.set_value("");
-      this.prioInput.set_value(prioritiesText(this.jira.settings));
+    this.formError = null;
+    // The Scrum board search starts empty; the board's name is known once Today has read its configuration.
+    this.boardChoice = this.options.board != null ? { id: this.options.board, name: this.sprint.board?.name ?? null } : null;
+    this.boardHits = null;
+    this.boardSeq.next();
+    this.boardInput.set_value("");
+    this.settingsShown = true;
+    cx.notify();
+  }
+
+  // A fresh draft from the file as loaded: no conflict, every JSON box closed, the inputs following it, and a file
+  // that isn't valid JSON in a box of its own to fix ("#file"; typing there marks the draft unsaved).
+  reopenDraft() {
+    this.closeJsonEditors();
+    this.draft = openDraft(this.jira);
+    this.conflict = false;
+    if (this.draft.broken) {
+      const box = makeJsonState(this.draft.broken.text);
+      box.on("change", (_e, cx) => {
+        if (!this.draft?.broken || this.draft.dirty) return;
+        this.draft = { ...this.draft, dirty: true };
+        cx.notify();
+      });
+      this.jsonEditors.set("#file", box);
     }
+    this.syncFields();
+  }
+
+  // The first-run screen draws Settings without anyone opening it: its draft is opened once the page needs one.
+  needDraft() {
+    if (!this.draft && this.jira && (!this.jira.settings.baseUrl || !this.jira.token)) this.reopenDraft();
+  }
+
+  closeJsonEditors() {
+    for (const box of this.jsonEditors.values()) box.release();
+    this.jsonEditors.clear();
+  }
+
+  syncFields() {
+    syncInputs(this.fieldInputs, this.draft, (field, text, cx) => this.editText(field, text, cx));
+  }
+
+  // Typing in a field: the draft takes the text (nothing else changes, so the inputs aren't synced). The same text
+  // again (an input set from the draft) changes nothing.
+  editText(field, text, cx) {
+    if (!this.draft || this.draft.broken || fieldText(this.draft, field) === text) return;
+    this.draft = editField(this.draft, field, text);
+    cx.notify();
+  }
+
+  // A structural change to the draft (add, remove, move, reset, group, colour, toggle): `fn` takes the draft and gives
+  // the next one; the inputs follow. Nothing changes while the file isn't valid JSON.
+  edit(fn, cx) {
+    if (!this.draft || this.draft.broken) return;
+    this.draft = fn(this.draft);
+    this.syncFields();
+    cx.notify();
+  }
+
+  // What stops a save, for one field or block (pathKey; "" for what no field can show). Drafts never change in place,
+  // so the problems are worked out once per draft.
+  problemsAt(key) {
+    if (!this.draft) return [];
+    if (this.problemsOf !== this.draft) { this.problems = draftProblems(this.draft); this.problemsOf = this.draft; }
+    return this.problems.get(key) ?? [];
+  }
+
+  // The settings file changed on disk (reloadSettings, with this.jira read again): the draft follows it when it has
+  // nothing to lose, else the conflict bar asks. With no draft yet, the first-run screen's is opened when needed.
+  draftFollows(text) {
+    if (!this.draft) { this.needDraft(); return; }
+    const plan = draftReload(this.draft, text);
+    if (plan === "load") this.reopenDraft();
+    else if (plan === "conflict") this.conflict = true;
+  }
+
+  // Revert, or the conflict bar's Load file: the unsaved changes go, the file as loaded comes back.
+  revertDraft(cx) {
+    this.reopenDraft();
+    this.formError = null;
     cx.notify();
   }
 
@@ -1371,12 +1460,25 @@ export default class Jira extends View {
     cx.notify();
   }
 
-  saveForm(cx) {
-    if (this.formBusy || !this.jira) return;
-    const url = normalizeBaseUrl(this.urlInput.value());
-    if (!url.ok) { this.formError = url.error; cx.notify(); return; }
+  // Save (Connect on the first run). A file that isn't valid JSON is written back as fixed in its box. Otherwise a typed
+  // token goes first (to secrets/ only), then the draft when it has changes, over the text it was loaded from; while
+  // a field has a problem nothing is written. Then the page reads the file as after a hand edit, which opens the
+  // draft afresh, and another address reconnects there. A new token for the same address reconnects too.
+  saveDraft(cx) {
+    const d = this.draft;
+    if (this.formBusy || !this.jira || !d) return;
     const typed = this.tokenInput.value().trim();
-    if (!typed && !this.jira.token) { this.formError = "Paste your personal access token."; cx.notify(); return; }
+    const fileText = d.broken ? this.jsonEditors.get("#file")?.value() ?? d.broken.text : null;
+    if (!d.broken) {
+      if (d.dirty && !canSave(d)) { this.formError = "Fix the problems shown first; nothing was saved."; cx.notify(); return; }
+      if (!d.dirty && !typed) return;
+      if (!typed && !this.jira.token) { this.formError = "Paste your personal access token."; cx.notify(); return; }
+    }
+    // The address as Jira's base URL (draftProblems has checked it is one).
+    const settings = d.broken || !d.dirty ? null : toSettings(d);
+    if (settings?.baseUrl) settings.baseUrl = normalizeBaseUrl(settings.baseUrl).url;
+    const nextUrl = d.broken ? parseSettings(fileText).settings.baseUrl : settings ? settings.baseUrl ?? "" : this.jira.settings.baseUrl;
+    const sameSite = nextUrl === this.jira.settings.baseUrl;
     this.formBusy = true;
     this.formError = null;
     cx.notify();
@@ -1386,20 +1488,21 @@ export default class Jira extends View {
         if (typed) {
           const t = await saveToken(io, this.site, typed);
           if (!t.ok) { this.formError = t.error; return; }
+          this.tokenInput.set_value("");
         }
-        // Another Jira: forget the old one's issues, open issue and filters, so nothing asks the new site for them.
-        if (url.url !== this.jira.settings.baseUrl) { this.clearView(); this.connected = false; setShared(BADGE_KEY, null); }
-        const fields = { ...this.jira.settings, baseUrl: url.url, transport: this.transportChoice,
-          startTask: this.taskInput.value(), caFile: this.caInput.value().trim() };
-        // The Scrum board and High priorities are on the form opened by hand only (not on the first Connect).
-        const settings = this.editing ? withFormOptions(fields, { board: this.boardChoice?.id ?? null, priorities: this.prioInput.value() }) : fields;
-        const s = await saveSettings(io, this.site, settings, this.jira.settingsText ?? undefined);
-        if (!s.ok) { this.formError = s.error; return; }
-        await this.load();
-        this.tokenInput.set_value("");
-        this.editing = false;
-        this.connected = false;
-        await this.connect(cx);
+        if (d.broken || settings) {
+          const s = d.broken ? await saveRawSettings(io, this.site, fileText, d.base) : await saveSettings(io, this.site, settings, d.base ?? undefined);
+          if (!s.ok) { this.formError = s.error; return; }
+          // Saved as it is: clean, so the reload opens it from the file. Edits made while it saved stay unsaved.
+          if (this.draft === d) this.draft = { ...d, dirty: false };
+        }
+        await this.reloadSettings(cx);
+        // A tick may have read the saved file first (and called it a conflict, the draft being unsaved then).
+        if (d.broken || settings) this.draftFollows(this.jira.settingsText);
+        if (typed && sameSite) {
+          await this.load(); // the new token
+          if (this.jira.settings.baseUrl) { this.connected = false; await this.connect(cx); }
+        }
       } finally {
         this.formBusy = false;
         cx.notify();
@@ -1465,41 +1568,6 @@ export default class Jira extends View {
       .when(Boolean(hint), (el) => el.child(div().text_size(11).text_color(t.dim).child(hint)));
   }
 
-  settingsForm(t, first) {
-    const s = this.jira?.settings;
-    const choice = (value, label) => h_flex().id(`jira-transport-${value}`).h(26).px(10).items_center().rounded(6).text_size(12)
-      .cursor_pointer().on_click((_e, cx) => { this.transportChoice = value; cx.notify(); })
-      .when(this.transportChoice === value, (el) => el.bg(t.raised ?? t.selected).border_1().border_color(t.border).text_color(t.foreground))
-      .when(this.transportChoice !== value, (el) => el.text_color(t.muted).hover((st) => st.bg(t.hover)))
-      .child(label);
-    return v_flex().id("jira-settings").size_full().min_h(0).overflow_y_scrollbar().items_center().py(32).px(24)
-      .child(v_flex().w_full().max_w(560).gap(16)
-        .child(v_flex().gap(4)
-          .child(div().text_size(18).font_semibold().child(first ? "Connect Jira" : "Jira settings"))
-          .child(div().text_size(12.5).text_color(t.muted).child("Your company's Jira Server / Data Center, with a personal access token (Jira → Profile → Personal Access Tokens). Your Jira MCP's JIRA_URL and JIRA_PERSONAL_TOKEN work here.")))
-        .child(this.field(t, "Jira address", this.urlInput, null))
-        .child(this.field(t, this.jira?.token ? "Personal access token (saved; paste a new one to replace it)" : "Personal access token", this.tokenInput,
-          `Kept only on this PC, in ${this.jira ? `herdr-dock/secrets/jira-${this.site}.token` : "a private file"}, readable by you alone.`))
-        .child(v_flex().gap(5)
-          .child(div().text_size(11.5).text_color(t.dim).child("Connection"))
-          .child(h_flex().gap(4).p(2).rounded(8).bg(t.background).border_1().border_color(t.border).w_full().max_w(260)
-            .child(choice("fetch", "Herdr (fetch)")).child(choice("curl", "curl")))
-          .child(div().text_size(11).text_color(t.dim).child("Use curl if Jira's certificate isn't trusted by Herdr: curl uses this computer's certificates.")))
-        .when(this.transportChoice === "curl", (el) => el.child(this.field(t, "Company CA file", this.caInput, "Only if curl doesn't trust Jira's certificate either.")))
-        .child(this.field(t, "Start work message", this.taskInput, "What Claude gets first. {key} {summary} {url} {type} {status} {priority} {assignee} {description}; \\n for a new line. E.g. /init-ticket {key}"))
-        .child(this.preview(t))
-        .when(!first, (el) => el.child(this.boardField(t))
-          .child(this.field(t, "High priorities", this.prioInput, `Your Jira's names for urgent priorities, comma-separated (e.g. P0, P1), for the brief's High-priority bugs. Empty: ${DEFAULT_HIGH_PRIORITIES.join(", ")}.`)))
-        .child(this.fileNote(t))
-        .when(Boolean(this.formError), (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(this.formError)))
-        .child(h_flex().gap(8).pt(4)
-          .child(this.button(t, "jira-save", this.formBusy ? "Connecting…" : first ? "Connect" : "Save", (cx) => this.saveForm(cx), { primary: true, enabled: !this.formBusy }))
-          .when(!first, (el) => el.child(this.button(t, "jira-cancel", "Cancel", (cx) => { this.editing = false; this.formError = null; cx.notify(); })))
-          .child(div().flex_1())
-          .when(Boolean(this.jira?.token), (el) => el.child(this.button(t, "jira-disconnect", "Disconnect", (cx) => { this.editing = false; this.disconnect(cx); }, { tip: "Forget the token on this PC" }))))
-        .when(Boolean(this.jira?.problem) && !this.options.warnings.includes(this.jira.problem), (el) => el.child(div().text_size(11.5).text_color(WARN).child(this.jira.problem))));
-  }
-
   // The Scrum board: the one picked (its name), a search box over Jira's scrum boards and the ones found, to pick.
   boardField(t) {
     const c = this.boardChoice;
@@ -1527,13 +1595,11 @@ export default class Jira extends View {
         .when(Boolean(c), (el) => el.child(this.button(t, "jira-board-none", "No board", (cx) => { this.boardChoice = null; cx.notify(); }))));
   }
 
-  // Where the tabs (views) and the other options are edited by hand, and each entry of that file the page skipped.
+  // Settings' last line: where it saves, and that the file can be edited by hand too.
   fileNote(t) {
     const path = this.jira?.paths.settingsPath;
-    return v_flex().gap(3)
-      .when(Boolean(path), (el) => el.child(div().text_size(11).text_color(t.dim).child(`Tabs (views) and other options are edited in ${path}; the page reads it again when it changes.`)))
-      // A file that didn't parse says so as it is; the rest are entries the page skipped.
-      .children(this.options.warnings.map((w) => div().text_size(11.5).text_color(WARN).child(w === this.jira?.problem ? w : `Skipped ${w}`)));
+    if (!path) return div();
+    return div().text_size(11).text_color(t.dim).child(`Saved to ${path}; editing that file by hand works too.`);
   }
 
   // What Start work would send for the open issue (else the first one listed): its action rule's message, else as typed.
@@ -1559,6 +1625,14 @@ export default class Jira extends View {
           .child(this.button(t, "jira-retry", "Try again", (cx) => cx.spawn(async (cx) => this.reload(cx)), { primary: true }))
           .when((p.kind === "tls" || p.kind === "offline") && this.jira?.settings.transport !== "curl", (el) => el.child(this.button(t, "jira-use-curl", "Switch to curl", (cx) => this.useCurl(cx))))
           .child(this.button(t, "jira-open-settings", p.kind === "auth" || p.kind === "forbidden" ? "Connect again" : "Settings", (cx) => this.openSettings(cx)))));
+  }
+
+  // Settings' header: the page's name and Jira's host, without a tab's search, buttons, count or List / Board.
+  settingsHeader(t) {
+    const host = (() => { try { return new URL(this.jira.settings.baseUrl).host; } catch { return ""; } })();
+    return h_flex().flex_none().h(52).px(16).gap(10).items_center().border_b(1).border_color(t.border)
+      .child(div().text_size(16).font_semibold().child("Jira"))
+      .child(div().text_size(12).text_color(t.dim).max_w(180).truncate().child(host));
   }
 
   header(t) {
@@ -1947,10 +2021,12 @@ export default class Jira extends View {
   render() {
     const t = theme();
     const state = checking() || !this.jira ? "setup"
-      : pageState({ settings: this.jira.settings, token: this.jira.token, editing: this.editing, connected: this.connected, problem: this.problem, checking: this.checkingNow });
+      : pageState({ settings: this.jira.settings, token: this.jira.token, editing: this.settingsShown, connected: this.connected, problem: this.problem, checking: this.checkingNow });
     const root = v_flex().id("dock-jira").relative().size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .on_mouse_up("left", (_e, cx) => this.dragEnded(cx));
-    if (state === "setup" || state === "settings") return root.child(this.settingsForm(t, state === "setup"));
+    // The first run: Settings with Connection only. Settings opened: its header, the tab row once connected, the tab.
+    if (state === "setup") return root.child(settingsTab(this, t, { first: true }));
+    if (state === "settings") return root.child(this.settingsHeader(t)).when(this.connected, (el) => el.child(tabBar(this, t))).child(settingsTab(this, t));
     if (state === "problem") return root.child(this.problemView(t));
     if (state === "checking") {
       return root.child(v_flex().size_full().items_center().justify_center().gap(6)

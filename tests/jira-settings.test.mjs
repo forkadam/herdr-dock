@@ -478,6 +478,18 @@ test("saveRawSettings writes fixed text as typed, and refuses text that still do
   } finally { h.done(); }
 });
 
+test("saveRawSettings refuses text that puts a token in the file", async () => {
+  const h = fakeHerdr();
+  try {
+    const { settingsPath, dir } = jiraPaths(h.home, "work");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(settingsPath, "{ broken");
+    const r = await saveRawSettings(h.io, "work", '{ "v": 1, "token": "secret" }', "{ broken");
+    assert.deepEqual(r, { ok: false, error: "a token never goes in this file; paste it in the token field" });
+    assert.equal(readFileSync(settingsPath, "utf8"), "{ broken");
+  } finally { h.done(); }
+});
+
 test("loadJira reports a broken settings file and still gives defaults", async () => {
   const h = fakeHerdr();
   try {

@@ -3,6 +3,7 @@
 // when c holds, every string handed to `.child()` is kept in globalThis.__texts (see texts()), and an
 // element's handlers are kept by "<id>:<on_x>[:<button>]" (see handlers()), its last .bg() by id (see bgs());
 // scroll_to_item calls go to scrolls(). theme() names each token after itself (t.selected === "selected").
+// InputState / EditorState keep their text; every set_value goes to globalThis.__setValues.
 import { readFileSync } from "node:fs";
 
 // Element methods gpui-kit.d.ts declares (scripts/gpui-element-methods.mjs); anything else on a chain throws,
@@ -14,7 +15,10 @@ const STUBS = {
     export class View {} export const div = () => chain(); export const svg = () => chain(); export const image = () => chain();`,
   "gpui-base": `${METHODS_SOURCE} const chain = () => { let id = null; const p = new Proxy(function () {}, { get: (_t, k) => k === "child" ? (x) => { if (typeof x === "string") globalThis.__texts.push(x); return p; } : k === "when" ? (c, f) => (c ? f(p) : p) : k === "id" ? (v) => { id = v; return p; } : k === "bg" ? (x) => { if (id != null) globalThis.__bgs[id] = x; return p; } : typeof k === "string" && k.startsWith("on_") && METHODS.has(k) ? (...a) => { if (id != null) globalThis.__handlers[[id, k, ...a.slice(0, -1)].join(":")] = a.at(-1); return p; } : typeof k === "string" && !METHODS.has(k) ? () => { throw new TypeError(k + " is not an element method in gpui-kit.d.ts"); } : () => p, apply: () => p }); return p; };
     export const h_flex = () => chain(); export const v_flex = () => chain();
-    export const ScrollHandle = { new: () => ({ scroll_to_item: (i) => globalThis.__scrolls.push(i) }) };`,
+    export const ScrollHandle = { new: () => ({ scroll_to_item: (i) => globalThis.__scrolls.push(i) }) };
+    const textState = (o) => ({ _v: o?.value ?? "", value() { return this._v; }, set_value(v) { this._v = v; (globalThis.__setValues ??= []).push(v); }, on() { return true; }, set_masked() {}, focus() {}, blur() {}, release() { this.released = true; return true; } });
+    export const InputState = { new: (o) => textState(o) }; export const EditorState = { new: (o) => textState(o) };
+    export const Input = { new: () => chain() }; export const Editor = { new: () => chain() }; export const Popover = { new: () => chain() };`,
   // Every herdr function reads globalThis.__herdr (set by host-stubs.mjs), which tests change freely.
   herdr: `const d = () => globalThis.__herdr;
     export const data = d();
@@ -24,7 +28,7 @@ const STUBS = {
     export const shared = (k) => d().shared.get(k); export const setShared = (k, v) => d().shared.set(k, v);
     export const checking = () => d().checking; export const home = () => "C:/home"; export const appHome = () => "C:/home/app";
     export const readTextFile = async (p) => (d().files.has(p) ? d().files.get(p) : null);
-    export const writeTextFile = async () => {};
+    export const writeTextFile = async (p, text, expected) => { d().writes.push([p, text, expected]); await d().writeGate; }; // kept, not applied to files; a test can hold it on writeGate
     export const hc = async (args) => d().hc(args);
     export const exec = async () => ({ code: 1, stdout: "", stderr: "not a git repository" });
     export const run = (c, a) => d().runs.push([c, a]);

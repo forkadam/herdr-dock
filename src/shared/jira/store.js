@@ -65,10 +65,14 @@ export async function saveSettings(io, site, settings, expectedText) {
   return writeSettingsText(io, jiraPaths(io.appHome, site), formatSettings(settings), expectedText);
 }
 
-// Saves hand-edited text as typed, only if it parses. Same stale check as saveSettings.
+// Saves hand-edited text as typed, only if it parses and holds no token (that goes to secrets/ only). Same stale
+// check as saveSettings.
 export async function saveRawSettings(io, site, text, expectedText) {
   const parsed = parseSettings(text);
   if (!parsed.ok) return { ok: false, error: parsed.error };
+  let raw = null;
+  try { raw = JSON.parse(String(text).replace(/^﻿/, "")); } catch { /* empty text: parses as defaults */ }
+  if (raw && typeof raw === "object" && Object.hasOwn(raw, "token")) return { ok: false, error: "a token never goes in this file; paste it in the token field" };
   return writeSettingsText(io, jiraPaths(io.appHome, site), text, expectedText);
 }
 
