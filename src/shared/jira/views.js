@@ -9,23 +9,27 @@ import { attentionJql, needsAttention, severitySections } from "./severity.js";
 export const ALL_JQL = "assignee = currentUser() ORDER BY updated DESC";
 
 // Tab = { id, name, kind: "today"|"search", jql: string|null, group: "type"|"severity"|null, filters: boolean,
-// button: { label, task }|null, severity: { field, levels, unrated }|null }.
+// buttons: [{ label, task, color }], severity: { field, levels, unrated }|null }.
 // `filters`: whether the tab has the filter menu (All: it searches the filter picked there, tabFilters).
-// `button`: the one button the tab's header carries, which opens Claude with `task` (tabButtonWork); only a view gives one.
+// `buttons`: the buttons the tab's header carries (colour null: the theme's accent), each opening Claude with its
+// `task` (tabButtonWork); only a view gives any.
 // `severity`: the Jira field that rates the tab's tickets and its levels (severity.js's parseSeverity); only a view gives one.
-const TODAY = { id: "today", name: "Today", kind: "today", jql: null, group: null, filters: false, button: null, severity: null };
-const MINE = { id: "mine", name: "Mine", kind: "search", jql: BUILTIN_FILTERS[0].jql, group: null, filters: false, button: null, severity: null };
-const ALL = { id: "all", name: "All", kind: "search", jql: ALL_JQL, group: null, filters: true, button: null, severity: null };
+const TODAY = { id: "today", name: "Today", kind: "today", jql: null, group: null, filters: false, buttons: [], severity: null };
+const MINE = { id: "mine", name: "Mine", kind: "search", jql: BUILTIN_FILTERS[0].jql, group: null, filters: false, buttons: [], severity: null };
+const ALL = { id: "all", name: "All", kind: "search", jql: ALL_JQL, group: null, filters: true, buttons: [], severity: null };
 
-const fromView = (v) => ({ id: v.id, name: v.name, kind: "search", jql: v.jql, group: v.group, filters: false, button: v.button ?? null, severity: v.severity ?? null });
+// Mine's and All's own name and search, which a view with their id replaces (the settings editor shows these as defaults).
+export const BUILTIN_TABS = { mine: { name: MINE.name, jql: MINE.jql }, all: { name: ALL.name, jql: ALL_JQL } };
+
+const fromView = (v) => ({ id: v.id, name: v.name, kind: "search", jql: v.jql, group: v.group, filters: false, buttons: v.buttons ?? [], severity: v.severity ?? null });
 
 // The tabs, left to right: Today (when `today`), the user's views, Mine, All. A view with the id `mine` or `all`
-// replaces that built-in's name, jql, group, button and severity where the built-in stands; the built-in keeps its `filters`.
+// replaces that built-in's name, jql, group, buttons and severity where the built-in stands; the built-in keeps its `filters`.
 export function tabList(views, { today } = {}) {
   const own = (id) => views.find((v) => v.id === id);
   const builtin = (tab) => {
     const v = own(tab.id);
-    return v ? { ...tab, name: v.name, jql: v.jql, group: v.group, button: v.button ?? null, severity: v.severity ?? null } : tab;
+    return v ? { ...tab, name: v.name, jql: v.jql, group: v.group, buttons: v.buttons ?? [], severity: v.severity ?? null } : tab;
   };
   return [
     ...(today ? [TODAY] : []),

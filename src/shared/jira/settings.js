@@ -5,7 +5,7 @@
 //   herdr-dock/secrets/jira-<site>.curlrc   the same token as a curl config, for the curl connection
 //   herdr-dock/secrets/jira-<site>.body     a curl request's body while it runs (a comment), then emptied
 import { slashPath } from "../path.js";
-import { parseSeverity } from "./severity.js";
+import { COLOR_NAMES, parseSeverity } from "./severity.js";
 import { parseProjects } from "./start-in.js";
 
 export const DEFAULT_SETTINGS = Object.freeze({ v: 1, baseUrl: "", transport: "fetch", caFile: "", startTask: "", filters: [] });
@@ -148,10 +148,27 @@ function parseRule(a) {
   return { rule };
 }
 
+// One tab button ({ label, task, color? }) -> { button } or { warning } (led by `at`, its place in the file). A button
+// without a label and a task is dropped. A colour that is no palette name or #rrggbb is said and left out: the button
+// stays, in the theme's accent.
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+function parseButton(b, at) {
+  if (!isObj(b) || !nonEmpty(b.label) || !nonEmpty(b.task)) return { warning: `${at}: needs a label and a task` };
+  const button = { label: b.label.trim(), task: b.task.trim(), color: null };
+  const c = typeof b.color === "string" ? b.color.trim().toLowerCase() : "";
+  if (b.color != null && c !== "") {
+    if (COLOR_NAMES.includes(c) || HEX_COLOR.test(c)) button.color = c;
+    else return { button, warning: `${at}: colour is not ${COLOR_NAMES.join(", ")} or #rrggbb` };
+  }
+  return { button };
+}
+
 // Settings -> { board, highPriorities, briefBugs, views, actions, checkTask, projects, warnings }. A bad view or rule is skipped
 // with one warning (its place in the file counted from 0), so the rest of the file still works. A view's optional
-// `button` ({ label, task }: opens Claude with `task`) that lacks either is dropped with a warning; the view is kept.
-// So is a malformed `severity` block (severity.js's parseSeverity). A view's `group` is "type", "severity" or null:
+// `buttons` (a list of { label, task, color }: each opens Claude with `task`; a legacy `button` reads as a list of one)
+// that lack a label or a task are dropped with a warning; the view is kept.
+// So is a malformed `severity` block (severity.js's parseSeverity). A view's `group` is "type", "severity" or null ("none" is null,
+// even with a severity block):
 // with no `group`, a valid severity block groups by severity; `group: "severity"` needs that block. `projects` maps a
 // Jira project key to the folder its tickets' work starts in (start-in.js's parseProjects); a bad entry is a warning.
 export function jiraOptions(settings) {
@@ -189,17 +206,26 @@ export function jiraOptions(settings) {
     }
     let group = null;
     if (v.group == null) group = severity ? "severity" : null;
+    else if (v.group === "none") group = null;
     else if (v.group === "type") group = "type";
     else if (v.group === "severity") {
       if (severity) group = "severity";
       else warnings.push(`${at}: group "severity" needs a valid severity block`);
     } else warnings.push(`${at}: group "${v.group}" is not "type" or "severity"`);
-    let button = null;
-    if (v.button != null) {
-      if (isObj(v.button) && nonEmpty(v.button.label) && nonEmpty(v.button.task)) button = { label: v.button.label.trim(), task: v.button.task.trim() };
-      else warnings.push(`${at}: button needs a label and a task`);
+    const buttons = [];
+    if (v.buttons != null) {
+      if (!Array.isArray(v.buttons)) warnings.push(`${at}: buttons is not a list`);
+      else for (const [j, b] of v.buttons.entries()) {
+        const r = parseButton(b, `${at}.buttons[${j}]`);
+        if (r.warning) warnings.push(r.warning);
+        if (r.button) buttons.push(r.button);
+      }
+    } else if (v.button != null) {
+      const r = parseButton(v.button, `${at}.button`);
+      if (r.warning) warnings.push(r.warning);
+      if (r.button) buttons.push(r.button);
     }
-    views.push({ id: v.id, name, jql, group, button, severity });
+    views.push({ id: v.id, name, jql, group, buttons, severity });
   }
 
   const actions = [];

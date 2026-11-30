@@ -86,7 +86,7 @@ test("jiraOptions: views, actions, board and priorities, bad entries skipped wit
   ], actions: [{ project: "SEC", start: "/triage {key}" }, { subtask: true, parentType: "Story", finish: "/close {key}" }, { project: "X" }] });
   assert.equal(o.board, 12);
   assert.deepEqual(o.highPriorities, ["P0", "P1"]);
-  assert.deepEqual(o.views, [{ id: "sec", name: "Security", jql: "project = SEC", group: "type", button: null, severity: null }]);
+  assert.deepEqual(o.views, [{ id: "sec", name: "Security", jql: "project = SEC", group: "type", buttons: [], severity: null }]);
   assert.deepEqual(o.actions[1], { subtask: true, parentType: ["Story"], finish: "/close {key}" });
   assert.equal(o.actions.length, 2);
   assert.deepEqual(o.warnings, [
@@ -109,8 +109,8 @@ test("jiraOptions: a view's button", () => {
     { id: "web", name: "Web", jql: "project = WEB", button: "go" },
     { id: "api", name: "API", jql: "project = API" },
   ] });
-  assert.deepEqual(o.views.map((v) => v.button), [{ label: "Triage all", task: "/triage" }, null, null, null]);
-  assert.deepEqual(o.warnings, ["views[1]: button needs a label and a task", "views[2]: button needs a label and a task"]);
+  assert.deepEqual(o.views.map((v) => v.buttons), [[{ label: "Triage all", task: "/triage", color: null }], [], [], []]);
+  assert.deepEqual(o.warnings, ["views[1].button: needs a label and a task", "views[2].button: needs a label and a task"]);
 });
 
 test("jiraOptions: board is a positive whole number or its digits, anything else is null with a warning", () => {
@@ -171,10 +171,10 @@ test("jiraOptions: a view group other than \"type\" or \"severity\" becomes null
     { id: "d", name: "D", jql: "j4", group: "type" },
   ] });
   assert.deepEqual(o.views, [
-    { id: "a", name: "A", jql: "j1", group: null, button: null, severity: null },
-    { id: "b", name: "B", jql: "j2", group: null, button: null, severity: null },
-    { id: "c", name: "C", jql: "j3", group: null, button: null, severity: null },
-    { id: "d", name: "D", jql: "j4", group: "type", button: null, severity: null },
+    { id: "a", name: "A", jql: "j1", group: null, buttons: [], severity: null },
+    { id: "b", name: "B", jql: "j2", group: null, buttons: [], severity: null },
+    { id: "c", name: "C", jql: "j3", group: null, buttons: [], severity: null },
+    { id: "d", name: "D", jql: "j4", group: "type", buttons: [], severity: null },
   ]);
   assert.deepEqual(o.warnings, ['views[0]: group "status" is not "type" or "severity"']);
 });
@@ -211,9 +211,9 @@ test("jiraOptions: a malformed severity block is dropped with one warning and th
     { id: "c", name: "C", jql: "j3", severity: null },
   ] });
   assert.deepEqual(o.views, [
-    { id: "a", name: "A", jql: "j1", group: null, button: null, severity: null },
-    { id: "b", name: "B", jql: "j2", group: "type", button: null, severity: null },
-    { id: "c", name: "C", jql: "j3", group: null, button: null, severity: null },
+    { id: "a", name: "A", jql: "j1", group: null, buttons: [], severity: null },
+    { id: "b", name: "B", jql: "j2", group: "type", buttons: [], severity: null },
+    { id: "c", name: "C", jql: "j3", group: null, buttons: [], severity: null },
   ]);
   assert.deepEqual(o.warnings, ["views[0].severity: needs a list of levels", "views[1].severity: not an object"]);
 });
@@ -224,8 +224,8 @@ test("jiraOptions: group \"severity\" without a valid severity block is a warnin
     { id: "b", name: "B", jql: "j2", group: "severity" },
   ] });
   assert.deepEqual(o.views, [
-    { id: "a", name: "A", jql: "j1", group: null, button: null, severity: null },
-    { id: "b", name: "B", jql: "j2", group: null, button: null, severity: null },
+    { id: "a", name: "A", jql: "j1", group: null, buttons: [], severity: null },
+    { id: "b", name: "B", jql: "j2", group: null, buttons: [], severity: null },
   ]);
   assert.deepEqual(o.warnings, [
     "views[0].severity: needs a list of levels",
@@ -249,8 +249,8 @@ test("jiraOptions: view ids are lower-case letters, digits and dashes (24 at mos
     { id: 7, name: "N", jql: "j" },
   ] });
   assert.deepEqual(o.views, [
-    { id: longest, name: "Name", jql: "project = X", group: null, button: null, severity: null },
-    { id: "a-1", name: "N", jql: "j", group: null, button: null, severity: null },
+    { id: longest, name: "Name", jql: "project = X", group: null, buttons: [], severity: null },
+    { id: "a-1", name: "N", jql: "j", group: null, buttons: [], severity: null },
   ]);
   assert.deepEqual(o.warnings, [bad(2), bad(3), bad(4), bad(5), bad(6), bad(7), bad(8)]);
 });
@@ -278,7 +278,7 @@ test("jiraOptions: only an accepted view takes its id, so a rejected one never m
     { id: "a", name: "A", jql: "j" },
     { id: "a", name: "Again", jql: "j" },
   ] });
-  assert.deepEqual(o.views, [{ id: "a", name: "A", jql: "j", group: null, button: null, severity: null }]);
+  assert.deepEqual(o.views, [{ id: "a", name: "A", jql: "j", group: null, buttons: [], severity: null }]);
   assert.deepEqual(o.warnings, [
     'views[0]: "today" is the Today tab\'s id',
     'views[1]: "today" is the Today tab\'s id',
@@ -522,4 +522,35 @@ test("prioritiesText: the file's list as the form shows it; nothing for a missin
   assert.equal(prioritiesText({}), "");
   assert.equal(prioritiesText({ highPriorities: "P0" }), "");
   assert.equal(prioritiesText(null), "");
+});
+
+test("jiraOptions: buttons is a list; a legacy button reads as a list of one", () => {
+  const o = jiraOptions({ views: [
+    { id: "a", name: "A", jql: "x", button: { label: "Go", task: "/go" } },
+    { id: "b", name: "B", jql: "x", buttons: [{ label: "One", task: "/one", color: "red" }, { label: "Two", task: "/two", color: "#00aa11" }] },
+    { id: "c", name: "C", jql: "x", buttons: [{ label: "Bad" }, { label: "Ok", task: "/ok", color: "pink" }] },
+  ] });
+  assert.deepEqual(o.views[0].buttons, [{ label: "Go", task: "/go", color: null }]);
+  assert.deepEqual(o.views[1].buttons.map((b) => b.color), ["red", "#00aa11"]);
+  assert.deepEqual(o.views[2].buttons, [{ label: "Ok", task: "/ok", color: null }]);
+  assert.ok(o.warnings.includes("views[2].buttons[0]: needs a label and a task"));
+  assert.ok(o.warnings.some((w) => w.startsWith("views[2].buttons[1]: colour is not")));
+});
+
+test("jiraOptions: buttons wins over a legacy button; buttons that isn't a list is one warning", () => {
+  const o = jiraOptions({ views: [
+    { id: "a", name: "A", jql: "x", button: { label: "Old", task: "/old" }, buttons: [{ label: "New", task: "/new" }] },
+    { id: "b", name: "B", jql: "x", buttons: "nope" },
+  ] });
+  assert.deepEqual(o.views[0].buttons.map((b) => b.label), ["New"]);
+  assert.deepEqual(o.views[1].buttons, []);
+  assert.ok(o.warnings.includes("views[1]: buttons is not a list"));
+});
+
+test('jiraOptions: group "none" keeps severity but no sections', () => {
+  const severity = { field: "customfield_10000", levels: [{ values: ["High"], label: "H", color: "red" }] };
+  const o = jiraOptions({ views: [{ id: "a", name: "A", jql: "x", severity, group: "none" }] });
+  assert.equal(o.views[0].group, null);
+  assert.ok(o.views[0].severity);
+  assert.deepEqual(o.warnings, []);
 });

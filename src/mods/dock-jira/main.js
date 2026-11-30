@@ -20,7 +20,7 @@ import {
   boardProjects, dragColumns, keepMoved, stepFields, stepNeeds, dragStarted, dropPlan, dropTargets, pageState, refusedDropText, workflowStatuses, pickFilter, pollDue, previewTask, REFRESH_CAP, refreshSize, startTemplate, startWork, tabButtonWork, todayFailure, withComment,
 } from "../../shared/jira/page.js";
 import { DEFAULT_HIGH_PRIORITIES, jiraOptions, normalizeBaseUrl, prioritiesText, settingsReload, siteName, withFormOptions } from "../../shared/jira/settings.js";
-import { attentionLine, chipOf, chipWidth, severityFields, severityRow, tint } from "../../shared/jira/severity.js";
+import { attentionLine, chipOf, chipWidth, colorOf, severityFields, severityRow, tint } from "../../shared/jira/severity.js";
 import { folderProbe, normPath, openCommand, parseFolderProbe, pickerChoices, pickerKey, pickerReason, probePaths, remember, spaceFor, startPlace } from "../../shared/jira/start-in.js";
 import { closedNeeded, columnDrop, laneCells, pickSprint, shownSprint, sprintCacheDue, sprintColumns, sprintJql, sprintMineJql, sprintRows } from "../../shared/jira/sprint.js";
 import { clearToken, loadJira, saveSettings, saveToken, syncCurlConfig } from "../../shared/jira/store.js";
@@ -51,6 +51,8 @@ const START_IN_KEY = "dock.jira.startIn";
 const SUBTASKS_JQL = "assignee = currentUser() AND resolution = Unresolved";
 const TICK_MS = 30000;
 const DETAIL_W = 420;
+// How many of a tab's buttons the header draws; the rest go under "…".
+const HEADER_BUTTONS = 2;
 // The menus and the board search's list: each is a box with a definite height (as tall as it draws, the cap at most)
 // holding the list that scrolls in it, because a list sized only by a max-height doesn't scroll in Herdr
 // (src/shared/fit-height.js).
@@ -140,6 +142,7 @@ export default class Jira extends View {
     this.detailLoading = false;
     this.detailProblem = null;
     this.filterOpen = false;
+    this.buttonsMoreOpen = false;
     this.detailSeq = latestOnly();
     // Actions on the open issue.
     this.transOpen = false;
@@ -295,6 +298,7 @@ export default class Jira extends View {
     this.tabId = tab.id;
     setShared(TAB_KEY, tab.id);
     this.filterOpen = false;
+    this.buttonsMoreOpen = false;
     this.sprintOpen = false;
     this.press = null;
     this.drag = null;
@@ -1439,11 +1443,14 @@ export default class Jira extends View {
   // ---- drawing ----
 
   // `accent`: the theme's accent colour for the outline and text, for a button that should stand out a little without
-  // being the page's primary action (a tab's own button).
-  button(t, id, label, onClick, { primary = false, accent = false, enabled = true, tip } = {}) {
+  // being the page's primary action (a tab's own button). `color`: a tab button's own colour (a palette name or
+  // #rrggbb, colorOf), for its outline and text instead of the accent.
+  button(t, id, label, onClick, { primary = false, accent = false, color = null, enabled = true, tip } = {}) {
+    const c = color ? colorOf(color) : null;
+    const ink = c ? (c.theme ? t[c.theme] ?? t.accent : c.hex) : t.accent;
     return h_flex().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5)
       .when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground))
-      .when(!primary && accent, (el) => el.border_1().border_color(t.accent).text_color(t.accent))
+      .when(!primary && accent, (el) => el.border_1().border_color(ink).text_color(ink))
       .when(!primary && !accent, (el) => el.border_1().border_color(t.border).text_color(t.foreground))
       .when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => (primary ? s.opacity(0.9) : s.bg(t.hover))))
       .when(!enabled, (el) => el.opacity(0.45))
@@ -1587,13 +1594,26 @@ export default class Jira extends View {
     const icon = (id, path, tip, onClick) => div().id(id).size(28).flex_none().flex().items_center().justify_center().rounded(7)
       .text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_click((_e, cx) => onClick(cx)).child(svg(path).size(14));
+    // A tab's buttons: the first HEADER_BUTTONS in the header, the rest in a "…" menu (the header has no width
+    // measurement to know what fits). Never on Today.
+    const buttons = tab.buttons ?? [];
+    const shown = buttons.slice(0, HEADER_BUTTONS);
+    const more = buttons.slice(HEADER_BUTTONS);
+    const tabBtn = (b, id, after) => this.button(t, id, b.label, (cx) => { after?.(); this.tabButton(b, cx); }, { accent: true, color: b.color, tip: tabButtonWork(b).args.task });
+    const moreMenu = Popover.new("jira-tab-buttons-more").open(this.buttonsMoreOpen)
+      .on_open_change((open, cx) => { this.buttonsMoreOpen = open; cx.notify(); })
+      .trigger(h_flex().id("jira-tab-buttons-more-trigger").h(28).px(10).items_center().rounded(7).border_1().border_color(t.border)
+        .cursor_pointer().hover((s) => s.bg(t.hover)).text_size(12.5).tooltip(`${more.length} more`).child("…"))
+      .content(v_flex().flex_none().gap(6).p(6).rounded(8).bg(t.popover).border_1().border_color(t.border)
+        .children(more.map((b, i) => tabBtn(b, `jira-tab-button-${HEADER_BUTTONS + i}`, () => { this.buttonsMoreOpen = false; }))));
     return h_flex().flex_none().h(52).px(16).gap(10).items_center().border_b(1).border_color(t.border)
       .child(div().text_size(16).font_semibold().child("Jira"))
       .child(div().text_size(12).text_color(t.dim).max_w(180).truncate().child(host))
       .when(Boolean(picker), (el) => el.child(picker))
       .when(!today, (el) => el.child(h_flex().id("jira-search").w(240).h(28).px(8).items_center().rounded(7).border_1().border_color(t.border).bg(t.background)
         .child(Input.new(this.searchInput).flex_1().h_full().text_size(12.5).text_color(t.foreground))))
-      .when(!today && Boolean(tab.button), (el) => el.child(this.button(t, "jira-tab-button", tab.button.label, (cx) => this.tabButton(tab.button, cx), { accent: true, tip: tabButtonWork(tab.button).args.task })))
+      .when(!today, (el) => el.children(shown.map((b, i) => tabBtn(b, `jira-tab-button-${i}`))))
+      .when(!today && more.length > 0, (el) => el.child(moreMenu))
       .child(div().flex_1())
       .child(div().text_size(11.5).text_color(t.dim).child(list.loading ? "loading…" : list.fetchedAt ? [countText(shownCount, total), `updated ${ago(list.fetchedAt, Date.now())}`].filter(Boolean).join(" · ") : ""))
       .when(!today, (el) => el.child(h_flex().p(2).gap(2).rounded(7).border_1().border_color(t.border).child(seg("list", "List")).child(seg("board", "Board"))))
