@@ -38,7 +38,8 @@ export async function loadJira(io, site) {
 }
 
 // Writes the settings file's text. `expectedText`: the text it was loaded from, so an edit made elsewhere meanwhile
-// isn't overwritten (undefined: write whatever is there, making the folder if needed).
+// isn't overwritten (undefined: write whatever is there, making the folder if needed). Refused for that reason, the
+// answer says `stale: true`.
 async function writeSettingsText(io, paths, text, expectedText) {
   try {
     if (expectedText === undefined) {
@@ -52,7 +53,8 @@ async function writeSettingsText(io, paths, text, expectedText) {
     }
     return { ok: true, text };
   } catch (e) {
-    return { ok: false, error: /stale/i.test(String(e?.message ?? e)) ? "the settings changed on disk meanwhile; reopen Settings and save again" : `couldn't save: ${e?.message ?? e}` };
+    if (/stale/i.test(String(e?.message ?? e))) return { ok: false, stale: true, error: "the settings changed on disk meanwhile; reopen Settings and save again" };
+    return { ok: false, error: `couldn't save: ${e?.message ?? e}` };
   }
 }
 

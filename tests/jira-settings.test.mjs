@@ -442,6 +442,7 @@ test("saveSettings: creates the folder, writes the file, keeps unknown keys, ref
     assert.equal((await saveSettings(h.io, "work", { ...j.settings, startTask: "/t {key}" }, j.settingsText)).ok, true);
     const stale = await saveSettings(h.io, "work", { ...j.settings, startTask: "old" }, j.settingsText);
     assert.equal(stale.ok, false);
+    assert.equal(stale.stale, true); // the page offers to load the file
     assert.match(stale.error, /changed/);
     assert.equal((await loadJira(h.io, "work")).settings.startTask, "/t {key}");
   } finally { h.done(); }
@@ -474,6 +475,7 @@ test("saveRawSettings writes fixed text as typed, and refuses text that still do
     // Stale: the file is no longer what the editor started from.
     const stale = await saveRawSettings(h.io, "work", "{}", "{ broken");
     assert.equal(stale.ok, false);
+    assert.equal(stale.stale, true);
     assert.match(stale.error, /changed/);
   } finally { h.done(); }
 });

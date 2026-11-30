@@ -166,6 +166,43 @@ test("dock-jira: a save a tick read first isn't left as a conflict", async () =>
   assert.equal(p.draft.value.startTask, "changed");
 });
 
+test("dock-jira: a save refused as stale brings the conflict bar back, with Load file", async () => {
+  const p = await page();
+  p.command("settings", cx);
+  p.edit((d) => setAt(d, ["startTask"], "changed"), cx);
+  const io = p.io();
+  p.io = () => ({ ...io, writeTextFile: async () => { throw new Error("stale snapshot"); } });
+  p.conflict = false; // as after Keep editing
+  p.saveDraft(cx); await cx.last;
+  assert.equal(p.conflict, true);
+  assert.equal(p.formError, "The settings file changed on disk. Load file to see it (your unsaved changes go), or Revert.");
+  assert.equal(p.draft.dirty, true);
+  p.render(cx);
+  assert.equal(typeof handlers()["jira-conflict-load:on_click"], "function");
+});
+
+test("dock-jira: edits typed while Save runs stay unsaved, on top of the saved text, with no conflict", async () => {
+  for (const tickFirst of [false, true]) {
+    const p = await page();
+    p.command("settings", cx);
+    p.edit((d) => setAt(d, ["startTask"], "changed"), cx);
+    const saved = formatSettings(toSettings(p.draft));
+    let finish;
+    herdr.data.writeGate = new Promise((r) => { finish = r; });
+    p.saveDraft(cx);
+    p.edit((d) => setAt(d, ["checkTask"], "typed meanwhile"), cx);
+    herdr.data.files.set(settingsPath, saved);
+    if (tickFirst) await p.reloadSettings(cx); // a tick reads the saved file before Save goes on
+    finish();
+    await cx.last;
+    assert.equal(p.conflict, false, `tickFirst ${tickFirst}`);
+    assert.equal(p.draft.dirty, true);
+    assert.equal(p.draft.base, saved);
+    assert.equal(p.draft.value.checkTask, "typed meanwhile");
+    assert.equal(p.draft.value.startTask, "changed");
+  }
+});
+
 test("dock-jira: Save refuses while a field has a problem, and writes nothing", async () => {
   const p = await page();
   p.command("settings", cx);

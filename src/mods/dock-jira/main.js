@@ -1562,13 +1562,22 @@ export default class Jira extends View {
         }
         if (d.broken || settings) {
           const s = d.broken ? await saveRawSettings(io, this.site, fileText, d.base) : await saveSettings(io, this.site, settings, d.base ?? undefined);
-          if (!s.ok) { this.formError = s.error; return; }
-          // Saved as it is: clean, so the reload opens it from the file. Edits made while it saved stay unsaved.
+          if (!s.ok) {
+            // The file changed on disk since the draft was opened: the conflict bar comes back, so Load file shows it.
+            if (s.stale) { this.conflict = true; this.formError = "The settings file changed on disk. Load file to see it (your unsaved changes go), or Revert."; } else this.formError = s.error;
+            return;
+          }
+          // Saved as it is: clean, so the reload opens it from the file. Edits typed while it saved stay unsaved, on
+          // top of the text just written, so they aren't taken for a conflict with it.
           if (this.draft === d) this.draft = { ...d, dirty: false };
+          else if (this.draft?.dirty) this.draft = { ...this.draft, base: s.text };
         }
         await this.reloadSettings(cx);
         // A tick may have read the saved file first (and called it a conflict, the draft being unsaved then).
-        if (d.broken || settings) this.draftFollows(this.jira.settingsText);
+        if (d.broken || settings) {
+          this.draftFollows(this.jira.settingsText);
+          if (this.draft?.base === this.jira.settingsText) this.conflict = false;
+        }
         if (typed && sameSite) {
           await this.load(); // the new token
           if (this.jira.settings.baseUrl) { this.connected = false; await this.connect(cx); }
