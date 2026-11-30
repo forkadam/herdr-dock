@@ -10,6 +10,23 @@ import {
 
 const loaded = (settings, text = JSON.stringify(settings)) => ({ settings, settingsText: text });
 
+// Herdr's JavaScript runtime has no structuredClone (Node does): the draft must open, edit and save without it.
+test("the draft works without structuredClone, as in Herdr", () => {
+  const saved = globalThis.structuredClone;
+  delete globalThis.structuredClone;
+  try {
+    let d = openDraft(loaded({ v: 1, custom: { a: 1 }, views: [{ id: "a", name: "A", jql: "x", button: { label: "Go", task: "/go" } }] }));
+    d = setAt(d, ["startTask"], "hi");
+    d = insertAt(d, ["views", 0, "buttons"], { label: "Two", task: "/two", color: "red" });
+    const s = toSettings(d);
+    assert.equal(s.startTask, "hi");
+    assert.deepEqual(s.views[0].buttons.map((b) => b.label), ["Go", "Two"]);
+    assert.deepEqual(s.custom, { a: 1 });
+  } finally {
+    globalThis.structuredClone = saved;
+  }
+});
+
 test("openDraft moves a legacy button into buttons and keeps unknown keys", () => {
   const d = openDraft(loaded({ v: 1, custom: { a: 1 }, views: [{ id: "a", name: "A", jql: "x", button: { label: "Go", task: "/go" } }] }));
   assert.deepEqual(d.value.views[0].buttons, [{ label: "Go", task: "/go" }]);

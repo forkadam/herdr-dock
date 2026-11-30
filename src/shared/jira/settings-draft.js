@@ -7,13 +7,16 @@ import { BUILTIN_TABS } from "./views.js";
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isEmpty = (v) => v === "" || v == null || (Array.isArray(v) && v.length === 0);
 const BUILTIN_IDS = ["mine", "all"];
+// A deep copy. Herdr's JavaScript has no structuredClone; the draft only ever holds what came from a JSON file (and
+// strings typed into it), so a JSON round trip copies it exactly.
+const clone = (v) => JSON.parse(JSON.stringify(v));
 
 // ---- opening ----
 
 // `settings` as parsed, `settingsText` the file's text (null: no file). Text the parser rejects marks the draft broken,
 // so the page can show it and never write over it.
 export function openDraft({ settings, settingsText }) {
-  const value = structuredClone(settings ?? {});
+  const value = clone(settings ?? {});
   for (const v of Array.isArray(value.views) ? value.views : []) {
     if (isObj(v) && isObj(v.button) && !Array.isArray(v.buttons)) v.buttons = [v.button];
     if (isObj(v)) delete v.button;
@@ -30,7 +33,7 @@ export function openDraft({ settings, settingsText }) {
 
 // A copy of the draft with `value` replaced by `change(clone of value)`; dirty.
 const edit = (draft, change) => {
-  const value = structuredClone(draft.value);
+  const value = clone(draft.value);
   change(value);
   return { ...draft, value, dirty: true };
 };
@@ -211,7 +214,7 @@ const filled = (v) => String(v ?? "").trim() !== "";
 // left out, the key too when none is left), the All filters without a row that has neither a name nor a JQL (what
 // Add filter starts with), and one way to say buttons (`button` goes where `buttons` is).
 export function toSettings(draft) {
-  const out = structuredClone(draft.value);
+  const out = clone(draft.value);
   if (Array.isArray(out.filters)) out.filters = out.filters.filter((f) => !isObj(f) || filled(f.name) || filled(f.jql));
   const projects = {};
   for (const { key, folder } of draft.projects) {

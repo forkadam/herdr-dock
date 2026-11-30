@@ -1531,8 +1531,9 @@ var tabFilters = (tab, list3) => [{ id: tab.id, name: tab.jql === ALL_JQL ? "All
 var isObj4 = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 var isEmpty = (v) => v === "" || v == null || Array.isArray(v) && v.length === 0;
 var BUILTIN_IDS = ["mine", "all"];
+var clone = (v) => JSON.parse(JSON.stringify(v));
 function openDraft({ settings, settingsText }) {
-  const value = structuredClone(settings ?? {});
+  const value = clone(settings ?? {});
   for (const v of Array.isArray(value.views) ? value.views : []) {
     if (isObj4(v) && isObj4(v.button) && !Array.isArray(v.buttons)) v.buttons = [v.button];
     if (isObj4(v)) delete v.button;
@@ -1547,7 +1548,7 @@ function openDraft({ settings, settingsText }) {
   };
 }
 var edit = (draft, change) => {
-  const value = structuredClone(draft.value);
+  const value = clone(draft.value);
   change(value);
   return { ...draft, value, dirty: true };
 };
@@ -1689,7 +1690,7 @@ var removeProject = (draft, i) => editRows(draft, (rows) => {
 });
 var filled = (v) => String(v ?? "").trim() !== "";
 function toSettings(draft) {
-  const out = structuredClone(draft.value);
+  const out = clone(draft.value);
   if (Array.isArray(out.filters)) out.filters = out.filters.filter((f) => !isObj4(f) || filled(f.name) || filled(f.jql));
   const projects = {};
   for (const { key, folder } of draft.projects) {
