@@ -18,6 +18,9 @@ const BOARD_HITS_W = 640; // the section's width at most: the width a note there
 // What stops a save, under the field it belongs to: a line each, for the problems placed at `keys`.
 export const problemLines = (page, keys) => keys.flatMap((k) => page.problemsAt(k)).map((p) => div().text_size(11.5).text_color(WARN).child(p));
 
+// What the Start work message may say; the rules' Start message fields show the same.
+export const START_HINT = "What Claude gets first. {key} {summary} {url} {type} {status} {priority} {assignee} {description}; \\n for a new line. E.g. /init-ticket {key}";
+
 // `readOnly` (the settings file isn't valid JSON): the text is drawn, not an input, so nothing can be typed.
 const box = (t, input, readOnly = false) => readOnly
   ? div().h(34).px(10).flex().items_center().rounded(8).border_1().border_color(t.border).text_size(12.8).text_color(t.muted).child(input.value())
@@ -137,7 +140,7 @@ export function generalSection(page, t, { readOnly = false } = {}) {
   const strays = page.problemKeys().filter((k) => k !== "" && !DRAWN.test(k));
   return v_flex().gap(16)
     .children(problemLines(page, strays))
-    .child(poolField(page, t, "startTask", "Start work message", "What Claude gets first. {key} {summary} {url} {type} {status} {priority} {assignee} {description}; \\n for a new line. E.g. /init-ticket {key}", readOnly))
+    .child(poolField(page, t, "startTask", "Start work message", START_HINT, readOnly))
     .child(preview(page, t))
     .child(boardField(page, t, readOnly))
     .child(poolField(page, t, "highPriorities", "High priorities", `Your Jira's names for urgent priorities, comma-separated (e.g. P0, P1), for the brief's High-priority bugs. Empty: ${DEFAULT_HIGH_PRIORITIES.join(", ")}.`, readOnly))

@@ -514,3 +514,84 @@ test("dock-jira Tabs: with a broken file the section is read-only", async () => 
   p.toggleJson("views[0]", ["views", 0], cx);
   assert.equal(p.jsonEditors.has("views[0]"), false);
 });
+
+// ---- Start/Finish and Projects ----
+
+const RULES_FILE = JSON.stringify({ v: 1, baseUrl: "https://j.example.com", actions: [{ type: "Bug", finish: "/fix {key}" }, { project: "SEC", start: "/s {key}" }], projects: { SEC: "~/sec" } });
+
+async function sectionPage(section, fileText = RULES_FILE) {
+  const p = await page(fileText);
+  p.command("settings", cx);
+  p.settingsSection = section;
+  clearTexts(); p.render(cx);
+  return p;
+}
+
+test("dock-jira Start/Finish: a rule's sub-task choice sets and clears the key; rules reorder", async () => {
+  const p = await sectionPage("rules");
+  assert.ok(texts().includes("The first rule that matches a ticket wins; a rule gives Start, Finish or both."));
+  handlers()["jira-set-rule-0-subtask-yes:on_click"]({}, cx);
+  assert.equal(p.draft.value.actions[0].subtask, true);
+  p.render(cx);
+  handlers()["jira-set-rule-0-subtask-no:on_click"]({}, cx);
+  assert.equal(p.draft.value.actions[0].subtask, false);
+  p.render(cx);
+  handlers()["jira-set-rule-0-subtask-any:on_click"]({}, cx);
+  assert.equal("subtask" in p.draft.value.actions[0], false);
+  p.render(cx);
+  handlers()["jira-set-rule-1-up:on_click"]({}, cx);
+  assert.equal(p.draft.value.actions[0].project, "SEC");
+  assert.equal(handlers()["jira-set-rule-0-up:on_click"], undefined);
+});
+
+test("dock-jira Start/Finish: add and remove rules, parent types as a list, JSON per rule, the lock", async () => {
+  const p = await sectionPage("rules");
+  handlers()["jira-set-rule-add:on_click"]({}, cx);
+  assert.deepEqual(p.draft.value.actions[2], {});
+  p.render(cx);
+  p.edit((d) => setAt(d, ["actions", 2, "parentType"], ["Epic", "Story"]), cx);
+  assert.equal(inputFor(p.fieldInputs, "actions[2].parentType").value(), "Epic, Story");
+  handlers()["jira-set-rule-2-json:on_click"]({}, cx);
+  const tips = {};
+  const button = p.button.bind(p);
+  p.button = (t, id, label, onClick, o = {}) => { tips[id] = o.tip; return button(t, id, label, onClick, o); };
+  p.render(cx);
+  assert.equal(p.jsonEditors.has("actions[2]"), true);
+  assert.equal(tips["jira-set-rule-add"], "Apply or close the JSON box first");
+  assert.equal(tips["jira-set-rule-0-remove"], "Apply or close the JSON box first");
+  p.button = button;
+  p.jsonEditors.get("actions[2]")._v = '{ "type": "Task", "start": "/go" }';
+  p.applyJson("actions[2]", ["actions", 2], cx);
+  p.render(cx);
+  assert.equal(p.draft.value.actions[2].type, "Task");
+  assert.equal(inputFor(p.fieldInputs, "actions[2].start").value(), "/go");
+  handlers()["jira-set-rule-0-remove:on_click"]({}, cx);
+  assert.equal(p.draft.value.actions.length, 2);
+});
+
+test("dock-jira Start/Finish: a rule's problem shows, and the section is read-only with a broken file", async () => {
+  const p = await sectionPage("rules", JSON.stringify({ v: 1, actions: [{ type: "Bug" }] }));
+  const [problem] = p.problemsAt("actions[0]");
+  assert.ok(problem);
+  assert.ok(texts().includes(problem));
+  const broken = await sectionPage("rules", "{ nope");
+  assert.equal(handlers()["jira-set-rule-add:on_click"], undefined);
+  assert.equal(broken.draft.broken != null, true);
+  const proj = await sectionPage("projects", "{ nope");
+  assert.equal(handlers()["jira-set-project-add:on_click"], undefined);
+});
+
+test("dock-jira Projects: rows add, edit and remove; half-filled and duplicate rows show their problem", async () => {
+  const p = await sectionPage("projects");
+  assert.equal(inputFor(p.fieldInputs, "#projects[0].key").value(), "SEC");
+  handlers()["jira-set-project-add:on_click"]({}, cx);
+  assert.equal(p.draft.projects.length, 2);
+  p.edit((d) => ({ ...d, projects: d.projects.map((r, i) => (i === 1 ? { key: "SEC", folder: "" } : r)) }), cx);
+  clearTexts(); p.render(cx);
+  const [problem] = p.problemsAt("projects[1]");
+  assert.ok(problem);
+  assert.ok(texts().includes(problem));
+  assert.ok(texts().includes("Start work opens tickets of this project in that folder; ~ works."));
+  handlers()["jira-set-project-1-remove:on_click"]({}, cx);
+  assert.equal(p.draft.projects.length, 1);
+});
