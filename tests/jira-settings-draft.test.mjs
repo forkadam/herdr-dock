@@ -3,8 +3,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseSettings } from "../src/shared/jira/settings.js";
 import {
-  addProject, addView, builtinIndex, effectiveGroup, ensureBuiltin, getAt, insertAt, listText, moveAt, moveOwnView, openDraft,
-  ownViews, removeAt, removeProject, resetBuiltin, setAt, setGroup, setList, setProject, toSettings, viewIdFrom,
+  addProject, addView, applyBlockJson, blockJson, builtinIndex, canSave, draftFields, draftProblems, draftReload, editField,
+  effectiveGroup, ensureBuiltin, fieldText, getAt, insertAt, listText, moveAt, moveOwnView, openDraft,
+  ownViews, pathKey, removeAt, removeProject, resetBuiltin, setAt, setGroup, setList, setProject, toSettings, viewIdFrom,
 } from "../src/shared/jira/settings-draft.js";
 
 const loaded = (settings, text = JSON.stringify(settings)) => ({ settings, settingsText: text });
@@ -178,4 +179,90 @@ test("removing what isn't there creates nothing and changes nothing", () => {
   assert.equal(d.value.views.length, 1);
   assert.equal(setGroup(d, 7, "type"), d);
   assert.equal(d.value.views.length, 1);
+});
+
+test("pathKey writes a path the way the form names a block", () => {
+  assert.equal(pathKey(["views", 0, "buttons", 1, "label"]), "views[0].buttons[1].label");
+  assert.equal(pathKey(["#projects", 0, "key"]), "#projects[0].key");
+  assert.equal(pathKey(["baseUrl"]), "baseUrl");
+});
+
+test("draftProblems: warnings land on the block they name", () => {
+  const d = setAt(openDraft(loaded({ v: 1, baseUrl: "https://j.example.com", views: [
+    { id: "a", name: "A", jql: "x", buttons: [{ label: "Go" }] },
+    { id: "b", name: "B", jql: "x", severity: { field: "f", levels: [{ values: ["H"], label: "H", color: "pink" }] } },
+  ], actions: [{ project: "SEC" }] })), ["baseUrl"], "not a url at all");
+  const p = draftProblems(d);
+  assert.deepEqual(p.get("views[0].buttons[0]"), ["needs a label and a task"]);
+  assert.match(p.get("views[1].severity")[0], /^levels\[0\] colour/);
+  assert.deepEqual(p.get("actions[0]"), ["needs a start or a finish"]);
+  assert.ok(p.has("baseUrl"));
+  assert.equal(canSave(d), false);
+});
+
+test("draftProblems: a legacy button warning goes on buttons[0]; list-level ones keep their name", () => {
+  const base = openDraft(loaded({ v: 1 }));
+  const legacy = { ...base, value: { v: 1, views: [{ id: "a", name: "A", jql: "x", button: { label: "Go" } }] } };
+  assert.deepEqual(draftProblems(legacy).get("views[0].buttons[0]"), ["needs a label and a task"]);
+  assert.deepEqual(draftProblems({ ...base, value: { v: 1, views: 3 } }).get("views"), ["not a list"]);
+  assert.deepEqual(draftProblems({ ...base, value: { v: 1, board: "x" } }).get("board"), ["not a board id"]);
+});
+
+test("draftProblems: a duplicate or half-filled project row is a problem, not a silent drop", () => {
+  let d = openDraft(loaded({ v: 1, projects: { SEC: "/a" } }));
+  d = setProject(addProject(d), 1, { key: "SEC", folder: "/b" });
+  d = setProject(addProject(d), 2, { key: "WEB", folder: "" });
+  const p = draftProblems(d);
+  assert.deepEqual(p.get("projects[1]"), ["is already listed"]);
+  assert.deepEqual(p.get("projects[2]"), ["needs a project key and a folder"]);
+});
+
+test("draftProblems: an empty address and a blank project row are no problem", () => {
+  assert.equal(draftProblems(addProject(openDraft(loaded({ v: 1 })))).size, 0);
+});
+
+test("canSave: clean and changed; not when untouched or broken", () => {
+  const d = openDraft(loaded({ v: 1, baseUrl: "https://j.example.com" }));
+  assert.equal(canSave(d), false);
+  assert.equal(canSave(setAt(d, ["startTask"], "hi")), true);
+  assert.equal(canSave({ ...setAt(d, ["startTask"], "hi"), broken: { text: "{", error: "x" } }), false);
+});
+
+test("draftFields covers a view's buttons and severity levels, and project rows", () => {
+  const d = openDraft(loaded({ v: 1, views: [{ id: "a", name: "A", jql: "x", buttons: [{ label: "Go", task: "/go" }],
+    severity: { field: "f", levels: [{ values: ["H", "I"], label: "H", color: "red" }] } }], projects: { SEC: "/s" } }));
+  const keys = draftFields(d).map((f) => f.key);
+  for (const k of ["views[0].buttons[0].color", "views[0].severity.levels[0].values", "#projects[0].folder", "highPriorities"]) assert.ok(keys.includes(k), k);
+  const values = draftFields(d).find((f) => f.key === "views[0].severity.levels[0].values");
+  assert.equal(values.list, true);
+  assert.equal(fieldText(d, values), "H, I");
+  assert.deepEqual(editField(d, values, "H,,J").value.views[0].severity.levels[0].values, ["H", "J"]);
+});
+
+test("fieldText and editField reach filters, actions and project rows", () => {
+  let d = openDraft(loaded({ v: 1, filters: [{ name: "F", jql: "q" }], actions: [{ type: "Bug", parentType: ["Epic", "Story"], finish: "/f" }], projects: { SEC: "/s" } }));
+  const by = (k) => draftFields(d).find((f) => f.key === k);
+  assert.equal(fieldText(d, by("filters[0].name")), "F");
+  assert.equal(fieldText(d, by("actions[0].parentType")), "Epic, Story");
+  assert.equal(fieldText(d, by("actions[0].start")), "");
+  assert.equal(fieldText(d, by("#projects[0].key")), "SEC");
+  d = editField(d, by("#projects[0].folder"), "/new");
+  assert.deepEqual(d.projects, [{ key: "SEC", folder: "/new" }]);
+  assert.equal(d.dirty, true);
+  assert.equal(editField(d, by("caFile"), "/ca.pem").value.caFile, "/ca.pem");
+});
+
+test("applyBlockJson replaces one block; junk says why and changes nothing", () => {
+  const d = openDraft(loaded({ v: 1, actions: [{ type: "Bug", finish: "/fix {key}" }] }));
+  assert.match(blockJson(d, ["actions", 0]), /"finish": "\/fix \{key\}"/);
+  assert.match(applyBlockJson(d, ["actions", 0], "{ nope").error, /^not valid JSON/);
+  assert.equal(applyBlockJson(d, ["actions", 0], "[1]").error, "not a JSON object");
+  assert.deepEqual(applyBlockJson(d, ["actions", 0], '{ "type": "Task", "start": "/s" }').draft.value.actions[0], { type: "Task", start: "/s" });
+});
+
+test("draftReload: same text is nothing; a clean draft reloads; a changed draft is a conflict", () => {
+  const d = openDraft(loaded({ v: 1 }, "A"));
+  assert.equal(draftReload(d, "A"), "same");
+  assert.equal(draftReload(d, "B"), "load");
+  assert.equal(draftReload(setAt(d, ["startTask"], "x"), "B"), "conflict");
 });

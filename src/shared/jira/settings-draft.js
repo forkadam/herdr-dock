@@ -1,7 +1,7 @@
 // The Settings tab's draft: a copy of the settings file the person edits until they Save. Pure, no host imports.
 // Every edit returns a new draft (never changes the one it was given) with `dirty: true`; paths are arrays such as
 // ["views", 0, "buttons", 1, "label"]. Keys the page doesn't know ride along in `value` and survive a save.
-import { parseSettings } from "./settings.js";
+import { jiraOptions, normalizeBaseUrl, parseSettings } from "./settings.js";
 import { BUILTIN_TABS } from "./views.js";
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -205,3 +205,102 @@ export function toSettings(draft) {
   }
   return out;
 }
+
+// ---- problems, fields, JSON blocks, reloads ----
+
+// ["views", 0, "buttons", 1, "label"] -> "views[0].buttons[1].label": the name the form gives a field or block.
+export const pathKey = (path) => path.reduce((out, step) => (typeof step === "number" ? `${out}[${step}]` : out ? `${out}.${step}` : String(step)), "");
+
+// What stops a save, by the block it belongs to (a Map from pathKey to messages; "" when no block is named).
+// Empty means the draft can be written.
+export function draftProblems(draft) {
+  const problems = new Map();
+  const add = (key, message) => problems.set(key, [...(problems.get(key) ?? []), message]);
+
+  if (String(draft.value.baseUrl ?? "").trim()) {
+    const r = normalizeBaseUrl(draft.value.baseUrl);
+    if (!r.ok) add("baseUrl", r.error);
+  }
+
+  const rowOf = (key) => draft.projects.findIndex((r) => String(r.key).trim() === key);
+  for (const w of jiraOptions(toSettings(draft)).warnings) {
+    const at = w.indexOf(": ");
+    if (at < 0) { add("", w); continue; }
+    let key = w.slice(0, at);
+    const message = w.slice(at + 2);
+    key = key.replace(/^(views\[\d+\])\.button$/, "$1.buttons[0]");
+    if (key.startsWith("projects.")) {
+      const row = rowOf(key.slice("projects.".length));
+      key = row >= 0 ? `projects[${row}]` : "projects";
+    }
+    add(key, message);
+  }
+
+  const seen = new Set();
+  draft.projects.forEach((row, i) => {
+    const k = String(row.key).trim();
+    const folder = String(row.folder).trim();
+    if (!k !== !folder) add(`projects[${i}]`, "needs a project key and a folder");
+    else if (k && seen.has(k)) add(`projects[${i}]`, "is already listed");
+    if (k) seen.add(k);
+  });
+  return problems;
+}
+
+export const canSave = (draft) => !draft.broken && draft.dirty && draftProblems(draft).size === 0;
+
+// Every text field the form shows, in page order. `path` is for fieldText / editField; a path that starts with "#projects"
+// is a row of draft.projects, not of value. `list` fields are typed as comma-separated text.
+export function draftFields(draft) {
+  const out = [];
+  const field = (path, list = false) => out.push({ key: pathKey(path), path, list });
+  for (const k of ["baseUrl", "caFile", "startTask", "briefBugs", "checkTask"]) field([k]);
+  field(["highPriorities"], true);
+  const each = (path) => (Array.isArray(getAt(draft, path)) ? getAt(draft, path) : []).map((item, i) => [i, item]);
+  for (const [i] of each(["filters"])) for (const k of ["name", "jql"]) field(["filters", i, k]);
+  for (const [i, view] of each(["views"])) {
+    for (const k of ["name", "id", "jql"]) field(["views", i, k]);
+    for (const [j] of each(["views", i, "buttons"])) for (const k of ["label", "task", "color"]) field(["views", i, "buttons", j, k]);
+    if (!isObj(view?.severity)) continue;
+    for (const k of ["field", "unrated"]) field(["views", i, "severity", k]);
+    for (const [l] of each(["views", i, "severity", "levels"])) {
+      field(["views", i, "severity", "levels", l, "values"], true);
+      for (const k of ["label", "color"]) field(["views", i, "severity", "levels", l, k]);
+    }
+  }
+  for (const [i] of each(["actions"])) {
+    for (const k of ["project", "type"]) field(["actions", i, k]);
+    field(["actions", i, "parentType"], true);
+    for (const k of ["start", "finish"]) field(["actions", i, k]);
+  }
+  draft.projects.forEach((_, i) => { field(["#projects", i, "key"]); field(["#projects", i, "folder"]); });
+  return out;
+}
+
+export function fieldText(draft, field) {
+  if (field.path[0] === "#projects") return String(draft.projects[field.path[1]]?.[field.path[2]] ?? "");
+  if (field.list) return listText(draft, field.path);
+  return String(getAt(draft, field.path) ?? "");
+}
+
+export function editField(draft, field, text) {
+  if (field.path[0] === "#projects") {
+    const [, i, prop] = field.path;
+    return setProject(draft, i, { ...draft.projects[i], [prop]: text });
+  }
+  return field.list ? setList(draft, field.path, text) : setAt(draft, field.path, text);
+}
+
+// One block (a rule, a tab, a button...) as editable JSON, and back. Text that isn't a JSON object changes nothing.
+export const blockJson = (draft, path) => JSON.stringify(getAt(draft, path), null, 2);
+
+export function applyBlockJson(draft, path, text) {
+  let parsed;
+  try { parsed = JSON.parse(text); } catch (e) { return { error: `not valid JSON (${e.message})` }; }
+  if (!isObj(parsed)) return { error: "not a JSON object" };
+  return { draft: setAt(draft, path, parsed) };
+}
+
+// The settings file changed on disk: "same" (it is the text the draft started from), "conflict" (the draft has edits,
+// so the person chooses) or "load" (nothing to lose: open it afresh).
+export const draftReload = (draft, fileText) => (fileText === draft.base ? "same" : draft.dirty ? "conflict" : "load");
