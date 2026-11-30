@@ -1,8 +1,8 @@
 // The Settings tab's Connection and General sections, drawn from the page's draft. Each text field is an input from
 // the pool (settings-inputs.js) by its key; typing goes to the draft through the pool's change handler. `page`: the
 // Jira view (draft, fieldInputs, tokenInput, boardInput, boardChoice, boardHits, button(), edit(), problemsAt(),
-// problemKeys(), pickBoard(), disconnect(), detail, shown(), options, jira, site). The later sections reuse `field`
-// and `poolField`.
+// problemKeys(), pickBoard(), disconnect(), detail, shown(), options, jira, site). The later sections reuse `field`,
+// `poolField` and `problemLines`.
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import { fitHeight, textHeight } from "../../shared/fit-height.js";
@@ -16,7 +16,7 @@ const BOARD_HITS_MAX_H = 200;
 const BOARD_HITS_W = 640; // the section's width at most: the width a note there wraps at
 
 // What stops a save, under the field it belongs to: a line each, for the problems placed at `keys`.
-const problemLines = (page, keys) => keys.flatMap((k) => page.problemsAt(k)).map((p) => div().text_size(11.5).text_color(WARN).child(p));
+export const problemLines = (page, keys) => keys.flatMap((k) => page.problemsAt(k)).map((p) => div().text_size(11.5).text_color(WARN).child(p));
 
 // `readOnly` (the settings file isn't valid JSON): the text is drawn, not an input, so nothing can be typed.
 const box = (t, input, readOnly = false) => readOnly

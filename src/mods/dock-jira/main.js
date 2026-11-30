@@ -20,7 +20,7 @@ import {
   boardProjects, dragColumns, keepMoved, stepFields, stepNeeds, dragStarted, dropPlan, dropTargets, pageState, refusedDropText, workflowStatuses, pickFilter, pollDue, previewTask, REFRESH_CAP, refreshSize, startTemplate, startWork, tabButtonWork, todayFailure, withComment,
 } from "../../shared/jira/page.js";
 import { jiraOptions, normalizeBaseUrl, parseSettings, settingsReload, siteName } from "../../shared/jira/settings.js";
-import { canSave, draftProblems, draftReload, editField, fieldText, openDraft, setAt, toSettings } from "../../shared/jira/settings-draft.js";
+import { applyBlockJson, blockJson, canSave, draftProblems, draftReload, editField, fieldText, getAt, openDraft, setAt, toSettings } from "../../shared/jira/settings-draft.js";
 import { attentionLine, chipOf, chipWidth, colorOf, severityFields, severityRow, tint } from "../../shared/jira/severity.js";
 import { folderProbe, normPath, openCommand, parseFolderProbe, pickerChoices, pickerKey, pickerReason, probePaths, remember, spaceFor, startPlace } from "../../shared/jira/start-in.js";
 import { closedNeeded, columnDrop, laneCells, pickSprint, shownSprint, sprintCacheDue, sprintColumns, sprintJql, sprintMineJql, sprintRows } from "../../shared/jira/sprint.js";
@@ -98,13 +98,20 @@ export default class Jira extends View {
     // The Settings tab (settings-tab.js): shown or not, its section, and the draft it edits until Save
     // (settings-draft.js; kept when another tab is shown, until Save or Revert). `fieldInputs`: the draft's text
     // fields' inputs (settings-inputs.js). `conflict`: the file changed on disk under unsaved edits. `jsonEditors`:
-    // the open JSON boxes by key ("#file": a settings file that isn't valid JSON). `formError`: why Save failed.
+    // the open JSON boxes by key ("#file": a settings file that isn't valid JSON; else a block's pathKey, "views[0]"),
+    // and `jsonErrors` why a box's Apply was refused, by the same key. `formError`: why Save failed. The Tabs section
+    // (settings-views.js): `openView`, the index in the draft's views of the tab being edited (null: none), and
+    // `jqlTests`, Test's answer by the JQL it ran ("testing", { count } or { problem }), the newest test only (jqlSeq).
     this.settingsShown = false;
     this.settingsSection = "connection";
     this.draft = null;
     this.fieldInputs = new Map();
     this.conflict = false;
     this.jsonEditors = new Map();
+    this.jsonErrors = new Map();
+    this.openView = null;
+    this.jqlTests = new Map();
+    this.jqlSeq = latestOnly();
     this.formError = null;
     this.formBusy = false;
     this.favourites = [];
@@ -1375,6 +1382,67 @@ export default class Jira extends View {
   closeJsonEditors() {
     for (const box of this.jsonEditors.values()) box.release();
     this.jsonEditors.clear();
+    this.jsonErrors.clear();
+  }
+
+  // A block's JSON box is open ("Edit as JSON" on a tab, a severity block, a rule). While one is, the controls that
+  // add, remove, move or reset are off (shapeButton), so the path the box was opened for still names its block.
+  jsonLocked() {
+    for (const key of this.jsonEditors.keys()) if (key !== "#file") return true;
+    return false;
+  }
+
+  // A button that changes the draft's shape (add, remove, move, reset, open another block): off while a JSON box is
+  // open, saying why.
+  shapeButton(t, id, label, onClick, options = {}) {
+    const locked = this.jsonLocked();
+    return this.button(t, id, label, onClick, { ...options, enabled: (options.enabled ?? true) && !locked, tip: locked ? "Apply or close the JSON box first" : options.tip });
+  }
+
+  // "Edit as JSON" and Cancel: the block at `path` (pathKey `key`) in a box of its own, or the box closed with
+  // nothing applied.
+  toggleJson(key, path, cx) {
+    if (!this.draft || this.draft.broken) return;
+    const box = this.jsonEditors.get(key);
+    if (box) {
+      box.release();
+      this.jsonEditors.delete(key);
+      this.jsonErrors.delete(key);
+    } else this.jsonEditors.set(key, makeJsonState(blockJson(this.draft, path)));
+    cx.notify();
+  }
+
+  // Apply: the box's text becomes the block and the box closes; text that isn't a JSON object keeps it open with
+  // why. The block as it was changes nothing (the draft stays unsaved or not).
+  applyJson(key, path, cx) {
+    const box = this.jsonEditors.get(key);
+    if (!box || !this.draft || this.draft.broken) return;
+    const r = applyBlockJson(this.draft, path, box.value());
+    if (r.error) { this.jsonErrors.set(key, r.error); cx.notify(); return; }
+    box.release();
+    this.jsonEditors.delete(key);
+    this.jsonErrors.delete(key);
+    if (JSON.stringify(getAt(r.draft, path)) === JSON.stringify(getAt(this.draft, path))) { cx.notify(); return; }
+    this.edit(() => r.draft, cx);
+  }
+
+  // Test on a tab's JQL: how many issues Jira finds for it, or Jira's message. Only the newest test's answer is
+  // kept, and only while the tab's JQL is still the one it ran.
+  testJql(i, cx) {
+    const jqlOf = () => String(getAt(this.draft, ["views", i, "jql"]) ?? "").trim();
+    const jql = jqlOf();
+    if (!jql) return;
+    const seq = this.jqlSeq.next();
+    this.jqlTests = new Map([[jql, "testing"]]);
+    cx.notify();
+    if (!this.jira?.settings.baseUrl || !this.jira.token) { this.jqlTests.set(jql, { problem: "Connect to Jira first: Save an address and a token." }); return; }
+    cx.spawn(async (cx) => {
+      const r = await this.client(cx).search(jql, { maxResults: 0, fields: ["key"] });
+      if (!this.jqlSeq.accept(seq)) return;
+      if (jqlOf() !== jql) this.jqlTests.delete(jql);
+      else this.jqlTests.set(jql, r.ok ? { count: r.data?.total ?? 0 } : { problem: r.problem.message });
+      cx.notify();
+    });
   }
 
   syncFields() {

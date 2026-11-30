@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { resetHost, handlers, texts, clearTexts } from "./fixtures/host-stubs.mjs";
-import { canSave, openDraft, removeAt, setAt, toSettings } from "../src/shared/jira/settings-draft.js";
+import { builtinIndex, canSave, openDraft, ownViews, removeAt, setAt, toSettings } from "../src/shared/jira/settings-draft.js";
 import { formatSettings } from "../src/shared/jira/settings.js";
 
 const herdr = await import("herdr");
@@ -264,4 +264,206 @@ test("dock-jira: with a broken file Connection and General are read-only; the to
   p.settingsSection = "general"; clearTexts(); p.render(cx);
   assert.equal(handlers()["jira-filter-add:on_click"], undefined);
   assert.equal(handlers()["jira-board-none:on_click"], undefined);
+});
+
+// ---- Tabs ----
+
+const TWO_VIEWS = JSON.stringify({ v: 1, baseUrl: "https://j.example.com", views: [{ id: "a", name: "A", jql: "project = SEC" }, { id: "b", name: "B", jql: "project = OPS" }] });
+
+// The page on Settings' Tabs section.
+async function tabsPage(fileText = TWO_VIEWS) {
+  const p = await page(fileText);
+  p.command("settings", cx);
+  p.settingsSection = "tabs";
+  p.render(cx);
+  return p;
+}
+
+test("dock-jira Tabs: add a tab and a coloured button; Mine's edit creates an override and Reset removes it", async () => {
+  const p = await tabsPage(FILE);
+  handlers()["jira-set-view-add:on_click"]({}, cx);
+  const i = p.openView;
+  assert.equal(p.draft.value.views[i].name, "New tab");
+  p.render(cx);
+  handlers()[`jira-set-view-${i}-button-add:on_click`]({}, cx);
+  p.render(cx);
+  handlers()[`jira-set-view-${i}-button-0-color-blue:on_click`]({}, cx);
+  assert.equal(p.draft.value.views[i].buttons[0].color, "blue");
+  assert.equal(inputFor(p.fieldInputs, `views[${i}].buttons[0].color`).value(), "blue");
+  p.render(cx);
+  handlers()[`jira-set-view-${i}-button-0-color-default:on_click`]({}, cx);
+  assert.equal("color" in p.draft.value.views[i].buttons[0], false);
+  p.render(cx);
+  handlers()["jira-set-builtin-mine-edit:on_click"]({}, cx);
+  assert.notEqual(builtinIndex(p.draft, "mine"), -1);
+  assert.equal(p.openView, builtinIndex(p.draft, "mine"));
+  p.render(cx);
+  handlers()["jira-set-builtin-mine-reset:on_click"]({}, cx);
+  assert.equal(builtinIndex(p.draft, "mine"), -1);
+  assert.equal(p.openView, null);
+});
+
+test("dock-jira Tabs: while a JSON box is open, rows can't move or go", async () => {
+  const p = await page(TWO_VIEWS);
+  p.command("settings", cx);
+  p.settingsSection = "tabs";
+  p.openView = 0;
+  const tips = {};
+  const button = p.button.bind(p);
+  p.button = (t, id, label, onClick, o = {}) => { tips[id] = o.tip; return button(t, id, label, onClick, o); };
+  p.toggleJson("views[0]", ["views", 0], cx); p.render(cx);
+  assert.equal(handlers()["jira-set-view-0-down:on_click"], undefined);
+  assert.equal(handlers()["jira-set-view-1-remove:on_click"], undefined);
+  assert.equal(handlers()["jira-set-view-add:on_click"], undefined);
+  assert.equal(handlers()["jira-set-builtin-mine-edit:on_click"], undefined);
+  assert.equal(tips["jira-set-view-0-down"], "Apply or close the JSON box first");
+  assert.equal(tips["jira-set-view-add"], "Apply or close the JSON box first");
+  assert.equal(p.jsonEditors.get("views[0]").value(), JSON.stringify(p.draft.value.views[0], null, 2));
+  p.applyJson("views[0]", ["views", 0], cx); // valid JSON closes it
+  assert.equal(p.jsonEditors.size, 0);
+  assert.equal(p.draft.dirty, false); // the same block back changes nothing
+  p.render(cx);
+  assert.ok(handlers()["jira-set-view-0-down:on_click"]);
+});
+
+test("dock-jira Tabs: Apply with bad JSON keeps the box open and says why; good JSON fills the fields", async () => {
+  const p = await tabsPage();
+  p.openView = 1;
+  p.render(cx);
+  handlers()["jira-set-view-1-json:on_click"]({}, cx);
+  const box = p.jsonEditors.get("views[1]");
+  box.set_value("{ nope");
+  p.render(cx);
+  handlers()["jira-set-view-1-json-apply:on_click"]({}, cx);
+  assert.equal(p.jsonEditors.get("views[1]"), box);
+  clearTexts(); p.render(cx);
+  assert.ok(texts().some((x) => x.startsWith("not valid JSON")));
+  box.set_value(JSON.stringify({ id: "b", name: "Bugs", jql: "type = Bug", buttons: [{ label: "Triage", task: "/triage {key}" }] }));
+  handlers()["jira-set-view-1-json-apply:on_click"]({}, cx);
+  assert.equal(p.jsonEditors.size, 0);
+  assert.equal(box.released, true);
+  assert.equal(p.draft.value.views[1].name, "Bugs");
+  assert.equal(inputFor(p.fieldInputs, "views[1].name").value(), "Bugs");
+  assert.equal(inputFor(p.fieldInputs, "views[1].buttons[0].task").value(), "/triage {key}");
+  // Cancel closes a box without touching the draft.
+  p.render(cx);
+  handlers()["jira-set-view-1-json:on_click"]({}, cx);
+  p.jsonEditors.get("views[1]").set_value("{}");
+  p.render(cx);
+  handlers()["jira-set-view-1-json-cancel:on_click"]({}, cx);
+  assert.equal(p.jsonEditors.size, 0);
+  assert.equal(p.draft.value.views[1].name, "Bugs");
+});
+
+test("dock-jira Tabs: moving your tabs keeps the open one open and Mine's override where it stands", async () => {
+  const p = await tabsPage();
+  handlers()["jira-set-builtin-mine-edit:on_click"]({}, cx); // views: a, b, mine
+  p.render(cx);
+  handlers()["jira-set-view-0-edit:on_click"]({}, cx);
+  assert.equal(p.openView, 0);
+  p.render(cx);
+  handlers()["jira-set-view-0-down:on_click"]({}, cx);
+  assert.deepEqual(p.draft.value.views.map((v) => v.id), ["b", "a", "mine"]);
+  assert.equal(p.openView, 1); // still "a"
+  for (const k of Object.keys(handlers())) delete handlers()[k];
+  p.render(cx); // only this render's handlers
+  assert.equal(handlers()["jira-set-view-1-down:on_click"], undefined); // the last of your tabs
+  handlers()["jira-set-view-0-remove:on_click"]({}, cx);
+  assert.deepEqual(ownViews(p.draft).map((o) => o.view.id), ["a"]);
+  assert.equal(p.openView, 0); // "a" moved up one
+});
+
+test("dock-jira Tabs: group and severity — add, a level's colour and attention, remove", async () => {
+  const p = await tabsPage();
+  p.openView = 0;
+  p.render(cx);
+  assert.equal(handlers()["jira-set-view-0-group-severity:on_click"], undefined); // no severity block yet
+  handlers()["jira-set-view-0-group-type:on_click"]({}, cx);
+  assert.equal(p.draft.value.views[0].group, "type");
+  p.render(cx);
+  handlers()["jira-set-view-0-sev-add:on_click"]({}, cx);
+  assert.deepEqual(p.draft.value.views[0].severity, { field: "", levels: [{ values: [], label: "", color: "red" }] });
+  assert.ok(inputFor(p.fieldInputs, "views[0].severity.levels[0].values"));
+  p.render(cx);
+  handlers()["jira-set-view-0-sev-level-add:on_click"]({}, cx);
+  p.render(cx);
+  handlers()["jira-set-view-0-sev-level-1-color-purple:on_click"]({}, cx);
+  handlers()["jira-set-view-0-sev-level-1-attention:on_click"]({}, cx);
+  assert.equal(p.draft.value.views[0].severity.levels[1].color, "purple");
+  assert.equal(p.draft.value.views[0].severity.levels[1].attention, true);
+  p.render(cx);
+  handlers()["jira-set-view-0-sev-level-1-up:on_click"]({}, cx);
+  assert.equal(p.draft.value.views[0].severity.levels[0].color, "purple");
+  p.render(cx);
+  handlers()["jira-set-view-0-sev-level-0-attention:on_click"]({}, cx);
+  assert.equal("attention" in p.draft.value.views[0].severity.levels[0], false);
+  // The block's problems show at it.
+  const [problem] = p.problemsAt("views[0].severity");
+  assert.ok(problem);
+  clearTexts(); p.render(cx);
+  assert.ok(texts().includes(problem));
+  handlers()["jira-set-view-0-group-severity:on_click"]({}, cx);
+  p.render(cx);
+  handlers()["jira-set-view-0-sev-remove:on_click"]({}, cx);
+  assert.equal("severity" in p.draft.value.views[0], false);
+  assert.equal("group" in p.draft.value.views[0], false); // "severity" needs the block
+});
+
+test("dock-jira Tabs: Test JQL shows the count or Jira's message; a stale answer is dropped", async () => {
+  const p = await tabsPage();
+  const asked = [];
+  let answer;
+  p.client = () => ({ search: (jql, opts) => { asked.push([jql, opts]); return new Promise((r) => { answer = r; }); } });
+  p.openView = 0;
+  p.render(cx);
+  handlers()["jira-set-view-0-test:on_click"]({}, cx);
+  assert.deepEqual(asked, [["project = SEC", { maxResults: 0, fields: ["key"] }]]);
+  assert.equal(p.jqlTests.get("project = SEC"), "testing");
+  answer({ ok: true, data: { total: 12 } }); await cx.last;
+  assert.deepEqual(p.jqlTests.get("project = SEC"), { count: 12 });
+  clearTexts(); p.render(cx);
+  assert.ok(texts().includes("12 issues"));
+  // A problem: its message.
+  p.testJql(0, cx);
+  answer({ ok: false, problem: { kind: "server", message: "Field 'x' does not exist.", hint: "" } }); await cx.last;
+  clearTexts(); p.render(cx);
+  assert.ok(texts().includes("Field 'x' does not exist."));
+  // The JQL changed while it ran: the answer is dropped.
+  p.testJql(0, cx);
+  p.edit((d) => setAt(d, ["views", 0, "jql"], "project = OPS"), cx);
+  answer({ ok: true, data: { total: 3 } }); await cx.last;
+  assert.equal(p.jqlTests.get("project = SEC"), undefined);
+  // Another test started meanwhile: the latest wins.
+  p.testJql(0, cx);
+  const first = answer; const firstTask = cx.last;
+  p.testJql(1, cx);
+  answer({ ok: true, data: { total: 5 } }); await cx.last;
+  first({ ok: true, data: { total: 99 } }); await firstTask;
+  assert.equal(p.jqlTests.get("project = OPS")?.count, 5);
+});
+
+test("dock-jira Tabs: a tab's own problems show at it, and its row says so when it's closed", async () => {
+  const p = await tabsPage();
+  handlers()["jira-set-view-add:on_click"]({}, cx); // a new tab has no JQL yet
+  const i = p.openView;
+  const [problem] = p.problemsAt(`views[${i}]`);
+  assert.ok(problem);
+  clearTexts(); p.render(cx);
+  assert.ok(texts().includes(problem));
+  handlers()[`jira-set-view-${i}-edit:on_click`]({}, cx); // closes it
+  assert.equal(p.openView, null);
+  clearTexts(); p.render(cx);
+  assert.ok(texts().includes("Has problems: open it to see them"));
+  assert.ok(texts().includes("Its options are in General"));
+});
+
+test("dock-jira Tabs: with a broken file the section is read-only", async () => {
+  const p = await page("{ nope");
+  p.command("settings", cx);
+  p.settingsSection = "tabs";
+  p.render(cx);
+  assert.equal(handlers()["jira-set-view-add:on_click"], undefined);
+  assert.equal(handlers()["jira-set-builtin-mine-edit:on_click"], undefined);
+  p.toggleJson("views[0]", ["views", 0], cx);
+  assert.equal(p.jsonEditors.has("views[0]"), false);
 });
