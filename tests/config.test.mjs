@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseConfig, mergeForHost, DEFAULT_CONFIG } from "../src/shared/config.js";
+import { parseConfig, mergeForHost, DEFAULT_CONFIG, PAGE_ONLY } from "../src/shared/config.js";
 
 // The smallest valid top bar: dock-core holds the panel toggle, the key and config errors.
 const TOP = { features: [{ mod: "dock-core" }] };
@@ -123,4 +123,8 @@ test("findMissing: a mod.json Herdr reads as null (absent) or can't read is miss
   const files = { "/h/mods/files/mod.json": "{}" };
   const read = async (p) => { if (p.includes("/gone/")) throw new Error("EACCES"); return files[p] ?? null; };   // Herdr: null when absent
   assert.deepEqual([...(await findMissing(merged, read, "/h"))].sort(), ["gitlab-ci", "gone"]);
+});
+
+test("dock-notes can only be placed in pages", () => {
+  assert.ok(PAGE_ONLY.includes("dock-notes"));
 });
