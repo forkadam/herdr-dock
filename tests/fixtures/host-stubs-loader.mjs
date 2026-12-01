@@ -18,7 +18,9 @@ const STUBS = {
     export const ScrollHandle = { new: () => ({ scroll_to_item: (i) => globalThis.__scrolls.push(i) }) };
     const textState = (o) => ({ _v: o?.value ?? "", value() { return this._v; }, set_value(v) { this._v = v; (globalThis.__setValues ??= []).push(v); }, on() { return true; }, set_masked() {}, focus() {}, blur() {}, release() { this.released = true; return true; } });
     export const InputState = { new: (o) => textState(o) }; export const EditorState = { new: (o) => textState(o) };
-    export const Input = { new: () => chain() }; export const Editor = { new: () => chain() }; export const Popover = { new: () => chain() };`,
+    export const TextView = { markdown: () => chain() };
+    export const TextareaState = { new: (o) => textState(o) };
+    export const Input = { new: () => chain() }; export const Textarea = { new: () => chain() }; export const Editor = { new: () => chain() }; export const Popover = { new: () => chain() };`,
   // Every herdr function reads globalThis.__herdr (set by host-stubs.mjs), which tests change freely.
   herdr: `const d = () => globalThis.__herdr;
     export const data = d();
@@ -30,14 +32,14 @@ const STUBS = {
     export const readTextFile = async (p) => (d().files.has(p) ? d().files.get(p) : null);
     export const writeTextFile = async (p, text, expected) => { d().writes.push([p, text, expected]); await d().writeGate; }; // kept, not applied to files; a test can hold it on writeGate
     export const hc = async (args) => d().hc(args);
-    export const exec = async () => ({ code: 1, stdout: "", stderr: "not a git repository" });
+    export const exec = async (c, a, o) => (d().exec ? d().exec(c, a, o) : { code: 1, stdout: "", stderr: "not a git repository" }); // a test sets herdr.data.exec to answer
     export const run = (c, a) => d().runs.push([c, a]);
     export const window = () => ({ active: false, platform: "macos" });
     export const watchFolder = () => new Promise(() => {});
     const noop = () => {};
     export const focused = () => null; export const setAgentOrder = noop; export const openOverlay = noop;
     export const closeOverlay = (id) => d().closedOverlays.push(id);
-    export const pickFolder = async () => null; export const knownAgents = async () => [];
+    export const pickFolder = async () => d().pickFolder ?? null; export const knownAgents = async () => [];
     export const notify = noop; export const playSound = noop; export const nextCommand = () => new Promise(() => {});`,
 };
 export async function resolve(specifier, context, next) {
