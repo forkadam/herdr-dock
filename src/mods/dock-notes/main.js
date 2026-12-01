@@ -1,22 +1,32 @@
 // The Notes page: a tab row (Notes | To-do | Settings), the settings file (<app home>/herdr-dock/notes.json) with its
-// draft, and the agent skill's status. The Notes and To-do tabs are drawn by later tasks from the members here:
-// tab, showTab, io(), settings, resolved, load(), reload(), draft, counts.
+// draft, the agent skill's status, and the Notes tab: the notes in the folder, the capture box, and the open note with
+// autosave (one write at a time, each expecting the text it last read or wrote, so a change made elsewhere is never
+// overwritten), the conflict bar, Preview, Delete (to the vault's .trash) and Open in Obsidian. The To-do tab is drawn
+// by a later task from the members here: tab, showTab, io(), settings, resolved, load(), reload(), draft, counts.
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState } from "gpui-base";
 import { appHome, checking, exec, home, pickFolder, readTextFile, theme, window, writeTextFile } from "herdr";
 import { slashPath } from "../../shared/path.js";
 import { openUrlCommand } from "../../shared/platform.js";
-import { obsidianConfigPaths, parseVaultList } from "../../shared/notes/obsidian.js";
+import { obsidianConfigPaths, obsidianOpenUrl, parseVaultList } from "../../shared/notes/obsidian.js";
 import { isOurSkill, notesSkillFiles } from "../../shared/notes/skill.js";
 import { NOTES_DEFAULTS, notesPaths, resolveNotes } from "../../shared/notes/settings.js";
-import { loadNotesSettings, saveNotesSettings } from "../../shared/notes/store.js";
+import { createNote, listNotes, loadNotesSettings, saveNote, saveNotesSettings, trashNote } from "../../shared/notes/store.js";
+import { pageShown } from "../_page.js";
 import { tabBar } from "./tabs.js";
 import { settingsTab } from "./settings-tab.js";
+import { makeNoteEditor, notesTab } from "./notes-tab.js";
 
+const MOD = "dock-notes";
 const TICK_MS = 30000;
+const AUTOSAVE_MS = 1000; // after the last change
+const SHOWN_MS = 500; // how often the page checks whether it was hidden (pending typing is saved then)
 const FIELDS = ["vault", "notesFolder", "todoFile", "noteName"];
 const TEXT_FIELDS = ["notesFolder", "todoFile", "noteName"];
 const msg = (e) => String(e?.message ?? e);
+const trimSlash = (p) => p.replace(/\/+$/, "");
+const joinPath = (dir, name) => `${trimSlash(dir)}/${name}`;
+const parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
 
 export default class Notes extends View {
   init(_props, cx) {
@@ -33,12 +43,34 @@ export default class Notes extends View {
     this.setupBusy = false;
     this.formMessage = null; // under Save / Cancel: why Save refused
     this.saving = false;
+    // The Notes tab.
+    this.notes = []; // NoteRow[], newest first
+    this.listing = null; // listNotes's result when it failed ({ ok: false, missing, error }); null when listed
+    this.selected = null; // the open note's file name
+    this.note = null; // the open note: { name, path, tooBig, disk }; disk is its text as last read or written (what the next save expects)
+    this.editor = null; // its editor state (makeNoteEditor); null for a tooBig note
+    this.mode = "edit"; // "edit" | "preview"
+    this.previewText = ""; // the text Preview shows (taken from the editor when Preview is picked)
+    this.conflict = null; // { diskText }: the note changed (diskText) or went (null) on disk while it had unsaved typing
+    this.confirmDelete = false;
+    this.noteMessage = null; // above the note: why a switch, delete or open didn't happen
+    this.saveError = null; // the last save's error (kept until a save works)
+    this.captureMessage = null;
+    this.writing = null; // the note write in flight: one at a time
+    this.saveTimer = null; // autosave, AUTOSAVE_MS after the last change
+    this.openSeq = 0; // the latest openNote; an older one that finishes later gives way
+    this.shown = false; // whether the page was shown at the last check
     // Host calls: made here and in event handlers, never in render.
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
       this.inputs[key] = InputState.new({ placeholder: NOTES_DEFAULTS[key] });
       this.inputs[key].on("change", (_e, cx) => this.setField(key, this.inputs[key].value(), cx));
     }
+    this.captureInput = InputState.new({ placeholder: "New note: a title, then Enter" });
+    this.captureInput.on("submit", (_e, cx) => {
+      const title = this.captureInput.value();
+      this.run(cx, (cx) => this.capture(title, cx));
+    });
 
     if (checking()) return;
     cx.spawn(async (cx) => {
@@ -46,15 +78,33 @@ export default class Notes extends View {
       cx.notify();
     });
     cx.timer.every(TICK_MS, (cx) => cx.spawn(async (cx) => this.reloadSettings(cx)));
+    cx.timer.every(SHOWN_MS, (cx) => this.watchShown(cx));
+  }
+
+  // Runs f(cx) as a task (a click or a key can't await), then redraws.
+  run(cx, f) {
+    cx.spawn(async (cx) => {
+      await f(cx);
+      cx.notify();
+    });
   }
 
   io() {
     return { appHome: slashPath(appHome()), home: slashPath(home()), platform: window()?.platform, readTextFile, writeTextFile, exec };
   }
 
+  // Leaving the Notes tab saves the open note's typing now.
   showTab(id, cx) {
+    if (this.tab === "notes" && id !== "notes") this.run(cx, () => this.flush());
     this.tab = id;
     cx.notify();
+  }
+
+  // The page hidden (another page or the terminal shown): the open note's typing is saved now.
+  watchShown(cx) {
+    const shown = pageShown(MOD);
+    if (this.shown && !shown) this.run(cx, () => this.flush());
+    this.shown = shown;
   }
 
   // Settings, the vault list and the agents' status; the first-run page (no vault yet) opens on Settings.
@@ -67,8 +117,10 @@ export default class Notes extends View {
     await this.reload();
   }
 
-  // The notes and the to-do file again (the Notes and To-do tabs fill this in).
-  async reload() {}
+  // The notes and the to-do file again (the To-do tab adds its file).
+  async reload() {
+    await this.reloadNotes();
+  }
 
   // A file that doesn't parse after a good load keeps the last good settings (the tabs keep their folder) and shows
   // why; only the first load falls back to the defaults.
@@ -218,6 +270,243 @@ export default class Notes extends View {
     });
   }
 
+  // ---- the Notes tab ----
+
+  // The notes folder listed again (the to-do file left out only when it is in that folder, so a note of the same name
+  // elsewhere still shows), then the open note re-read.
+  async reloadNotes() {
+    const r = this.resolved;
+    if (!r.ok) {
+      this.notes = [];
+      this.listing = null;
+      this.counts.notes = null;
+      return;
+    }
+    const todoName = parentOf(r.todoPath) === trimSlash(r.notesDir) ? r.todoName : null;
+    const l = await listNotes(this.io(), r.notesDir, todoName);
+    if (this.resolved !== r) return; // the settings changed meanwhile; their reload follows
+    this.listing = l.ok ? null : l;
+    this.notes = l.ok ? l.notes : [];
+    this.counts.notes = l.ok ? l.notes.length : null;
+    await this.rereadNote();
+  }
+
+  // The open note's text on disk, when it changed: shown at once when nothing is unsaved (a gone note closes), the
+  // conflict bar when there is typing. Skipped while a write is in flight (that write's own check covers it).
+  async rereadNote() {
+    const note = this.note;
+    if (!note || note.tooBig || this.writing || this.conflict) return;
+    const before = note.disk;
+    let text;
+    try { text = await this.io().readTextFile(note.path); } catch { return; }
+    if (this.note !== note || this.writing || this.conflict || note.disk !== before || text === before) return;
+    const current = this.editor.value();
+    if (current === before) {
+      if (text === null) this.closeNote();
+      else { note.disk = text; this.setEditorText(text); }
+    } else if (text === current) note.disk = text;
+    else this.conflict = { diskText: text ?? null };
+  }
+
+  // Whether the open note has typing not yet on disk.
+  unsaved() {
+    return Boolean(this.note && !this.note.tooBig && this.editor && this.editor.value() !== this.note.disk);
+  }
+
+  setEditorText(text) {
+    if (this.editor.value() !== text) this.editor.set_value(text);
+    if (this.mode === "preview") this.previewText = text;
+  }
+
+  // Drops the open note (its typing must be saved or given up first).
+  closeNote() {
+    this.saveTimer?.cancel();
+    this.saveTimer = null;
+    this.editor?.release?.();
+    this.editor = null;
+    this.note = null;
+    this.selected = null;
+    this.conflict = null;
+    this.confirmDelete = false;
+    this.saveError = null;
+    this.previewText = "";
+  }
+
+  // Opens a note of the list. The open one is saved first; one that can't be (a conflict, a failed write) stays open.
+  async openNote(name, cx) {
+    const seq = ++this.openSeq;
+    const r = this.resolved;
+    if (!r.ok) return;
+    const path = joinPath(r.notesDir, name);
+    if (this.note?.path === path) return;
+    if (this.note) {
+      await this.flush();
+      if (seq !== this.openSeq) return;
+      if (this.unsaved()) {
+        this.noteMessage = this.conflict ? "Use theirs or Keep mine before opening another note" : "This note isn't saved yet, so it stays open";
+        return;
+      }
+    }
+    const row = this.notes.find((n) => n.name === name);
+    this.closeNote();
+    this.noteMessage = null;
+    this.selected = name;
+    if (row?.tooBig) {
+      this.note = { name, path, tooBig: true, disk: null };
+      return;
+    }
+    const text = await this.io().readTextFile(path).catch(() => null);
+    if (seq !== this.openSeq) return;
+    if (text === null) {
+      this.selected = null;
+      this.noteMessage = `Couldn't read ${name}; it may have been moved or deleted`;
+      await this.reloadNotes();
+      return;
+    }
+    this.note = { name, path, tooBig: false, disk: text };
+    this.editor = makeNoteEditor(text);
+    this.editor.on("change", (_e, cx) => this.edited(cx));
+    if (this.mode === "preview") this.previewText = text;
+  }
+
+  // The capture box: a new `source: me` note, opened to edit.
+  async capture(title, cx) {
+    const t = String(title ?? "").trim();
+    if (t === "") return;
+    const r = this.resolved;
+    if (!r.ok) {
+      this.captureMessage = r.problem;
+      return;
+    }
+    this.captureMessage = null;
+    const c = await createNote(this.io(), { notesDir: r.notesDir, pattern: this.settings.noteName, title: t, body: "", source: "me", now: new Date() });
+    if (!c.ok) {
+      this.captureMessage = c.error;
+      return;
+    }
+    this.captureInput.set_value("");
+    await this.reloadNotes();
+    this.mode = "edit";
+    await this.openNote(c.name, cx);
+    if (this.selected === c.name) this.editor?.focus();
+  }
+
+  // The editor's change event: autosave AUTOSAVE_MS after the last one.
+  edited(cx) {
+    if (!this.note || this.note.tooBig) return;
+    this.saveTimer?.cancel();
+    this.saveTimer = cx.timer.after(AUTOSAVE_MS, (cx) => {
+      this.saveTimer = null;
+      this.run(cx, () => this.flush());
+    });
+  }
+
+  // Saves the open note's typing now. One write at a time: typing that arrives during a write is written after it,
+  // expecting what it wrote. Nothing is written for a tooBig note, while the conflict bar is up, or again after a
+  // failed write until the next call.
+  async flush() {
+    this.saveTimer?.cancel();
+    this.saveTimer = null;
+    for (;;) {
+      while (this.writing) await this.writing;
+      const note = this.note;
+      if (!note || note.tooBig || !this.editor || this.conflict) return;
+      const text = this.editor.value();
+      if (text === note.disk) return;
+      const write = this.writeNote(note, text);
+      this.writing = write;
+      let ok = false;
+      try { ok = await write; } finally { this.writing = null; }
+      if (!ok) return;
+    }
+  }
+
+  // -> true when written. A stale write (changed or gone on disk) takes the disk text when nothing is unsaved against
+  // it, else raises the conflict bar with the typing kept; a gone note (diskText null) always raises it.
+  async writeNote(note, text) {
+    const r = await saveNote(this.io(), note.path, text, note.disk);
+    if (r.ok) {
+      note.disk = text;
+      this.saveError = null;
+      return true;
+    }
+    if (!r.stale) {
+      this.saveError = r.error;
+      return false;
+    }
+    if (this.note !== note) return false;
+    const current = this.editor.value();
+    if (r.diskText !== null && (current === note.disk || current === r.diskText)) {
+      note.disk = r.diskText;
+      this.setEditorText(r.diskText);
+      return false;
+    }
+    this.conflict = { diskText: r.diskText ?? null };
+    return false;
+  }
+
+  // Keep mine: the typing written over what is on disk now (re-created when the note went).
+  async keepMine(_cx) {
+    if (!this.conflict || !this.note) return;
+    this.note.disk = this.conflict.diskText;
+    this.conflict = null;
+    this.noteMessage = null;
+    await this.flush();
+  }
+
+  // Use theirs: the disk text in the editor; Discard (the note went): the note closed.
+  async useTheirs(_cx) {
+    const c = this.conflict;
+    if (!c || !this.note) return;
+    this.conflict = null;
+    this.noteMessage = null;
+    if (c.diskText === null) {
+      this.closeNote();
+      await this.reloadNotes();
+      return;
+    }
+    this.note.disk = c.diskText;
+    this.setEditorText(c.diskText);
+  }
+
+  setMode(mode, cx) {
+    if (mode === "preview") this.previewText = this.editor?.value() ?? "";
+    this.mode = mode;
+    cx.notify();
+  }
+
+  // After the inline confirm: the latest typing saved, then the note moved into <vault>/.trash.
+  async deleteNote(_cx) {
+    const note = this.note;
+    const r = this.resolved;
+    this.confirmDelete = false;
+    if (!note || !r.ok) return;
+    await this.flush();
+    if (this.note !== note) return;
+    if (this.unsaved()) {
+      this.noteMessage = "The latest typing isn't saved, so the note wasn't moved";
+      return;
+    }
+    const t = await trashNote(this.io(), r.vault, note.path);
+    if (!t.ok) {
+      this.noteMessage = t.error;
+      return;
+    }
+    if (this.note === note) this.closeNote();
+    await this.reloadNotes();
+  }
+
+  // obsidian://open?path=… with the platform's opener, after saving the typing so Obsidian shows it.
+  async openInObsidian(_cx) {
+    const note = this.note;
+    if (!note || this.vaults.length === 0) return;
+    await this.flush();
+    const io = this.io();
+    const c = openUrlCommand(io.platform, obsidianOpenUrl(note.path));
+    const r = await io.exec(c.command, c.args).catch((e) => ({ code: 1, stderr: msg(e) }));
+    this.noteMessage = r.code === 0 ? null : `Couldn't open Obsidian: ${(r.stderr || `exit ${r.code}`).trim()}`;
+  }
+
   // ---- drawing ----
 
   button(t, id, label, onClick, { primary = false, enabled = true, tip } = {}) {
@@ -234,8 +523,9 @@ export default class Notes extends View {
     const t = theme();
     return v_flex().id("dock-notes").size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .child(tabBar(this, t))
-      .child(this.tab === "settings" ? settingsTab(this, t) : div().flex_1().min_h(0).p(24).text_size(13).text_color(t.dim)
-        .child(this.tab === "todo" ? "To-do: coming next." : "Notes: coming next."));
+      .child(this.tab === "settings" ? settingsTab(this, t)
+        : this.tab === "notes" ? notesTab(this, t)
+        : div().flex_1().min_h(0).p(24).text_size(13).text_color(t.dim).child("To-do: coming next."));
   }
 }
 

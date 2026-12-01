@@ -3,7 +3,8 @@
 // when c holds, every string handed to `.child()` is kept in globalThis.__texts (see texts()), and an
 // element's handlers are kept by "<id>:<on_x>[:<button>]" (see handlers()), its last .bg() by id (see bgs());
 // scroll_to_item calls go to scrolls(). theme() names each token after itself (t.selected === "selected").
-// InputState / EditorState keep their text; every set_value goes to globalThis.__setValues.
+// InputState / EditorState keep their text and their on(event) handlers (state._on[event]); every set_value goes to
+// globalThis.__setValues. TextView.markdown's text goes to globalThis.__markdown.
 import { readFileSync } from "node:fs";
 
 // Element methods gpui-kit.d.ts declares (scripts/gpui-element-methods.mjs); anything else on a chain throws,
@@ -16,9 +17,9 @@ const STUBS = {
   "gpui-base": `${METHODS_SOURCE} const chain = () => { let id = null; const p = new Proxy(function () {}, { get: (_t, k) => k === "child" ? (x) => { if (typeof x === "string") globalThis.__texts.push(x); return p; } : k === "when" ? (c, f) => (c ? f(p) : p) : k === "id" ? (v) => { id = v; return p; } : k === "bg" ? (x) => { if (id != null) globalThis.__bgs[id] = x; return p; } : typeof k === "string" && k.startsWith("on_") && METHODS.has(k) ? (...a) => { if (id != null) globalThis.__handlers[[id, k, ...a.slice(0, -1)].join(":")] = a.at(-1); return p; } : typeof k === "string" && !METHODS.has(k) ? () => { throw new TypeError(k + " is not an element method in gpui-kit.d.ts"); } : () => p, apply: () => p }); return p; };
     export const h_flex = () => chain(); export const v_flex = () => chain();
     export const ScrollHandle = { new: () => ({ scroll_to_item: (i) => globalThis.__scrolls.push(i) }) };
-    const textState = (o) => ({ _v: o?.value ?? "", value() { return this._v; }, set_value(v) { this._v = v; (globalThis.__setValues ??= []).push(v); }, on() { return true; }, set_masked() {}, focus() {}, blur() {}, release() { this.released = true; return true; } });
+    const textState = (o) => ({ _v: o?.value ?? "", value() { return this._v; }, set_value(v) { this._v = v; (globalThis.__setValues ??= []).push(v); }, on(ev, f) { (this._on ??= {})[ev] = f; return true; }, set_masked() {}, focus() {}, blur() {}, release() { this.released = true; return true; } });
     export const InputState = { new: (o) => textState(o) }; export const EditorState = { new: (o) => textState(o) };
-    export const TextView = { markdown: () => chain() };
+    export const TextView = { markdown: (_id, md) => { (globalThis.__markdown ??= []).push(md); return chain(); } };
     export const TextareaState = { new: (o) => textState(o) };
     export const Input = { new: () => chain() }; export const Textarea = { new: () => chain() }; export const Editor = { new: () => chain() }; export const Popover = { new: () => chain() };`,
   // Every herdr function reads globalThis.__herdr (set by host-stubs.mjs), which tests change freely.

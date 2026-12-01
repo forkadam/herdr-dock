@@ -1,6 +1,6 @@
 // src/mods/dock-notes/main.js
-import { View, div as div3 } from "gpui-kit";
-import { h_flex as h_flex3, v_flex as v_flex2, InputState } from "gpui-base";
+import { View, div as div4 } from "gpui-kit";
+import { h_flex as h_flex4, v_flex as v_flex3, InputState } from "gpui-base";
 import { appHome, checking, exec, home, pickFolder, readTextFile, theme, window, writeTextFile } from "herdr";
 
 // src/shared/path.js
@@ -42,6 +42,9 @@ function parseVaultList(text) {
     const path = slashPath(v.path);
     return { path, name: path.split("/").pop() || path, open: v.open === true, ts: Number(v.ts) || 0 };
   }).sort((a, b) => Number(b.open) - Number(a.open) || b.ts - a.ts).map(({ path, name, open }) => ({ path, name, open }));
+}
+function obsidianOpenUrl(absPath) {
+  return "obsidian://open?path=" + encodeURIComponent(absPath);
 }
 
 // src/shared/notes/skill.js
@@ -110,12 +113,81 @@ function resolveNotes(settings, home2) {
     if (!insideVault(settings[key] ?? "")) return { ok: false, problem: `${key} must be inside the vault` };
   }
   const vault = expandHome(vaultRaw, home2);
-  const join = (rel) => {
+  const join2 = (rel) => {
     const r = slashPath(rel).replace(/^\.?\/+/, "");
     return r === "" || r === "/" ? vault : vault.replace(/\/$/, "") + "/" + r;
   };
-  const todoPath = join(settings.todoFile);
-  return { ok: true, vault, notesDir: join(settings.notesFolder), todoPath, todoName: todoPath.split("/").pop() };
+  const todoPath = join2(settings.todoFile);
+  return { ok: true, vault, notesDir: join2(settings.notesFolder), todoPath, todoName: todoPath.split("/").pop() };
+}
+
+// src/shared/notes/note.js
+var pad = (n) => String(n).padStart(2, "0");
+function dayOf(date) {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+function stamp(date) {
+  return `${dayOf(date)}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+function noteText({ created, source, repo, branch, body }) {
+  const lines = ["---", "type: quick-note", `created: ${created}`, `source: ${source}`];
+  if (repo) lines.push(`repo: ${repo}`);
+  if (branch) lines.push(`branch: ${branch}`);
+  lines.push("tags: [quick-note]", "related_notes: []", "---", "");
+  const text = body ?? "";
+  return `${lines.join("\n")}
+${text === "" || text.endsWith("\n") ? text : `${text}
+`}`;
+}
+function scalar(raw) {
+  const v = raw.trim();
+  if (v.length >= 2 && (v[0] === '"' || v[0] === "'") && v[v.length - 1] === v[0]) return v.slice(1, -1);
+  return v;
+}
+function value(raw) {
+  const v = raw.trim();
+  if (v.startsWith("[") && v.endsWith("]")) {
+    const inner = v.slice(1, -1).trim();
+    return inner === "" ? [] : inner.split(",").map(scalar);
+  }
+  return scalar(v);
+}
+function parseNote(text) {
+  const src = text.replace(/^\uFEFF/, "");
+  const lines = src.split("\n");
+  if (lines[0].replace(/\r$/, "") !== "---") return { header: null, body: text };
+  let end = -1;
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i].replace(/\r$/, "") === "---") {
+      end = i;
+      break;
+    }
+  }
+  if (end < 0) return { header: null, body: text };
+  const header = {};
+  for (const line of lines.slice(1, end)) {
+    const m = /^([A-Za-z0-9_-]+):(.*)$/.exec(line.replace(/\r$/, ""));
+    if (m) header[m[1]] = value(m[2]);
+  }
+  let rest = lines.slice(end + 1);
+  if (rest.length > 1 && rest[0].replace(/\r$/, "") === "") rest = rest.slice(1);
+  return { header, body: rest.join("\n") };
+}
+var RESERVED = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
+function safeTitle(title) {
+  let t = String(title ?? "").replace(/[\\/:*?"<>|\u0000-\u001F\u007F]/g, "").replace(/\s+/g, " ").trim();
+  t = Array.from(t).slice(0, 120).join("").replace(/[. ]+$/, "");
+  if (t === "") return "Untitled";
+  return RESERVED.test(t) ? `_${t}` : t;
+}
+function noteFileName(pattern, { date, title }) {
+  const name = pattern.replace(/\{date\}/g, () => dayOf(date)).replace(/\{title\}/g, () => safeTitle(title));
+  return /\.md$/i.test(name) ? name : `${name}.md`;
+}
+function nextName(name, attempt) {
+  if (attempt <= 1) return name;
+  const m = /^(.*?)(\.md)?$/i.exec(name);
+  return `${m[1]} ${attempt}${m[2] ?? ".md"}`;
 }
 
 // src/shared/notes/listing.js
@@ -139,6 +211,52 @@ var NODE_LIST = [
   "console.log(JSON.stringify(e&&e.code==='ENOENT'?{ok:false,missing:true}:{ok:false,missing:false,error:String(e&&e.message||e)}));",
   "}"
 ].join("");
+var MAX_NOTE_BYTES = 1048576;
+var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+var pad2 = (n) => String(n).padStart(2, "0");
+function startOfDay(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+function whenText(ms, now) {
+  const d = new Date(ms);
+  const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const today = startOfDay(now);
+  const day = startOfDay(d);
+  if (day === today) return `today ${time}`;
+  if (day === startOfDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))) return `yesterday ${time}`;
+  const date = `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+  return d.getFullYear() === now.getFullYear() ? date : `${date}, ${d.getFullYear()}`;
+}
+function parseListing(stdout, { todoName, now }) {
+  let data;
+  try {
+    data = JSON.parse(String(stdout ?? "").trim().split("\n").pop());
+  } catch {
+    return { ok: false, missing: false, error: "couldn't read the folder listing" };
+  }
+  if (!data || data.ok !== true || !Array.isArray(data.files)) {
+    return data?.error ? { ok: false, missing: Boolean(data.missing), error: String(data.error) } : { ok: false, missing: Boolean(data?.missing) };
+  }
+  const notes = [];
+  for (const f of data.files) {
+    if (f.name === todoName) continue;
+    const { header } = parseNote(String(f.head ?? ""));
+    const created = header?.created ? Date.parse(header.created) : NaN;
+    const createdMs = Number.isNaN(created) ? f.mtimeMs : created;
+    const source = header?.source === "me" || header?.source === "agent" ? header.source : null;
+    notes.push({
+      name: f.name,
+      title: f.name.replace(/\.md$/i, "").replace(/^\d{4}-\d{2}-\d{2} /, ""),
+      createdMs,
+      when: whenText(createdMs, now),
+      source,
+      repo: header?.repo ? String(header.repo) : null,
+      tooBig: f.size > MAX_NOTE_BYTES
+    });
+  }
+  notes.sort((a, b) => b.createdMs - a.createdMs);
+  return { ok: true, notes };
+}
 
 // src/shared/notes/store.js
 var NODE_MKDIR = "const fs=require('fs');fs.mkdirSync(process.argv[1],{recursive:true})";
@@ -159,6 +277,7 @@ var NODE_TRASH = [
 ].join("");
 var isStale = (e) => /stale/i.test(String(e?.message ?? e));
 var msg = (e) => String(e?.message ?? e);
+var join = (dir, name) => dir.replace(/\/+$/, "") + "/" + name;
 var parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
 async function ensureFolder(io, dir) {
   try {
@@ -166,6 +285,16 @@ async function ensureFolder(io, dir) {
     return r.code === 0 ? null : (r.stderr || `node exit ${r.code}`).trim();
   } catch (e) {
     return `couldn't run node: ${msg(e)}`;
+  }
+}
+async function runJson(io, script, args) {
+  try {
+    const r = await io.exec("node", ["-e", script, ...args]);
+    if (r.code !== 0) return { ok: false, error: (r.stderr || `node exit ${r.code}`).trim() };
+    const line = String(r.stdout ?? "").trim().split("\n").pop();
+    return JSON.parse(line);
+  } catch (e) {
+    return { ok: false, error: `couldn't run node: ${msg(e)}` };
   }
 }
 async function loadNotesSettings(io) {
@@ -207,6 +336,57 @@ async function saveNotesSettings(io, settings, expectedText) {
     return { ok: false, error: `couldn't save: ${msg(e)}` };
   }
 }
+async function listNotes(io, notesDir, todoName) {
+  const r = await io.exec("node", ["-e", NODE_LIST, notesDir]).catch((e) => ({ code: 1, stdout: "", stderr: msg(e) }));
+  if (r.code !== 0) return { ok: false, missing: false, error: (r.stderr || `node exit ${r.code}`).trim() };
+  return parseListing(r.stdout, { todoName, now: /* @__PURE__ */ new Date() });
+}
+async function createNote(io, { notesDir, pattern, title, body, source, repo, branch, now }) {
+  const name = noteFileName(pattern, { date: now, title });
+  const text = noteText({ created: stamp(now), source, repo, branch, body });
+  let madeFolder = false;
+  for (let attempt = 1; attempt <= 50; ) {
+    const candidate = nextName(name, attempt);
+    const path = join(notesDir, candidate);
+    try {
+      await io.writeTextFile(path, text, null);
+      return { ok: true, path, name: candidate };
+    } catch (e) {
+      if (isStale(e)) {
+        attempt++;
+        continue;
+      }
+      if (madeFolder) return { ok: false, error: `couldn't save the note: ${msg(e)}` };
+      madeFolder = true;
+      const err = await ensureFolder(io, notesDir);
+      if (err) return { ok: false, error: `couldn't create ${notesDir}: ${err}` };
+    }
+  }
+  return { ok: false, error: "couldn't find a free file name" };
+}
+async function saveNote(io, path, text, expected) {
+  try {
+    await io.writeTextFile(path, text, expected);
+    return { ok: true };
+  } catch (e) {
+    if (!isStale(e)) return { ok: false, error: `couldn't save the note: ${msg(e)}` };
+    const diskText = await io.readTextFile(path).catch(() => null);
+    return { ok: false, stale: true, diskText };
+  }
+}
+async function trashNote(io, vault, path) {
+  const r = await runJson(io, NODE_TRASH, [vault, path]);
+  return r.ok === true ? { ok: true, to: r.to } : { ok: false, error: r.error || "couldn't move the note to the trash" };
+}
+
+// src/mods/_page.js
+import { setShared, shared } from "herdr";
+
+// src/shared/panel.js
+var PAGE_KEY = "dock.page.active";
+
+// src/mods/_page.js
+var pageShown = (myMod) => shared(PAGE_KEY) === myMod;
 
 // src/mods/dock-notes/tabs.js
 import { div } from "gpui-kit";
@@ -250,11 +430,104 @@ function settingsTab(page, t) {
   return v_flex().id("notes-settings").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().py(24).px(24).child(v_flex().w_full().max_w(640).gap(18).child(div2().text_size(18).font_semibold().child(first ? "Set up Notes" : "Settings")).when(Boolean(page.problem), (el) => el.child(div2().text_size(11.5).text_color(WARN).child(page.problem))).child(vaultSection(page, t)).child(labelled(t, "Notes folder", "Inside the vault; made on Save if it is missing.", input(t, page.inputs.notesFolder))).child(labelled(t, "To-do file", "Inside the vault.", input(t, page.inputs.todoFile))).child(labelled(t, "New note name", "{date} is YYYY-MM-DD; {title} is what you typed.", input(t, page.inputs.noteName))).child(agentsSection(page, t)).child(h_flex2().gap(8).items_center().child(page.button(t, "notes-save", page.saving ? "Saving\u2026" : "Save", (cx) => page.saveSettings(cx), { primary: true, enabled: !page.saving })).child(page.button(t, "notes-cancel", "Cancel", (cx) => page.cancelSettings(cx), { enabled: page.draft.dirty && !page.saving })).child(page.button(t, "notes-open-json", "Open notes.json", (cx) => page.openSettingsFile(cx)))).when(Boolean(page.formMessage), (el) => el.child(div2().text_size(12.5).text_color(t.blocked).child(page.formMessage))));
 }
 
+// src/mods/dock-notes/notes-tab.js
+import { div as div3 } from "gpui-kit";
+import { h_flex as h_flex3, v_flex as v_flex2, Input as Input2, Editor, EditorState, TextView } from "gpui-base";
+var WARN2 = "#d29922";
+var MAX_ROWS = 500;
+var makeNoteEditor = (text) => EditorState.new({ language: "markdown", value: text, soft_wrap: true, line_numbers: false, folding: false });
+var noteEditorElement = (state, t) => Editor.new(state).flex_1().min_h(0).w_full().bg(t.background).text_size(13);
+function noteTag(row) {
+  if (row.source === "me") return "me";
+  if (row.source === "agent") return row.repo ? `agent \xB7 ${row.repo}` : "agent";
+  return null;
+}
+function sourceLine(header) {
+  return [header.source, header.repo, header.branch, header.created].filter((x) => typeof x === "string" && x !== "").join(" \xB7 ");
+}
+var dim = (t, text) => div3().text_size(12.5).text_color(t.dim).child(text);
+function noteRow(page, t, row, i) {
+  const on = page.selected === row.name;
+  const tag = noteTag(row);
+  return v_flex2().id(`notes-row-${i}`).flex_none().px(10).py(7).gap(3).rounded(7).cursor_pointer().when(on, (el) => el.bg(t.raised ?? t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover))).on_click((_e, cx) => page.run(cx, (cx2) => page.openNote(row.name, cx2))).child(div3().text_size(12.8).truncate().child(row.title)).child(h_flex3().gap(6).items_center().text_size(11).text_color(t.dim).child(div3().flex_none().child(row.when)).when(Boolean(tag), (el) => el.child(div3().min_w(0).truncate().px(5).rounded(4).border_1().border_color(t.border).child(tag))));
+}
+function listProblem(page, t) {
+  const r = page.resolved;
+  const text = !r.ok ? r.problem : page.listing?.missing ? `Folder not found: ${r.notesDir}` : page.listing ? `Couldn't list the notes: ${page.listing.error ?? "unknown error"}` : null;
+  if (!text) return null;
+  return v_flex2().p(10).gap(8).child(div3().text_size(12.5).text_color(WARN2).child(text)).child(h_flex3().child(page.button(t, "notes-go-settings", "Settings", (cx) => page.showTab("settings", cx))));
+}
+function listColumn(page, t) {
+  const problem = listProblem(page, t);
+  const rows = page.notes.slice(0, MAX_ROWS);
+  return v_flex2().id("notes-list-column").w(280).flex_none().min_h(0).border_r(1).border_color(t.border).child(v_flex2().flex_none().p(10).gap(4).border_b(1).border_color(t.border).child(Input2.new(page.captureInput).h(32).px(10).rounded(8).border_1().border_color(t.input ?? t.border).bg(t.background).text_size(12.8).text_color(t.foreground)).when(Boolean(page.captureMessage), (el) => el.child(div3().text_size(11.5).text_color(t.blocked).child(page.captureMessage)))).child(v_flex2().id("notes-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(2).when(Boolean(problem), (el) => el.child(problem)).when(!problem && page.notes.length === 0, (el) => el.child(div3().p(10).child(dim(t, "No notes yet. Type a title above and press Enter.")))).children(rows.map((row, i) => noteRow(page, t, row, i))).when(page.notes.length > MAX_ROWS, (el) => el.child(div3().p(10).child(dim(t, `${page.notes.length - MAX_ROWS} older notes not shown; Obsidian has them all.`)))));
+}
+function modeButton(page, t, mode, label) {
+  const on = page.mode === mode;
+  return h_flex3().id(`notes-mode-${mode}`).h(26).px(10).items_center().rounded(6).text_size(12.5).cursor_pointer().when(on, (el) => el.bg(t.raised ?? t.selected).text_color(t.foreground)).when(!on, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover))).on_click((_e, cx) => page.setMode(mode, cx)).child(label);
+}
+function toolbar(page, t) {
+  const note = page.note;
+  const title = page.notes.find((n) => n.name === page.selected)?.title ?? page.selected.replace(/\.md$/i, "");
+  return h_flex3().flex_none().h(44).px(14).gap(8).items_center().border_b(1).border_color(t.border).child(div3().flex_1().min_w(0).truncate().text_size(14).font_semibold().child(title)).when(Boolean(page.writing), (el) => el.child(div3().flex_none().text_size(11.5).text_color(t.dim).child("Saving\u2026"))).when(Boolean(note && !note.tooBig), (el) => el.child(h_flex3().flex_none().gap(2).p(2).rounded(8).border_1().border_color(t.border).child(modeButton(page, t, "edit", "Edit")).child(modeButton(page, t, "preview", "Preview")))).when(Boolean(note) && page.vaults.length > 0, (el) => el.child(page.button(t, "notes-open-obsidian", "Open in Obsidian", (cx) => page.run(cx, (cx2) => page.openInObsidian(cx2))))).when(Boolean(note), (el) => el.child(page.button(t, "notes-delete", "Delete", (cx) => {
+    page.confirmDelete = true;
+    cx.notify();
+  })));
+}
+function bar(t, id, text, buttons) {
+  return h_flex3().id(id).flex_none().px(14).py(8).gap(8).items_center().border_b(1).border_color(WARN2).child(div3().flex_1().min_w(0).text_size(12.5).text_color(WARN2).child(text)).children(buttons);
+}
+function deleteBar(page, t) {
+  return bar(t, "notes-delete-bar", "Move to the vault's .trash?", [
+    page.button(t, "notes-delete-confirm", "Delete", (cx) => page.run(cx, (cx2) => page.deleteNote(cx2)), { primary: true }),
+    page.button(t, "notes-delete-cancel", "Cancel", (cx) => {
+      page.confirmDelete = false;
+      cx.notify();
+    })
+  ]);
+}
+function conflictBar(page, t) {
+  const gone = page.conflict.diskText === null;
+  return bar(t, "notes-conflict", gone ? "Deleted or moved in another app" : "Changed in another app", [
+    page.button(t, "notes-use-theirs", gone ? "Discard" : "Use theirs", (cx) => page.run(cx, (cx2) => page.useTheirs(cx2))),
+    page.button(t, "notes-keep-mine", gone ? "Keep mine (save it again)" : "Keep mine", (cx) => page.run(cx, (cx2) => page.keepMine(cx2)), { primary: true })
+  ]);
+}
+function preview(page, t) {
+  const { header, body } = parseNote(page.previewText);
+  const line = header ? sourceLine(header) : "";
+  return v_flex2().id("notes-preview").flex_1().min_h(0).overflow_y_scrollbar().px(18).py(14).gap(10).when(line !== "", (el) => el.child(div3().text_size(11.5).text_color(t.dim).child(line))).child(TextView.markdown("notes-preview-body", body).selectable(true));
+}
+function noteBody(page, t) {
+  const note = page.note;
+  if (!note) return div3().p(18).child(dim(t, "Opening\u2026"));
+  if (note.tooBig) return v_flex2().p(18).gap(10).child(dim(t, "Too large to edit here; Open in Obsidian"));
+  if (page.mode === "preview") return preview(page, t);
+  return page.editor ? noteEditorElement(page.editor, t) : div3();
+}
+function notePane(page, t) {
+  const messages = [page.saveError, page.noteMessage].filter(Boolean);
+  const pane = v_flex2().id("notes-note").flex_1().min_w(0).min_h(0);
+  if (!page.selected) {
+    return pane.p(24).gap(8).children(messages.map((m) => div3().text_size(12.5).text_color(t.blocked).child(m))).child(dim(t, page.notes.length ? "Pick a note, or type a title on the left and press Enter." : "Type a title on the left and press Enter to start a note."));
+  }
+  return pane.child(toolbar(page, t)).when(page.confirmDelete, (el) => el.child(deleteBar(page, t))).when(Boolean(page.conflict), (el) => el.child(conflictBar(page, t))).children(messages.map((m) => div3().flex_none().px(14).py(6).text_size(12.5).text_color(t.blocked).child(m))).child(noteBody(page, t));
+}
+function notesTab(page, t) {
+  return div3().id("notes-notes").flex().flex_row().flex_1().min_h(0).min_w(0).child(listColumn(page, t)).child(notePane(page, t));
+}
+
 // src/mods/dock-notes/main.js
+var MOD = "dock-notes";
 var TICK_MS = 3e4;
+var AUTOSAVE_MS = 1e3;
+var SHOWN_MS = 500;
 var FIELDS = ["vault", "notesFolder", "todoFile", "noteName"];
 var TEXT_FIELDS = ["notesFolder", "todoFile", "noteName"];
 var msg2 = (e) => String(e?.message ?? e);
+var trimSlash = (p) => p.replace(/\/+$/, "");
+var joinPath = (dir, name) => `${trimSlash(dir)}/${name}`;
+var parentOf2 = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
 var Notes = class extends View {
   init(_props, cx) {
     this.tab = "notes";
@@ -270,24 +543,61 @@ var Notes = class extends View {
     this.setupBusy = false;
     this.formMessage = null;
     this.saving = false;
+    this.notes = [];
+    this.listing = null;
+    this.selected = null;
+    this.note = null;
+    this.editor = null;
+    this.mode = "edit";
+    this.previewText = "";
+    this.conflict = null;
+    this.confirmDelete = false;
+    this.noteMessage = null;
+    this.saveError = null;
+    this.captureMessage = null;
+    this.writing = null;
+    this.saveTimer = null;
+    this.openSeq = 0;
+    this.shown = false;
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
       this.inputs[key] = InputState.new({ placeholder: NOTES_DEFAULTS[key] });
       this.inputs[key].on("change", (_e, cx2) => this.setField(key, this.inputs[key].value(), cx2));
     }
+    this.captureInput = InputState.new({ placeholder: "New note: a title, then Enter" });
+    this.captureInput.on("submit", (_e, cx2) => {
+      const title = this.captureInput.value();
+      this.run(cx2, (cx3) => this.capture(title, cx3));
+    });
     if (checking()) return;
     cx.spawn(async (cx2) => {
       await this.load();
       cx2.notify();
     });
     cx.timer.every(TICK_MS, (cx2) => cx2.spawn(async (cx3) => this.reloadSettings(cx3)));
+    cx.timer.every(SHOWN_MS, (cx2) => this.watchShown(cx2));
+  }
+  // Runs f(cx) as a task (a click or a key can't await), then redraws.
+  run(cx, f) {
+    cx.spawn(async (cx2) => {
+      await f(cx2);
+      cx2.notify();
+    });
   }
   io() {
     return { appHome: slashPath(appHome()), home: slashPath(home()), platform: window()?.platform, readTextFile, writeTextFile, exec };
   }
+  // Leaving the Notes tab saves the open note's typing now.
   showTab(id, cx) {
+    if (this.tab === "notes" && id !== "notes") this.run(cx, () => this.flush());
     this.tab = id;
     cx.notify();
+  }
+  // The page hidden (another page or the terminal shown): the open note's typing is saved now.
+  watchShown(cx) {
+    const shown = pageShown(MOD);
+    if (this.shown && !shown) this.run(cx, () => this.flush());
+    this.shown = shown;
   }
   // Settings, the vault list and the agents' status; the first-run page (no vault yet) opens on Settings.
   async load() {
@@ -298,8 +608,9 @@ var Notes = class extends View {
     if (first && !this.settings.vault) this.tab = "settings";
     await this.reload();
   }
-  // The notes and the to-do file again (the Notes and To-do tabs fill this in).
+  // The notes and the to-do file again (the To-do tab adds its file).
   async reload() {
+    await this.reloadNotes();
   }
   // A file that doesn't parse after a good load keeps the last good settings (the tabs keep their folder) and shows
   // why; only the first load falls back to the defaults.
@@ -343,10 +654,10 @@ var Notes = class extends View {
     cx.notify();
   }
   // ---- the draft ----
-  setField(key, value, cx) {
+  setField(key, value2, cx) {
     if (!FIELDS.includes(key)) return;
-    this.draft[key] = value;
-    if (TEXT_FIELDS.includes(key) && this.inputs[key].value() !== value) this.inputs[key].set_value(value);
+    this.draft[key] = value2;
+    if (TEXT_FIELDS.includes(key) && this.inputs[key].value() !== value2) this.inputs[key].set_value(value2);
     this.draft.dirty = FIELDS.some((k) => this.draft[k] !== this.settings[k]);
     this.formMessage = null;
     cx.notify();
@@ -440,13 +751,245 @@ var Notes = class extends View {
       }
     });
   }
+  // ---- the Notes tab ----
+  // The notes folder listed again (the to-do file left out only when it is in that folder, so a note of the same name
+  // elsewhere still shows), then the open note re-read.
+  async reloadNotes() {
+    const r = this.resolved;
+    if (!r.ok) {
+      this.notes = [];
+      this.listing = null;
+      this.counts.notes = null;
+      return;
+    }
+    const todoName = parentOf2(r.todoPath) === trimSlash(r.notesDir) ? r.todoName : null;
+    const l = await listNotes(this.io(), r.notesDir, todoName);
+    if (this.resolved !== r) return;
+    this.listing = l.ok ? null : l;
+    this.notes = l.ok ? l.notes : [];
+    this.counts.notes = l.ok ? l.notes.length : null;
+    await this.rereadNote();
+  }
+  // The open note's text on disk, when it changed: shown at once when nothing is unsaved (a gone note closes), the
+  // conflict bar when there is typing. Skipped while a write is in flight (that write's own check covers it).
+  async rereadNote() {
+    const note = this.note;
+    if (!note || note.tooBig || this.writing || this.conflict) return;
+    const before = note.disk;
+    let text;
+    try {
+      text = await this.io().readTextFile(note.path);
+    } catch {
+      return;
+    }
+    if (this.note !== note || this.writing || this.conflict || note.disk !== before || text === before) return;
+    const current = this.editor.value();
+    if (current === before) {
+      if (text === null) this.closeNote();
+      else {
+        note.disk = text;
+        this.setEditorText(text);
+      }
+    } else if (text === current) note.disk = text;
+    else this.conflict = { diskText: text ?? null };
+  }
+  // Whether the open note has typing not yet on disk.
+  unsaved() {
+    return Boolean(this.note && !this.note.tooBig && this.editor && this.editor.value() !== this.note.disk);
+  }
+  setEditorText(text) {
+    if (this.editor.value() !== text) this.editor.set_value(text);
+    if (this.mode === "preview") this.previewText = text;
+  }
+  // Drops the open note (its typing must be saved or given up first).
+  closeNote() {
+    this.saveTimer?.cancel();
+    this.saveTimer = null;
+    this.editor?.release?.();
+    this.editor = null;
+    this.note = null;
+    this.selected = null;
+    this.conflict = null;
+    this.confirmDelete = false;
+    this.saveError = null;
+    this.previewText = "";
+  }
+  // Opens a note of the list. The open one is saved first; one that can't be (a conflict, a failed write) stays open.
+  async openNote(name, cx) {
+    const seq = ++this.openSeq;
+    const r = this.resolved;
+    if (!r.ok) return;
+    const path = joinPath(r.notesDir, name);
+    if (this.note?.path === path) return;
+    if (this.note) {
+      await this.flush();
+      if (seq !== this.openSeq) return;
+      if (this.unsaved()) {
+        this.noteMessage = this.conflict ? "Use theirs or Keep mine before opening another note" : "This note isn't saved yet, so it stays open";
+        return;
+      }
+    }
+    const row = this.notes.find((n) => n.name === name);
+    this.closeNote();
+    this.noteMessage = null;
+    this.selected = name;
+    if (row?.tooBig) {
+      this.note = { name, path, tooBig: true, disk: null };
+      return;
+    }
+    const text = await this.io().readTextFile(path).catch(() => null);
+    if (seq !== this.openSeq) return;
+    if (text === null) {
+      this.selected = null;
+      this.noteMessage = `Couldn't read ${name}; it may have been moved or deleted`;
+      await this.reloadNotes();
+      return;
+    }
+    this.note = { name, path, tooBig: false, disk: text };
+    this.editor = makeNoteEditor(text);
+    this.editor.on("change", (_e, cx2) => this.edited(cx2));
+    if (this.mode === "preview") this.previewText = text;
+  }
+  // The capture box: a new `source: me` note, opened to edit.
+  async capture(title, cx) {
+    const t = String(title ?? "").trim();
+    if (t === "") return;
+    const r = this.resolved;
+    if (!r.ok) {
+      this.captureMessage = r.problem;
+      return;
+    }
+    this.captureMessage = null;
+    const c = await createNote(this.io(), { notesDir: r.notesDir, pattern: this.settings.noteName, title: t, body: "", source: "me", now: /* @__PURE__ */ new Date() });
+    if (!c.ok) {
+      this.captureMessage = c.error;
+      return;
+    }
+    this.captureInput.set_value("");
+    await this.reloadNotes();
+    this.mode = "edit";
+    await this.openNote(c.name, cx);
+    if (this.selected === c.name) this.editor?.focus();
+  }
+  // The editor's change event: autosave AUTOSAVE_MS after the last one.
+  edited(cx) {
+    if (!this.note || this.note.tooBig) return;
+    this.saveTimer?.cancel();
+    this.saveTimer = cx.timer.after(AUTOSAVE_MS, (cx2) => {
+      this.saveTimer = null;
+      this.run(cx2, () => this.flush());
+    });
+  }
+  // Saves the open note's typing now. One write at a time: typing that arrives during a write is written after it,
+  // expecting what it wrote. Nothing is written for a tooBig note, while the conflict bar is up, or again after a
+  // failed write until the next call.
+  async flush() {
+    this.saveTimer?.cancel();
+    this.saveTimer = null;
+    for (; ; ) {
+      while (this.writing) await this.writing;
+      const note = this.note;
+      if (!note || note.tooBig || !this.editor || this.conflict) return;
+      const text = this.editor.value();
+      if (text === note.disk) return;
+      const write = this.writeNote(note, text);
+      this.writing = write;
+      let ok = false;
+      try {
+        ok = await write;
+      } finally {
+        this.writing = null;
+      }
+      if (!ok) return;
+    }
+  }
+  // -> true when written. A stale write (changed or gone on disk) takes the disk text when nothing is unsaved against
+  // it, else raises the conflict bar with the typing kept; a gone note (diskText null) always raises it.
+  async writeNote(note, text) {
+    const r = await saveNote(this.io(), note.path, text, note.disk);
+    if (r.ok) {
+      note.disk = text;
+      this.saveError = null;
+      return true;
+    }
+    if (!r.stale) {
+      this.saveError = r.error;
+      return false;
+    }
+    if (this.note !== note) return false;
+    const current = this.editor.value();
+    if (r.diskText !== null && (current === note.disk || current === r.diskText)) {
+      note.disk = r.diskText;
+      this.setEditorText(r.diskText);
+      return false;
+    }
+    this.conflict = { diskText: r.diskText ?? null };
+    return false;
+  }
+  // Keep mine: the typing written over what is on disk now (re-created when the note went).
+  async keepMine(_cx) {
+    if (!this.conflict || !this.note) return;
+    this.note.disk = this.conflict.diskText;
+    this.conflict = null;
+    this.noteMessage = null;
+    await this.flush();
+  }
+  // Use theirs: the disk text in the editor; Discard (the note went): the note closed.
+  async useTheirs(_cx) {
+    const c = this.conflict;
+    if (!c || !this.note) return;
+    this.conflict = null;
+    this.noteMessage = null;
+    if (c.diskText === null) {
+      this.closeNote();
+      await this.reloadNotes();
+      return;
+    }
+    this.note.disk = c.diskText;
+    this.setEditorText(c.diskText);
+  }
+  setMode(mode, cx) {
+    if (mode === "preview") this.previewText = this.editor?.value() ?? "";
+    this.mode = mode;
+    cx.notify();
+  }
+  // After the inline confirm: the latest typing saved, then the note moved into <vault>/.trash.
+  async deleteNote(_cx) {
+    const note = this.note;
+    const r = this.resolved;
+    this.confirmDelete = false;
+    if (!note || !r.ok) return;
+    await this.flush();
+    if (this.note !== note) return;
+    if (this.unsaved()) {
+      this.noteMessage = "The latest typing isn't saved, so the note wasn't moved";
+      return;
+    }
+    const t = await trashNote(this.io(), r.vault, note.path);
+    if (!t.ok) {
+      this.noteMessage = t.error;
+      return;
+    }
+    if (this.note === note) this.closeNote();
+    await this.reloadNotes();
+  }
+  // obsidian://open?path=… with the platform's opener, after saving the typing so Obsidian shows it.
+  async openInObsidian(_cx) {
+    const note = this.note;
+    if (!note || this.vaults.length === 0) return;
+    await this.flush();
+    const io = this.io();
+    const c = openUrlCommand(io.platform, obsidianOpenUrl(note.path));
+    const r = await io.exec(c.command, c.args).catch((e) => ({ code: 1, stderr: msg2(e) }));
+    this.noteMessage = r.code === 0 ? null : `Couldn't open Obsidian: ${(r.stderr || `exit ${r.code}`).trim()}`;
+  }
   // ---- drawing ----
   button(t, id, label, onClick, { primary = false, enabled = true, tip } = {}) {
-    return h_flex3().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
+    return h_flex4().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
   }
   render() {
     const t = theme();
-    return v_flex2().id("dock-notes").size_full().min_h(0).bg(t.background).text_color(t.foreground).child(tabBar(this, t)).child(this.tab === "settings" ? settingsTab(this, t) : div3().flex_1().min_h(0).p(24).text_size(13).text_color(t.dim).child(this.tab === "todo" ? "To-do: coming next." : "Notes: coming next."));
+    return v_flex3().id("dock-notes").size_full().min_h(0).bg(t.background).text_color(t.foreground).child(tabBar(this, t)).child(this.tab === "settings" ? settingsTab(this, t) : this.tab === "notes" ? notesTab(this, t) : div4().flex_1().min_h(0).p(24).text_size(13).text_color(t.dim).child("To-do: coming next."));
   }
 };
 function pick(o) {

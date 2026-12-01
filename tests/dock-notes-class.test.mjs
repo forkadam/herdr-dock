@@ -1,14 +1,21 @@
 // Loads dock-notes's real class against stubbed host modules: first run, the Settings tab's draft, Save, Cancel,
-// the agent skill's Set up.
+// the agent skill's Set up; the Notes tab's list, capture, autosave, conflicts, Preview, Delete and Open in Obsidian.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { resetHost, handlers, texts, clearTexts } from "./fixtures/host-stubs.mjs";
 import { notesSkillFiles, NOTES_SKILL_MARK } from "../src/shared/notes/skill.js";
+import { NODE_LIST } from "../src/shared/notes/listing.js";
+import { NODE_TRASH } from "../src/shared/notes/store.js";
+import { dayOf, parseNote } from "../src/shared/notes/note.js";
+import { obsidianOpenUrl } from "../src/shared/notes/obsidian.js";
 
 const herdr = await import("herdr");
 const { default: Notes } = await import("../src/mods/dock-notes/main.js");
 
-const cx = { spawn: (f) => { const p = f(cx); cx.tasks.push(p); cx.last = p; }, tasks: [], notify() {}, stop_propagation() {}, timer: { every() {} }, focus_handle: () => ({ focus() {} }), sleep: async () => {} };
+// cx.timer.after is kept in cx.afters ({ ms, f, task }) so a test can see the autosave timer and fire it.
+const cx = { spawn: (f) => { const p = f(cx); cx.tasks.push(p); cx.last = p; }, tasks: [], afters: [], notify() {}, stop_propagation() {},
+  timer: { every() {}, after(ms, f) { const task = { cancelled: false, cancel() { this.cancelled = true; } }; cx.afters.push({ ms, f, task }); return task; } },
+  focus_handle: () => ({ focus() {} }), sleep: async () => {} };
 const settingsPath = "C:/home/app/herdr-dock/notes.json";
 const obsidianJson = "C:/home/Library/Application Support/obsidian/obsidian.json";
 const VAULTS = JSON.stringify({ vaults: { a: { path: "/v/Old", ts: 1 }, b: { path: "/v/Open", ts: 2, open: true } } });
@@ -219,4 +226,353 @@ test("a first load with a bad file falls back to the defaults", async () => {
   assert.equal(p.settings.vault, "");
   assert.ok(p.problem);
   assert.equal(p.tab, "settings");
+});
+
+// ---- the Notes tab ----
+
+const VAULT = "/v/Open";
+const DIR = "/v/Open/Quick Notes";
+const noteFile = (created, source, extra = "", body = "Hi\n") =>
+  `---\ntype: quick-note\ncreated: ${created}\nsource: ${source}\n${extra}tags: [quick-note]\nrelated_notes: []\n---\n\n${body}`;
+const settle = () => new Promise((r) => setImmediate(r));
+
+// A notes folder kept in herdr.data.files: NODE_LIST lists the .md files directly in a folder (state.missing: the
+// folder isn't there; state.sizes[path]: a file's size), NODE_TRASH moves one into <vault>/.trash. Writes go through
+// the page's io and land in the files only when `expected` still matches (the host's rule), else reject as stale;
+// state.gate holds them.
+async function notesPage(files = {}, opts = {}) {
+  resetHost();
+  globalThis.__markdown = [];
+  cx.afters = [];
+  const state = { execs: [], writes: [], missing: false, sizes: {}, gate: null, settings: { v: 1, vault: VAULT }, ...opts };
+  herdr.data.files.set(settingsPath, JSON.stringify(state.settings));
+  for (const [k, v] of Object.entries(files)) herdr.data.files.set(k, v);
+  herdr.data.exec = async (c, a) => {
+    state.execs.push([c, a]);
+    if (c === "node" && a[1] === NODE_LIST) {
+      if (state.missing) return { code: 0, stdout: JSON.stringify({ ok: false, missing: true }), stderr: "" };
+      const dir = `${a[2]}/`;
+      const list = [...herdr.data.files].filter(([k]) => k.startsWith(dir) && !k.slice(dir.length).includes("/") && /\.md$/i.test(k))
+        .map(([k, v]) => ({ name: k.slice(dir.length), mtimeMs: 0, size: state.sizes[k] ?? v.length, head: v }));
+      return { code: 0, stdout: JSON.stringify({ ok: true, files: list }), stderr: "" };
+    }
+    if (c === "node" && a[1] === NODE_TRASH) {
+      const to = `${a[2]}/.trash/${a[3].split("/").pop()}`;
+      herdr.data.files.set(to, herdr.data.files.get(a[3]));
+      herdr.data.files.delete(a[3]);
+      return { code: 0, stdout: JSON.stringify({ ok: true, to }), stderr: "" };
+    }
+    return OK();
+  };
+  const p = new Notes();
+  p.init({}, cx);
+  p.io = () => ({ appHome: "C:/home/app", home: "C:/home", platform: "macos", readTextFile: herdr.readTextFile, exec: herdr.exec,
+    writeTextFile: async (path, text, expected) => {
+      state.writes.push([path, text, expected]);
+      if (state.gate) await state.gate;
+      const now = herdr.data.files.has(path) ? herdr.data.files.get(path) : null;
+      if (now !== expected) throw new Error("stale: the file changed");
+      herdr.data.files.set(path, text);
+    } });
+  await p.load();
+  herdr.data.checking = false;
+  return { p, state };
+}
+
+const A = `${DIR}/2026-11-30 Alpha.md`;
+const B = `${DIR}/2026-11-29 Beta.md`;
+const A_TEXT = noteFile("2026-11-30T10:00", "me", "", "Alpha body\n");
+const B_TEXT = noteFile("2026-11-29T09:00", "agent", "repo: herdr-dock\nbranch: main\n", "Beta body\n");
+
+async function openA(files = {}, opts = {}) {
+  const r = await notesPage({ [A]: A_TEXT, [B]: B_TEXT, ...files }, opts);
+  r.p.render(cx);
+  handlers()["notes-row-0:on_click"]({}, cx);
+  await cx.last;
+  assert.equal(r.p.selected, "2026-11-30 Alpha.md");
+  return r;
+}
+
+test("notes: the list is newest first, with title, when and the me / agent · repo tag; the to-do file is left out", async () => {
+  const { p } = await notesPage({ [A]: A_TEXT, [B]: B_TEXT, [`${DIR}/Plain.md`]: "no header\n", [`${DIR}/To-do.md`]: "- [ ] x\n", [`${DIR}/sub/Deep.md`]: "x" });
+  assert.deepEqual(p.notes.map((n) => n.title), ["Alpha", "Beta", "Plain"]);
+  assert.equal(p.counts.notes, 3);
+  clearTexts();
+  p.render(cx);
+  for (const s of ["Alpha", "Beta", "Plain", "me", "agent · herdr-dock", p.notes[0].when, p.notes[1].when, "3"]) assert.ok(texts().includes(s), s);
+});
+
+test("notes: a to-do file outside the notes folder doesn't hide a note of the same name", async () => {
+  const { p } = await notesPage({ [`${DIR}/To-do.md`]: "a note\n" }, { settings: { v: 1, vault: VAULT, todoFile: "To-do.md" } });
+  assert.deepEqual(p.notes.map((n) => n.name), ["To-do.md"]);
+});
+
+test("notes: capture writes a `source: me` note named <today> <title>.md and opens it to edit", async () => {
+  const { p, state } = await notesPage();
+  p.mode = "preview";
+  await p.capture("   ", cx);
+  assert.equal(state.writes.length, 0);
+  p.captureInput.set_value("Retry path");
+  await p.capture("  Retry path ", cx);
+  const name = `${dayOf(new Date())} Retry path.md`;
+  const w = state.writes.find((x) => x[0] === `${DIR}/${name}`);
+  assert.ok(w, "written");
+  assert.equal(w[2], null);
+  assert.equal(parseNote(w[1]).header.source, "me");
+  assert.equal(p.selected, name);
+  assert.equal(p.mode, "edit");
+  assert.equal(p.editor.value(), w[1]);
+  assert.deepEqual(p.notes.map((n) => n.name), [name]);
+  assert.equal(p.counts.notes, 1);
+  assert.equal(p.captureInput.value(), "");
+});
+
+test("notes: typing then flush() writes expecting the loaded text; nothing new is not written", async () => {
+  const { p, state } = await openA();
+  assert.equal(p.editor.value(), A_TEXT);
+  p.editor.set_value(`${A_TEXT}more\n`);
+  await p.flush();
+  assert.deepEqual(state.writes.at(-1), [A, `${A_TEXT}more\n`, A_TEXT]);
+  await p.flush();
+  assert.equal(state.writes.length, 1);
+  p.editor.set_value(`${A_TEXT}more and more\n`);
+  await p.flush();
+  assert.deepEqual(state.writes.at(-1), [A, `${A_TEXT}more and more\n`, `${A_TEXT}more\n`]);
+});
+
+test("notes: autosave runs 1000 ms after the last change", async () => {
+  const { p, state } = await openA();
+  p.editor.set_value("a");
+  p.editor._on.change({}, cx);
+  p.editor.set_value("ab");
+  p.editor._on.change({}, cx);
+  assert.equal(cx.afters.length, 2);
+  assert.equal(cx.afters[1].ms, 1000);
+  assert.equal(cx.afters[0].task.cancelled, true);
+  assert.equal(state.writes.length, 0);
+  cx.afters[1].f(cx);
+  await cx.last;
+  assert.deepEqual(state.writes.at(-1), [A, "ab", A_TEXT]);
+});
+
+test("notes: one write at a time; typing during a write is saved after it, expecting what it wrote", async () => {
+  const { p, state } = await openA();
+  let open;
+  state.gate = new Promise((r) => { open = r; });
+  p.editor.set_value("A");
+  const first = p.flush();
+  await settle();
+  p.editor.set_value("AB");
+  const second = p.flush();
+  await settle();
+  assert.equal(state.writes.length, 1);
+  state.gate = null;
+  open();
+  await first;
+  await second;
+  assert.deepEqual(state.writes.map((w) => w.slice(1)), [["A", A_TEXT], ["AB", "A"]]);
+  assert.equal(herdr.data.files.get(A), "AB");
+});
+
+test("notes: a stale save with the typing undone meanwhile takes the disk text silently", async () => {
+  const { p, state } = await openA();
+  let open;
+  state.gate = new Promise((r) => { open = r; });
+  p.editor.set_value("mine");
+  const f = p.flush();
+  await settle();
+  herdr.data.files.set(A, "theirs");
+  p.editor.set_value(A_TEXT);
+  state.gate = null;
+  open();
+  await f;
+  assert.equal(p.conflict, null);
+  assert.equal(p.editor.value(), "theirs");
+  await p.flush();
+  assert.equal(state.writes.length, 1);
+});
+
+test("notes: a stale save with typing keeps it and shows the conflict bar; Keep mine writes expecting the disk text", async () => {
+  const { p, state } = await openA();
+  herdr.data.files.set(A, "theirs");
+  p.editor.set_value("mine");
+  await p.flush();
+  assert.deepEqual(p.conflict, { diskText: "theirs" });
+  assert.equal(p.editor.value(), "mine");
+  assert.equal(herdr.data.files.get(A), "theirs");
+  clearTexts();
+  p.render(cx);
+  for (const s of ["Changed in another app", "Use theirs", "Keep mine"]) assert.ok(texts().includes(s), s);
+  const n = state.writes.length;
+  await p.flush(); // nothing is written while the bar is up
+  assert.equal(state.writes.length, n);
+  handlers()["notes-keep-mine:on_click"]({}, cx);
+  await cx.last;
+  assert.deepEqual(state.writes.at(-1), [A, "mine", "theirs"]);
+  assert.equal(p.conflict, null);
+  assert.equal(herdr.data.files.get(A), "mine");
+});
+
+test("notes: Use theirs puts the disk text in the editor and writes nothing", async () => {
+  const { p, state } = await openA();
+  herdr.data.files.set(A, "theirs");
+  p.editor.set_value("mine");
+  await p.flush();
+  const n = state.writes.length;
+  await p.useTheirs(cx);
+  assert.equal(p.conflict, null);
+  assert.equal(p.editor.value(), "theirs");
+  await p.flush();
+  assert.equal(state.writes.length, n);
+});
+
+test("notes: a note deleted or moved elsewhere while typing keeps the typing; Keep mine saves it again", async () => {
+  const { p, state } = await openA();
+  herdr.data.files.delete(A);
+  p.editor.set_value("mine");
+  await p.flush();
+  assert.deepEqual(p.conflict, { diskText: null });
+  assert.equal(p.editor.value(), "mine");
+  clearTexts();
+  p.render(cx);
+  for (const s of ["Deleted or moved in another app", "Keep mine (save it again)", "Discard"]) assert.ok(texts().includes(s), s);
+  await p.keepMine(cx);
+  assert.deepEqual(state.writes.at(-1), [A, "mine", null]);
+  assert.equal(herdr.data.files.get(A), "mine");
+  assert.equal(p.conflict, null);
+});
+
+test("notes: Discard on a gone note closes it", async () => {
+  const { p } = await openA();
+  herdr.data.files.delete(A);
+  p.editor.set_value("mine");
+  await p.flush();
+  const editor = p.editor;
+  p.render(cx);
+  handlers()["notes-use-theirs:on_click"]({}, cx);
+  await cx.last;
+  assert.equal(p.selected, null);
+  assert.equal(p.editor, null);
+  assert.equal(editor.released, true);
+  assert.deepEqual(p.notes.map((n) => n.title), ["Beta"]);
+});
+
+test("notes: reload() re-reads the open note: silently with nothing unsaved, the conflict bar with typing", async () => {
+  const { p, state } = await openA();
+  herdr.data.files.set(A, "edited in Obsidian");
+  await p.reload();
+  assert.equal(p.editor.value(), "edited in Obsidian");
+  assert.equal(p.conflict, null);
+  p.editor.set_value("typing");
+  herdr.data.files.set(A, "edited again");
+  await p.reload();
+  assert.deepEqual(p.conflict, { diskText: "edited again" });
+  assert.equal(p.editor.value(), "typing");
+  assert.equal(state.writes.length, 0);
+});
+
+test("notes: switching notes saves the open one first and releases its editor; a conflict keeps it open", async () => {
+  const { p, state } = await openA();
+  const first = p.editor;
+  p.editor.set_value("A typed");
+  p.render(cx);
+  handlers()["notes-row-1:on_click"]({}, cx);
+  await cx.last;
+  assert.deepEqual(state.writes.at(-1), [A, "A typed", A_TEXT]);
+  assert.equal(first.released, true);
+  assert.equal(p.selected, "2026-11-29 Beta.md");
+  assert.equal(p.editor.value(), B_TEXT);
+  herdr.data.files.set(B, "theirs");
+  p.editor.set_value("B typed");
+  p.render(cx);
+  handlers()["notes-row-0:on_click"]({}, cx);
+  await cx.last;
+  assert.equal(p.selected, "2026-11-29 Beta.md");
+  assert.equal(p.editor.value(), "B typed");
+  assert.ok(p.conflict);
+});
+
+test("notes: leaving the tab or the page saves pending typing", async () => {
+  const { p, state } = await openA();
+  p.editor.set_value("one");
+  p.showTab("todo", cx);
+  await cx.last;
+  assert.deepEqual(state.writes.at(-1), [A, "one", A_TEXT]);
+  p.showTab("notes", cx);
+  herdr.data.shared.set("dock.page.active", "dock-notes");
+  p.watchShown(cx);
+  p.editor.set_value("two");
+  herdr.data.shared.set("dock.page.active", null);
+  p.watchShown(cx);
+  await cx.last;
+  assert.deepEqual(state.writes.at(-1), [A, "two", "one"]);
+});
+
+test("notes: a note over 1 MiB opens read-only and is never written", async () => {
+  const { p, state } = await openA({}, { sizes: { [A]: 2 * 1048576 } });
+  assert.equal(p.editor, null);
+  await p.flush();
+  assert.equal(state.writes.length, 0);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Too large to edit here; Open in Obsidian"));
+});
+
+test("notes: a missing notes folder says so, with a way to Settings", async () => {
+  const { p } = await notesPage({}, { missing: true });
+  assert.equal(p.counts.notes, null);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes(`Folder not found: ${DIR}`));
+  handlers()["notes-go-settings:on_click"]({}, cx);
+  assert.equal(p.tab, "settings");
+});
+
+test("notes: Delete asks first, then moves the note to the vault's .trash through exec", async () => {
+  const { p, state } = await openA();
+  const trashed = () => state.execs.filter(([c, a]) => c === "node" && a[1] === NODE_TRASH);
+  p.render(cx);
+  handlers()["notes-delete:on_click"]({}, cx);
+  assert.equal(p.confirmDelete, true);
+  assert.equal(trashed().length, 0);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Move to the vault's .trash?"));
+  handlers()["notes-delete-cancel:on_click"]({}, cx);
+  assert.equal(p.confirmDelete, false);
+  assert.equal(trashed().length, 0);
+  p.editor.set_value("last words");
+  handlers()["notes-delete:on_click"]({}, cx);
+  p.render(cx);
+  handlers()["notes-delete-confirm:on_click"]({}, cx);
+  await cx.last;
+  assert.deepEqual(trashed().map(([, a]) => a.slice(2)), [[VAULT, A]]);
+  assert.equal(herdr.data.files.get(`${VAULT}/.trash/2026-11-30 Alpha.md`), "last words");
+  assert.equal(p.selected, null);
+  assert.deepEqual(p.notes.map((n) => n.title), ["Beta"]);
+});
+
+test("notes: Preview shows the body as Markdown with one dim source line instead of the header", async () => {
+  const { p } = await notesPage({ [B]: B_TEXT });
+  p.render(cx);
+  handlers()["notes-row-0:on_click"]({}, cx);
+  await cx.last;
+  p.render(cx);
+  handlers()["notes-mode-preview:on_click"]({}, cx);
+  assert.equal(p.mode, "preview");
+  clearTexts();
+  globalThis.__markdown = [];
+  p.render(cx);
+  assert.deepEqual(globalThis.__markdown, ["Beta body\n"]);
+  assert.ok(texts().some((s) => /agent · herdr-dock · main/.test(s)));
+});
+
+test("notes: Open in Obsidian only with Obsidian's vault list; it opens the obsidian:// link", async () => {
+  const { p, state } = await openA();
+  assert.equal(handlers()["notes-open-obsidian:on_click"], undefined);
+  p.vaults = [{ path: VAULT, name: "Open", open: true }];
+  p.render(cx);
+  handlers()["notes-open-obsidian:on_click"]({}, cx);
+  await cx.last;
+  assert.deepEqual(state.execs.at(-1), ["open", [obsidianOpenUrl(A)]]);
 });
