@@ -301,10 +301,13 @@ var Notes = class extends View {
   // The notes and the to-do file again (the Notes and To-do tabs fill this in).
   async reload() {
   }
+  // A file that doesn't parse after a good load keeps the last good settings (the tabs keep their folder) and shows
+  // why; only the first load falls back to the defaults.
   applyLoaded(loaded) {
-    this.settings = loaded.settings;
     this.settingsText = loaded.settingsText;
     this.problem = loaded.problem;
+    if (loaded.problem && this.settings !== null) return;
+    this.settings = loaded.settings;
     this.resolved = resolveNotes(this.settings, home());
     this.resetDraft();
   }
@@ -360,9 +363,13 @@ var Notes = class extends View {
       cx2.notify();
     });
   }
-  cancelSettings(cx) {
+  // The loaded values at once, then the file read again so what shows is what is on disk.
+  async cancelSettings(cx) {
     this.resetDraft();
     this.formMessage = null;
+    cx.notify();
+    this.applyLoaded(await loadNotesSettings(this.io()));
+    await this.reload();
     cx.notify();
   }
   async saveSettings(cx) {
@@ -386,6 +393,15 @@ var Notes = class extends View {
         this.resolved = r;
         this.resetDraft();
         await this.reload();
+      } else if (s.stale) {
+        const old = this.settings;
+        const edits = Object.fromEntries(FIELDS.filter((k) => this.draft[k] !== old[k]).map((k) => [k, this.draft[k]]));
+        this.applyLoaded(await loadNotesSettings(this.io()));
+        Object.assign(this.draft, edits);
+        for (const key of TEXT_FIELDS) if (this.inputs[key].value() !== this.draft[key]) this.inputs[key].set_value(this.draft[key]);
+        this.draft.dirty = FIELDS.some((k) => this.draft[k] !== this.settings[k]);
+        await this.reload();
+        this.formMessage = "notes.json changed on disk; your edits are kept. Save again to replace it, or Cancel to load it";
       } else this.formMessage = s.error;
     } finally {
       this.saving = false;

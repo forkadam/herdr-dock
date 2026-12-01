@@ -80,7 +80,7 @@ test("a stale notes.json shows saveNotesSettings's message", async () => {
   p.io = () => ({ appHome: "C:/home/app", home: "C:/home", platform: "macos", readTextFile: herdr.readTextFile, exec: OK, writeTextFile: async () => { throw new Error("stale: changed"); } });
   p.setField("noteName", "{title}.md", cx);
   await p.saveSettings(cx);
-  assert.match(p.formMessage, /changed on disk meanwhile/);
+  assert.match(p.formMessage, /your edits are kept/);
   assert.equal(p.draft.dirty, true);
 });
 
@@ -89,12 +89,13 @@ test("Cancel restores the loaded values and clears the message", async () => {
   p.setField("notesFolder", "Other", cx);
   p.setField("vault", "/elsewhere", cx);
   p.formMessage = "x";
-  p.cancelSettings(cx);
+  const done = p.cancelSettings(cx);
   assert.equal(p.draft.notesFolder, "N");
   assert.equal(p.draft.vault, "/v/Open");
   assert.equal(p.draft.dirty, false);
   assert.equal(p.formMessage, null);
   assert.equal(p.inputs.notesFolder.value(), "N");
+  await done;
 });
 
 test("Choose folder… takes the picked folder into the draft", async () => {
@@ -157,4 +158,65 @@ test("the tab row shows Notes, To-do and Settings, marking a dirty draft", async
   assert.ok(texts().includes("Settings •"));
   handlers()["notes-tab-todo:on_click"]({}, cx);
   assert.equal(p.tab, "todo");
+});
+
+const STALE_IO = (p, state) => {
+  p.io = () => ({ appHome: "C:/home/app", home: "C:/home", platform: "macos", readTextFile: herdr.readTextFile, exec: OK,
+    writeTextFile: async (path, text, expected) => { state.calls.push([path, text, expected]); if (state.stale) throw new Error("stale: changed"); } });
+};
+
+test("a stale Save re-reads the file, keeps the edits, and the next Save writes over the new text", async () => {
+  const p = await page({ [settingsPath]: JSON.stringify({ v: 1, vault: "/v/Open" }) });
+  const state = { stale: true, calls: [] };
+  STALE_IO(p, state);
+  p.setField("noteName", "{title}.md", cx);
+  const disk = JSON.stringify({ v: 1, vault: "/v/Open", notesFolder: "Hand" });
+  herdr.data.files.set(settingsPath, disk);
+  await p.saveSettings(cx);
+  assert.match(p.formMessage, /your edits are kept/);
+  assert.equal(p.settingsText, disk);
+  assert.equal(p.draft.noteName, "{title}.md");
+  assert.equal(p.draft.dirty, true);
+  state.stale = false;
+  await p.saveSettings(cx);
+  const last = state.calls.at(-1);
+  assert.equal(last[2], disk);
+  assert.equal(JSON.parse(last[1]).noteName, "{title}.md");
+  assert.equal(JSON.parse(last[1]).notesFolder, "Hand");
+  assert.equal(p.draft.dirty, false);
+  assert.equal(p.formMessage, null);
+});
+
+test("Cancel after a stale Save shows the disk values", async () => {
+  const p = await page({ [settingsPath]: JSON.stringify({ v: 1, vault: "/v/Open" }) });
+  STALE_IO(p, { stale: true, calls: [] });
+  p.setField("noteName", "{title}.md", cx);
+  herdr.data.files.set(settingsPath, JSON.stringify({ v: 1, vault: "/v/Open", notesFolder: "Hand" }));
+  await p.saveSettings(cx);
+  await p.cancelSettings(cx);
+  assert.equal(p.draft.notesFolder, "Hand");
+  assert.equal(p.draft.noteName, "{date} {title}.md");
+  assert.equal(p.draft.dirty, false);
+  assert.equal(p.inputs.notesFolder.value(), "Hand");
+});
+
+test("a notes.json that stops parsing keeps the last good settings and shows the problem", async () => {
+  const p = await page({ [settingsPath]: JSON.stringify({ v: 1, vault: "/v/Open" }) });
+  herdr.data.files.set(settingsPath, "{ broken");
+  await p.reloadSettings(cx);
+  assert.equal(p.settings.vault, "/v/Open");
+  assert.equal(p.resolved.ok, true);
+  assert.equal(p.draft.vault, "/v/Open");
+  assert.match(p.problem, /notes\.json/);
+  p.tab = "settings";
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().some((s) => /not valid JSON/.test(s)));
+});
+
+test("a first load with a bad file falls back to the defaults", async () => {
+  const p = await page({ [settingsPath]: "{ broken" });
+  assert.equal(p.settings.vault, "");
+  assert.ok(p.problem);
+  assert.equal(p.tab, "settings");
 });
