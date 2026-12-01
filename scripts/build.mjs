@@ -83,6 +83,13 @@ export async function buildAll(distDir = join(ROOT, "dist")) {
       });
       copyFileSync(join(ROOT, "src/app/browser-skill.md"), join(dest, "browser-skill.md"));
     }
+    if (name === "dock-notes") {
+      // The notes command agents run (node notes.mjs ...): one file, nothing to install.
+      await build({
+        entryPoints: [join(ROOT, "src/app/notes.js")], outfile: join(dest, "notes.mjs"),
+        bundle: true, platform: "node", format: "esm", logLevel: "warning", absWorkingDir: ROOT,
+      });
+    }
     if (name === "dock-quotas") {
       // The status-line writer Claude Code runs, and the setup that puts it in ~/.claude/settings.json (one file,
       // run with node from the installed mod: the Quotas panel's Set up button, the app install, deploy).

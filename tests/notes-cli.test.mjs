@@ -1,0 +1,125 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync, execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, chmodSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, basename } from "node:path";
+import { fileURLToPath } from "node:url";
+import { nodeIo } from "../src/app/notes.js";
+
+const SCRIPT = fileURLToPath(new URL("../src/app/notes.js", import.meta.url));
+const tmp = () => mkdtempSync(join(tmpdir(), "notes-cli-"));
+
+function setup({ configured = true } = {}) {
+  const appHome = tmp(), vault = tmp();
+  mkdirSync(join(appHome, "herdr-dock"), { recursive: true });
+  if (configured) writeFileSync(join(appHome, "herdr-dock", "notes.json"), JSON.stringify({ vault }));
+  return { appHome, vault };
+}
+function run(args, { appHome, cwd = tmp(), input = "" }) {
+  return spawnSync(process.execPath, [SCRIPT, ...args], {
+    cwd, input, encoding: "utf8", env: { ...process.env, HERDR_APP_HOME: appHome },
+  });
+}
+const git = (cwd, ...a) => execFileSync("git", a, { cwd, stdio: "ignore" });
+
+test("add writes a note with source: agent and no repo/branch outside a git repo", () => {
+  const s = setup();
+  const r = run(["add", "Idea"], { ...s, input: "the body text\n" });
+  assert.equal(r.status, 0, r.stderr);
+  const path = r.stdout.trim();
+  assert.ok(path.startsWith(join(s.vault, "Quick Notes")) || path.startsWith(s.vault), path);
+  const text = readFileSync(path, "utf8");
+  assert.match(text, /source: agent/);
+  assert.match(text, /the body text/);
+  assert.doesNotMatch(text, /^repo:/m);
+  assert.doesNotMatch(text, /^branch:/m);
+});
+
+test("add records repo and branch from a git cwd", () => {
+  const s = setup();
+  const repo = join(tmp(), "my-repo");
+  mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "feature-x");
+  const r = run(["add", "In repo"], { ...s, cwd: repo });
+  assert.equal(r.status, 0, r.stderr);
+  const text = readFileSync(r.stdout.trim(), "utf8");
+  assert.match(text, /repo: my-repo/);
+  assert.match(text, /branch: feature-x/);
+  assert.match(text, /source: agent/);
+});
+
+test("todo appends an #agent line and leaves a ticked line alone", () => {
+  const s = setup();
+  mkdirSync(join(s.vault, "Quick Notes"), { recursive: true });
+  const file = join(s.vault, "Quick Notes", "To-do.md");
+  writeFileSync(file, "- [x] done thing\n");
+  const r = run(["todo", "buy milk"], s);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), `added to ${file}`);
+  assert.equal(readFileSync(file, "utf8"), "- [x] done thing\n- [ ] buy milk #agent\n");
+});
+
+test("todo creates the to-do file when it is missing", () => {
+  const s = setup();
+  const r = run(["todo", "first"], s);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(join(s.vault, "Quick Notes", "To-do.md"), "utf8"), "- [ ] first #agent\n");
+});
+
+test("where prints both paths", () => {
+  const s = setup();
+  const r = run(["where"], s);
+  assert.equal(r.status, 0, r.stderr);
+  const lines = r.stdout.trim().split("\n");
+  assert.equal(lines[0], `notes: ${s.vault}/Quick Notes`);
+  assert.equal(lines[1], `to-do: ${s.vault}/Quick Notes/To-do.md`);
+});
+
+test("no settings: exit 2 with the set-up message", () => {
+  const s = setup({ configured: false });
+  for (const args of [["add", "x"], ["todo", "x"], ["where"]]) {
+    const r = run(args, s);
+    assert.equal(r.status, 2, args.join(" "));
+    assert.match(r.stderr + r.stdout, /Notes isn't set up: open the Notes page → Settings/);
+  }
+});
+
+test("unknown command or missing argument: exit 1 with usage", () => {
+  const s = setup();
+  for (const args of [[], ["bogus"], ["add"], ["todo"]]) {
+    const r = run(args, s);
+    assert.equal(r.status, 1, args.join(" "));
+    assert.match(r.stderr + r.stdout, /usage/i);
+  }
+});
+
+test("a read-only notes folder: exit 3 with the refused message", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {
+  const s = setup();
+  const dir = join(s.vault, "Quick Notes");
+  mkdirSync(dir);
+  chmodSync(dir, 0o500);
+  try {
+    for (const args of [["add", "Nope"], ["todo", "nope"]]) {
+      const r = run(args, s);
+      assert.equal(r.status, 3, `${args[0]}: ${r.stderr}`);
+      assert.match(r.stderr + r.stdout, /The write was refused \((EACCES|EPERM|EROFS)\)\. Ask the person to allow it, then run the same command again\./);
+    }
+  } finally { chmodSync(dir, 0o700); }
+});
+
+test("nodeIo.writeTextFile: wx for null, stale on mismatch, codes kept", async () => {
+  const dir = tmp();
+  const io = nodeIo({ appHome: dir, home: dir, platform: "linux" });
+  const f = join(dir, "a.md");
+  await io.writeTextFile(f, "one", null);
+  await assert.rejects(io.writeTextFile(f, "two", null), /stale/i);
+  await assert.rejects(io.writeTextFile(f, "two", "other"), /stale/i);
+  await io.writeTextFile(f, "two", "one");
+  assert.equal(await io.readTextFile(f), "two");
+  assert.equal(await io.readTextFile(join(dir, "missing")), null);
+  await assert.rejects(io.writeTextFile(join(dir, "no", "such", "x.md"), "t", null), (e) => e.code === "ENOENT");
+  assert.equal(io.platform, "linux");
+  const r = await io.exec(process.execPath, ["-e", "console.log('hi')"]);
+  assert.deepEqual([r.code, r.stdout.trim()], [0, "hi"]);
+});
