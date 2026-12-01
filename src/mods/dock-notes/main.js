@@ -321,22 +321,27 @@ export default class Notes extends View {
 
   // ---- the agents' skill ----
 
-  // Set up / Remove: the setup script shipped with this mod, then the status read again.
+  // Set up / Remove: the setup script shipped with this mod, then the status read again. A Set up that changed no
+  // tool's status (no tool folder found, a skill that isn't ours) shows what the script said.
   runSetup(remove, cx) {
     if (this.setupBusy) return;
     this.setupBusy = true;
     this.agentsMessage = null;
     cx.notify();
     cx.spawn(async (cx) => {
+      const before = statusOf(this.agents);
+      let said = null; // a Set up's output
       try {
         const script = `${slashPath(appHome())}/mods/dock-notes/herdr-notes-setup.mjs`;
         const r = await exec("node", remove ? [script, "--remove"] : [script], { timeout: 30000 });
         if (r.code !== 0) this.agentsMessage = (r.stderr || r.stdout || `exit ${r.code}`).trim();
+        else if (!remove) said = (r.stdout || r.stderr).trim();
       } catch (e) {
         this.agentsMessage = `couldn't run node: ${msg(e)}`;
       } finally {
         this.setupBusy = false;
         await this.loadAgents();
+        if (said && statusOf(this.agents) === before) this.agentsMessage = said;
         cx.notify();
       }
     });
@@ -766,4 +771,9 @@ export default class Notes extends View {
 
 function pick(o) {
   return Object.fromEntries(FIELDS.map((k) => [k, o[k]]));
+}
+
+// The agents' skill status as one comparable string.
+function statusOf(agents) {
+  return agents.map((a) => `${a.name}:${a.installed}:${a.other}`).join("\n");
 }

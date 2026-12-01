@@ -359,14 +359,21 @@ function skillTargets({ home = homedir(), env = process.env } = {}) {
     { name: "Antigravity", dir: `${agy}/skills`, needs: `${agy}/skills` }
   ];
 }
-function installSkills({ targets, text, dir = SKILL_DIR, dry = false, say = console.log }) {
+function installSkills({ targets, text, dir = SKILL_DIR, mark = null, dry = false, say = console.log }) {
   const written = [];
+  const skipped = [];
   for (const t of targets) {
     if (!existsSync(t.needs)) {
       say(t.name === "Antigravity" ? `skill: Antigravity has no skills folder (${slashPath(t.dir)}); skipped` : `skill: no ${slashPath(t.needs)}; ${t.name} skipped`);
       continue;
     }
     const file = join2(t.dir, dir, "SKILL.md");
+    const current = mark ? readOrNull(file) : null;
+    if (current != null && !current.split(/\r?\n/).some((l, i) => i < 8 && l.trim() === mark)) {
+      say(`skill: ${slashPath(join2(t.dir, dir))} is not herdr-dock's; left alone`);
+      skipped.push(t.name);
+      continue;
+    }
     say(`${dry ? "would write" : "wrote"} skill for ${t.name}: ${slashPath(file)}`);
     if (!dry) {
       mkdirSync(dirname(file), { recursive: true });
@@ -374,7 +381,7 @@ function installSkills({ targets, text, dir = SKILL_DIR, dry = false, say = cons
     }
     written.push(t.name);
   }
-  return { written };
+  return { written, skipped };
 }
 function removeSkills({ targets, dir: name = SKILL_DIR, mark = SKILL_MARK, dry = false, say = console.log }) {
   const removed = [];

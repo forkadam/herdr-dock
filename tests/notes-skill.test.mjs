@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { NOTES_SKILL_DIR, NOTES_SKILL_MARK, isOurSkill, notesSkillFiles, notesSkillText } from "../src/shared/notes/skill.js";
@@ -113,4 +115,49 @@ test("notes-setup main installs and --remove removes", async () => {
   assert.ok(lines.some((l) => /Claude Code/.test(l)));
   assert.equal(await main(["--remove"], { env, io, template }), 0);
   assert.equal(existsSync(file), false);
+});
+
+test("I4: installSkills with a mark leaves a SKILL.md that isn't ours and says so; ours is rewritten", () => {
+  const { env } = homes();
+  const foreign = join(env.DOCK_CLAUDE_HOME, "skills/dock-notes");
+  mkdirSync(foreign, { recursive: true });
+  writeFileSync(join(foreign, "SKILL.md"), "---\nname: dock-notes\n---\nmine\n");
+  const ours = join(env.DOCK_CODEX_HOME, "skills/dock-notes");
+  mkdirSync(ours, { recursive: true });
+  writeFileSync(join(ours, "SKILL.md"), `${NOTES_SKILL_MARK}\nold\n`);
+  const said = [];
+  const r = installSkills({ targets: skillTargets({ env }), text: "new", ...opts, say: (s) => said.push(s) });
+  assert.deepEqual(r.written, ["Codex"]);
+  assert.deepEqual(r.skipped, ["Claude Code"]);
+  assert.equal(readFileSync(join(foreign, "SKILL.md"), "utf8"), "---\nname: dock-notes\n---\nmine\n");
+  assert.equal(readFileSync(join(ours, "SKILL.md"), "utf8"), "new");
+  assert.ok(said.some((s) => /is not herdr-dock's; left alone/.test(s) && s.includes("dock-notes")));
+});
+
+test("I4: Set up (notes-setup main) leaves a foreign dock-notes skill alone", async () => {
+  const { env } = homes();
+  const file = join(env.DOCK_CLAUDE_HOME, "skills/dock-notes/SKILL.md");
+  mkdirSync(join(env.DOCK_CLAUDE_HOME, "skills/dock-notes"), { recursive: true });
+  writeFileSync(file, "someone else's\n");
+  const lines = [];
+  assert.equal(await main([], { env, io: { out: (s) => lines.push(s), err: (s) => lines.push(s) }, template }), 0);
+  assert.equal(readFileSync(file, "utf8"), "someone else's\n");
+  assert.ok(lines.some((l) => /left alone/.test(l)));
+});
+
+test("M2/M5: exit 1 is usage or another failure; a pipe form works in PowerShell too", () => {
+  assert.match(template, /\*\*Exit 1\*\*: wrong usage or another failure/);
+  assert.match(template, /"" \| \{\{NOTES\}\} add "[^"]+"/);
+  assert.match(template, /@'\n[\s\S]*?\n'@ \| \{\{NOTES\}\} add "[^"]+"/);
+  assert.match(template, /PowerShell/);
+});
+
+test("M3: notes-setup run through a symlink still runs", { skip: process.platform === "win32" }, () => {
+  const { env } = homes();
+  const link = join(tmp(), "setup-link.mjs");
+  symlinkSync(fileURLToPath(new URL("../src/app/notes-setup.js", import.meta.url)), link);
+  const r = spawnSync(process.execPath, [link], { encoding: "utf8", env: { ...process.env, ...env } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /wrote skill for Claude Code/);
+  assert.ok(existsSync(join(env.DOCK_CLAUDE_HOME, "skills/dock-notes/SKILL.md")));
 });

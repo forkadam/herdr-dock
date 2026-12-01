@@ -110,15 +110,24 @@ export function skillTargets({ home = homedir(), env = process.env } = {}) {
   ];
 }
 
-// Writes <tool skills>/<dir>/SKILL.md (dir defaults to dock-browser) where the tool's folder exists. -> { written: [names] }
-export function installSkills({ targets, text, dir = SKILL_DIR, dry = false, say = console.log }) {
+// Writes <tool skills>/<dir>/SKILL.md (dir defaults to dock-browser) where the tool's folder exists. With `mark`, an
+// existing SKILL.md without that marker among its first lines isn't ours: it is left alone and reported. Without
+// `mark` (dock-browser) an existing file is replaced. -> { written: [names], skipped: [names] }
+export function installSkills({ targets, text, dir = SKILL_DIR, mark = null, dry = false, say = console.log }) {
   const written = [];
+  const skipped = [];
   for (const t of targets) {
     if (!existsSync(t.needs)) {
       say(t.name === "Antigravity" ? `skill: Antigravity has no skills folder (${slashPath(t.dir)}); skipped` : `skill: no ${slashPath(t.needs)}; ${t.name} skipped`);
       continue;
     }
     const file = join(t.dir, dir, "SKILL.md");
+    const current = mark ? readOrNull(file) : null;
+    if (current != null && !current.split(/\r?\n/).some((l, i) => i < 8 && l.trim() === mark)) {
+      say(`skill: ${slashPath(join(t.dir, dir))} is not herdr-dock's; left alone`);
+      skipped.push(t.name);
+      continue;
+    }
     say(`${dry ? "would write" : "wrote"} skill for ${t.name}: ${slashPath(file)}`);
     if (!dry) {
       mkdirSync(dirname(file), { recursive: true });
@@ -126,7 +135,7 @@ export function installSkills({ targets, text, dir = SKILL_DIR, dry = false, say
     }
     written.push(t.name);
   }
-  return { written };
+  return { written, skipped };
 }
 
 // Deletes <tool skills>/<dir> (default dock-browser) only when its SKILL.md is ours (the marker among its first lines).

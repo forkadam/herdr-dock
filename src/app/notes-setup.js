@@ -3,9 +3,9 @@
 //
 //   node herdr-notes-setup.mjs [--remove]
 //
-// Writes <tool skills>/dock-notes/SKILL.md for every tool whose folder exists; --remove deletes only skills that are
-// ours. The template sits next to this script and the command is notes.mjs in the same folder. Exit code 0.
-import { readFileSync } from "node:fs";
+// Writes <tool skills>/dock-notes/SKILL.md for every tool whose folder exists, leaving a dock-notes skill that isn't
+// ours alone; --remove deletes only skills that are ours. The template sits next to this script and the command is notes.mjs in the same folder. Exit code 0.
+import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { installSkills, removeSkills, skillTargets } from "./browser-install.js";
@@ -34,6 +34,8 @@ export async function main(argv, deps = {}) {
   return 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+// Run directly, also through a symlink (node reports the real path in import.meta.url, argv[1] keeps the link).
+const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+if (process.argv[1] && real(fileURLToPath(import.meta.url)) === real(process.argv[1])) {
   main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
 }

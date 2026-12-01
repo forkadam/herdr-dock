@@ -20,6 +20,16 @@ EOF
 
 With no body, end the command with `</dev/null`: `{{NOTES}} add "Short title" </dev/null`. Without a heredoc, a pipe or `</dev/null`, the command waits forever for input.
 
+In PowerShell (no heredoc, no `/dev/null`), pipe the body in with a here-string, or pipe `""` for no body:
+
+```
+@'
+What it is, why it matters, and where it came from.
+'@ | {{NOTES}} add "Short title"
+```
+
+`"" | {{NOTES}} add "Short title"`
+
 The command prints the new file's path. Write a title of a few words and a body that stands alone: someone reading it next month, without this conversation, should understand it.
 
 ## Add a to-do
@@ -34,4 +44,4 @@ The command prints the new file's path. Write a title of a few words and a body 
 
 - **Exit 2**: Notes isn't set up. Tell the person to open the Notes page and go to Settings. Don't look for another way to save.
 - **Exit 3**: the write was refused (for example by a sandbox). Ask the person to approve the command, then run it again.
-- **Exit 1**: wrong usage. Read the message it printed and fix the command.
+- **Exit 1**: wrong usage or another failure. Read the message it printed: fix the command, or tell the person what it says.

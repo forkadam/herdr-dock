@@ -1,5 +1,5 @@
 // src/app/notes-setup.js
-import { readFileSync as readFileSync3 } from "node:fs";
+import { readFileSync as readFileSync3, realpathSync } from "node:fs";
 import { dirname as dirname2, join as join3, resolve as resolve2 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
@@ -364,14 +364,21 @@ function skillTargets({ home = homedir(), env = process.env } = {}) {
     { name: "Antigravity", dir: `${agy}/skills`, needs: `${agy}/skills` }
   ];
 }
-function installSkills({ targets, text, dir = SKILL_DIR, dry = false, say = console.log }) {
+function installSkills({ targets, text, dir = SKILL_DIR, mark = null, dry = false, say = console.log }) {
   const written = [];
+  const skipped = [];
   for (const t of targets) {
     if (!existsSync(t.needs)) {
       say(t.name === "Antigravity" ? `skill: Antigravity has no skills folder (${slashPath(t.dir)}); skipped` : `skill: no ${slashPath(t.needs)}; ${t.name} skipped`);
       continue;
     }
     const file = join2(t.dir, dir, "SKILL.md");
+    const current = mark ? readOrNull(file) : null;
+    if (current != null && !current.split(/\r?\n/).some((l, i) => i < 8 && l.trim() === mark)) {
+      say(`skill: ${slashPath(join2(t.dir, dir))} is not herdr-dock's; left alone`);
+      skipped.push(t.name);
+      continue;
+    }
     say(`${dry ? "would write" : "wrote"} skill for ${t.name}: ${slashPath(file)}`);
     if (!dry) {
       mkdirSync(dirname(file), { recursive: true });
@@ -379,7 +386,7 @@ function installSkills({ targets, text, dir = SKILL_DIR, dry = false, say = cons
     }
     written.push(t.name);
   }
-  return { written };
+  return { written, skipped };
 }
 function removeSkills({ targets, dir: name = SKILL_DIR, mark = SKILL_MARK, dry = false, say = console.log }) {
   const removed = [];
@@ -506,7 +513,14 @@ async function main2(argv, deps = {}) {
   installSkills({ targets, text: notesSkillText(template, join3(here, "notes.mjs")), ...opts });
   return 0;
 }
-if (process.argv[1] && fileURLToPath2(import.meta.url) === resolve2(process.argv[1])) {
+var real = (p) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve2(p);
+  }
+};
+if (process.argv[1] && real(fileURLToPath2(import.meta.url)) === real(process.argv[1])) {
   main2(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

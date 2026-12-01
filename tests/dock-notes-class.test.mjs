@@ -942,3 +942,16 @@ test("F2: a read within 4 bytes of 1 MiB counts as cut short (read-only); 5 byte
   assert.equal(r2.p.note.tooBig, false);
   assert.equal(r2.p.editor.value(), under);
 });
+
+test("M6: a Set up that changed nothing shows the script's output", async () => {
+  const p = await page();
+  herdr.data.exec = async () => ({ code: 0, stdout: "skill: no C:/home/.claude; Claude Code skipped\nskill: no C:/home/.codex; Codex skipped\n", stderr: "" });
+  p.tab = "settings";
+  p.render(cx);
+  handlers()["notes-setup:on_click"]({}, cx);
+  await cx.last;
+  assert.equal(p.agentsMessage, "skill: no C:/home/.claude; Claude Code skipped\nskill: no C:/home/.codex; Codex skipped");
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes(p.agentsMessage));
+});

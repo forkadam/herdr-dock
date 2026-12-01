@@ -473,12 +473,13 @@ them when you say "put that in my notes" or "add a to-do: ...". Obsidian is opti
 - **Three tabs**: **Notes**, **To-do** (each with a count) and **Settings**. With no folder chosen yet, Settings
   opens as "Set up Notes".
 - **Settings** (one **Save** and one **Cancel**):
-  - **Vault**: the vaults Obsidian knows on this PC (the one open in Obsidian is marked), or **Choose folder...**
+  - **Vault**: the vaults Obsidian knows on this PC (the one open in Obsidian is marked), or **Choose folder…**
     for any folder. With no Obsidian installed the list is simply absent.
   - **Notes folder** (default `Quick Notes`) and **To-do file** (default `Quick Notes/To-do.md`), both inside the
     vault; a missing notes folder is made on Save.
   - **New note name** (default `{date} {title}.md`): `{date}` is `YYYY-MM-DD`, `{title}` is what you typed, with
-    characters a file name can't hold removed. A name that already exists gets ` 2`, ` 3`...
+    characters a file name can't hold removed. A name that already exists gets ` 2`, ` 3`... It can't contain a
+    folder (`/`, `\` or `..`).
   - **Agents**: whether the skill is installed, with **Set up** and **Remove** (see Agents below).
   - **Open notes.json** opens the settings file.
   - **Where it lives**: `<app home>/herdr-dock/notes.json`, per PC. It is never in `config/dock.json`. Keys the
@@ -487,8 +488,8 @@ them when you say "put that in my notes" or "add a to-do: ...". Obsidian is opti
   `agent · <repo>`); the open note on the right.
   - **Capture**: type a title in the box at the top of the list and press Enter. The note is created and opens in
     the editor.
-  - **Autosave**: about a second after you stop typing, and when you switch notes, tabs or pages. There is no Save
-    button; **Saving...** shows while it writes.
+  - **Autosave**: about a second after you stop typing, and when you switch notes, tabs or pages, or close the page.
+    There is no Save button; **Saving…** shows while it writes.
   - **Edit / Preview**: Edit is a Markdown editor; Preview renders it, with the header shown as one dim line.
   - **Changed in another app**: if the file changes on disk while you have unsaved typing, a bar keeps your text
     and offers **Use theirs** (load the file) or **Keep mine** (write yours over it). With no unsaved typing the
@@ -499,6 +500,8 @@ them when you say "put that in my notes" or "add a to-do: ...". Obsidian is opti
   - **Open in Obsidian** opens the note in Obsidian; it is hidden when no Obsidian vault list was found.
   - **1 MiB or more**: a note that big is read-only here ("Too large to edit here; Open in Obsidian") and is never
     written by the page.
+  - **Read-only when the editor fails**: if the editor doesn't load a note's text, the note opens read-only ("This
+    editor didn't load the note's text; opened read-only — Open in Obsidian") and is never written.
   - **Folder not found**: if the notes folder doesn't exist, the list says so and a **Settings** button goes to it.
   - What counts as a note: every `.md` file directly in the notes folder (not in subfolders), except the to-do file.
     A note with no header still shows, with no tag.
@@ -528,14 +531,18 @@ them when you say "put that in my notes" or "add a to-do: ...". Obsidian is opti
   left out outside a git repository. The title is the file name. `type` and `tags` let Obsidian search find every
   quick note; `related_notes` holds `[[wikilinks]]`.
 - **Agents**: Settings → Agents → **Set up** writes a `dock-notes` skill for each of Claude Code, Codex and
-  Antigravity found on the PC. It changes none of those tools' settings or allow rules. **Remove** deletes the
-  skill only where it is ours. A deploy refreshes a skill that is already installed and never adds or removes one.
+  Antigravity found on the PC. It changes none of those tools' settings or allow rules. A `dock-notes` skill that
+  isn't ours is left alone, and the Agents line says so. When Set up changes nothing (no tool found, or only
+  skills that aren't ours), Settings shows what it printed. **Remove** deletes the skill only where it is ours. A deploy refreshes a skill that is already installed and never adds or removes one.
   The skill names a command, not the folder, so changing the folder in Settings needs no reinstall.
   - **The command**, `node "<app home>/mods/dock-notes/notes.mjs"`:
     - `add "<title>"` writes a new note, with the body on stdin, and prints its path. Always give it a body: a
-      heredoc, a pipe, or `</dev/null` for none. Without one it waits for input.
-    - `todo "<text>"` appends one `- [ ] <text> #agent` line to the to-do file. It only appends, so a box you just
-      ticked is never overwritten.
+      heredoc, a pipe, or `</dev/null` for none (in PowerShell, pipe a here-string, or `""` for none). Without one
+      it waits for input.
+    - `todo "<text>"` adds one `- [ ] <text> #agent` line at the end of the to-do file and never changes the other
+      lines. The file is written only if it is still what was read (else it is read again first), so a box you
+      just ticked is never undone, and it is replaced in one step (a new file renamed over it), so the page and
+      Obsidian never see half of it.
     - `where` prints the notes folder and the to-do file.
   - **Exit codes**: `0` done, `1` wrong usage or another failure (the message says which), `2` Notes isn't set up
     (open the page, Settings), `3` the write was refused.
