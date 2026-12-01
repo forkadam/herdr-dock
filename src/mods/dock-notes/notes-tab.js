@@ -107,6 +107,11 @@ function deleteBar(page, t) {
 }
 
 function conflictBar(page, t) {
+  if (page.conflict.tooBig) {
+    return bar(t, "notes-conflict", "Now too large to edit here (changed in another app); your typing can't be saved here, so copy it first", [
+      page.button(t, "notes-use-theirs", "Use theirs", (cx) => page.run(cx, (cx) => page.useTheirs(cx))),
+    ]);
+  }
   const gone = page.conflict.diskText === null;
   return bar(t, "notes-conflict", gone ? "Deleted or moved in another app" : "Changed in another app", [
     page.button(t, "notes-use-theirs", gone ? "Discard" : "Use theirs", (cx) => page.run(cx, (cx) => page.useTheirs(cx))),
@@ -125,8 +130,8 @@ function preview(page, t) {
 function noteBody(page, t) {
   const note = page.note;
   if (!note) return div().p(18).child(dim(t, "Opening…"));
-  if (note.tooBig) return v_flex().p(18).gap(10).child(dim(t, "Too large to edit here; Open in Obsidian"));
-  if (page.mode === "preview") return preview(page, t);
+  if (note.tooBig && !page.editor) return v_flex().p(18).gap(10).child(dim(t, "Too large to edit here; Open in Obsidian"));
+  if (page.mode === "preview" && !note.tooBig) return preview(page, t);
   return page.editor ? noteEditorElement(page.editor, t) : div();
 }
 

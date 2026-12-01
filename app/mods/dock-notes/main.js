@@ -487,6 +487,11 @@ function deleteBar(page, t) {
   ]);
 }
 function conflictBar(page, t) {
+  if (page.conflict.tooBig) {
+    return bar(t, "notes-conflict", "Now too large to edit here (changed in another app); your typing can't be saved here, so copy it first", [
+      page.button(t, "notes-use-theirs", "Use theirs", (cx) => page.run(cx, (cx2) => page.useTheirs(cx2)))
+    ]);
+  }
   const gone = page.conflict.diskText === null;
   return bar(t, "notes-conflict", gone ? "Deleted or moved in another app" : "Changed in another app", [
     page.button(t, "notes-use-theirs", gone ? "Discard" : "Use theirs", (cx) => page.run(cx, (cx2) => page.useTheirs(cx2))),
@@ -501,8 +506,8 @@ function preview(page, t) {
 function noteBody(page, t) {
   const note = page.note;
   if (!note) return div3().p(18).child(dim(t, "Opening\u2026"));
-  if (note.tooBig) return v_flex2().p(18).gap(10).child(dim(t, "Too large to edit here; Open in Obsidian"));
-  if (page.mode === "preview") return preview(page, t);
+  if (note.tooBig && !page.editor) return v_flex2().p(18).gap(10).child(dim(t, "Too large to edit here; Open in Obsidian"));
+  if (page.mode === "preview" && !note.tooBig) return preview(page, t);
   return page.editor ? noteEditorElement(page.editor, t) : div3();
 }
 function notePane(page, t) {
@@ -528,6 +533,21 @@ var msg2 = (e) => String(e?.message ?? e);
 var trimSlash = (p) => p.replace(/\/+$/, "");
 var joinPath = (dir, name) => `${trimSlash(dir)}/${name}`;
 var parentOf2 = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
+var MAX_NOTE_BYTES2 = 1048576;
+function tooBigText(text) {
+  if (typeof text !== "string" || text.length * 3 < MAX_NOTE_BYTES2) return false;
+  let n = 0;
+  for (let i = 0; i < text.length && n < MAX_NOTE_BYTES2; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 128) n += 1;
+    else if (c < 2048) n += 2;
+    else if (c >= 55296 && c <= 56319 && (text.charCodeAt(i + 1) & 64512) === 56320) {
+      n += 4;
+      i++;
+    } else n += 3;
+  }
+  return n >= MAX_NOTE_BYTES2;
+}
 var Notes = class extends View {
   init(_props, cx) {
     this.tab = "notes";
@@ -768,6 +788,8 @@ var Notes = class extends View {
     this.listing = l.ok ? null : l;
     this.notes = l.ok ? l.notes : [];
     this.counts.notes = l.ok ? l.notes.length : null;
+    const note = this.note;
+    if (note && !note.tooBig && this.notes.some((n) => n.tooBig && joinPath(r.notesDir, n.name) === note.path)) this.grewTooBig(note);
     await this.rereadNote();
   }
   // The open note's text on disk, when it changed: shown at once when nothing is unsaved (a gone note closes), the
@@ -782,16 +804,43 @@ var Notes = class extends View {
     } catch {
       return;
     }
-    if (this.note !== note || this.writing || this.conflict || note.disk !== before || text === before) return;
+    if (this.note !== note || note.tooBig || this.writing || this.conflict || note.disk !== before || text === before) return;
+    this.diskChanged(note, text);
+  }
+  // The open note's text on disk is `text` (null: gone), not what it was. Nothing unsaved: shown at once (a gone note
+  // closes). Typing equal to it: it counts as saved. Other typing: kept, with the conflict bar. 1 MiB or more: grewTooBig.
+  diskChanged(note, text) {
+    if (tooBigText(text)) {
+      this.grewTooBig(note);
+      return;
+    }
     const current = this.editor.value();
-    if (current === before) {
+    if (current === note.disk) {
       if (text === null) this.closeNote();
       else {
         note.disk = text;
         this.setEditorText(text);
       }
     } else if (text === current) note.disk = text;
-    else this.conflict = { diskText: text ?? null };
+    else this.conflict = { diskText: text };
+  }
+  // The open note is now too large to edit here: read-only at once when nothing is unsaved; with typing, the typing stays
+  // in the editor (to copy) under a bar with no Keep mine. Either way it is never written again.
+  grewTooBig(note) {
+    if (this.unsaved()) {
+      note.tooBig = true;
+      this.conflict = { diskText: null, tooBig: true };
+    } else this.becomeTooBig(note);
+  }
+  becomeTooBig(note) {
+    this.saveTimer?.cancel();
+    this.saveTimer = null;
+    this.editor?.release?.();
+    this.editor = null;
+    this.conflict = null;
+    this.previewText = "";
+    note.tooBig = true;
+    note.disk = null;
   }
   // Whether the open note has typing not yet on disk.
   unsaved() {
@@ -824,7 +873,7 @@ var Notes = class extends View {
     if (this.note) {
       await this.flush();
       if (seq !== this.openSeq) return;
-      if (this.unsaved()) {
+      if (this.conflict || this.unsaved()) {
         this.noteMessage = this.conflict ? "Use theirs or Keep mine before opening another note" : "This note isn't saved yet, so it stays open";
         return;
       }
@@ -843,6 +892,10 @@ var Notes = class extends View {
       this.selected = null;
       this.noteMessage = `Couldn't read ${name}; it may have been moved or deleted`;
       await this.reloadNotes();
+      return;
+    }
+    if (tooBigText(text)) {
+      this.note = { name, path, tooBig: true, disk: null };
       return;
     }
     this.note = { name, path, tooBig: false, disk: text };
@@ -906,6 +959,7 @@ var Notes = class extends View {
   // -> true when written. A stale write (changed or gone on disk) takes the disk text when nothing is unsaved against
   // it, else raises the conflict bar with the typing kept; a gone note (diskText null) always raises it.
   async writeNote(note, text) {
+    if (note.tooBig) return false;
     const r = await saveNote(this.io(), note.path, text, note.disk);
     if (r.ok) {
       note.disk = text;
@@ -916,19 +970,14 @@ var Notes = class extends View {
       this.saveError = r.error;
       return false;
     }
-    if (this.note !== note) return false;
-    const current = this.editor.value();
-    if (r.diskText !== null && (current === note.disk || current === r.diskText)) {
-      note.disk = r.diskText;
-      this.setEditorText(r.diskText);
-      return false;
-    }
-    this.conflict = { diskText: r.diskText ?? null };
+    if (this.note !== note || note.tooBig) return false;
+    if (r.diskText === null) this.conflict = { diskText: null };
+    else this.diskChanged(note, r.diskText);
     return false;
   }
   // Keep mine: the typing written over what is on disk now (re-created when the note went).
   async keepMine(_cx) {
-    if (!this.conflict || !this.note) return;
+    if (!this.conflict || this.conflict.tooBig || !this.note) return;
     this.note.disk = this.conflict.diskText;
     this.conflict = null;
     this.noteMessage = null;
@@ -940,6 +989,10 @@ var Notes = class extends View {
     if (!c || !this.note) return;
     this.conflict = null;
     this.noteMessage = null;
+    if (c.tooBig) {
+      this.becomeTooBig(this.note);
+      return;
+    }
     if (c.diskText === null) {
       this.closeNote();
       await this.reloadNotes();
@@ -961,7 +1014,7 @@ var Notes = class extends View {
     if (!note || !r.ok) return;
     await this.flush();
     if (this.note !== note) return;
-    if (this.unsaved()) {
+    if (this.conflict || this.unsaved()) {
       this.noteMessage = "The latest typing isn't saved, so the note wasn't moved";
       return;
     }

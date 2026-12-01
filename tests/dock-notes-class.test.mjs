@@ -576,3 +576,83 @@ test("notes: Open in Obsidian only with Obsidian's vault list; it opens the obsi
   await cx.last;
   assert.deepEqual(state.execs.at(-1), ["open", [obsidianOpenUrl(A)]]);
 });
+
+// ---- notes that grow past what Herdr reads (1 MiB) ----
+
+const BIG = "é".repeat(524288); // 1 MiB in UTF-8 though only 524288 characters: bytes are what count
+
+test("notes: a read of 1 MiB or more opens read-only even when the listing said small", async () => {
+  const { p, state } = await notesPage({ [A]: BIG }, { sizes: { [A]: 10 } });
+  assert.equal(p.notes[0].tooBig, false);
+  await p.openNote("2026-11-30 Alpha.md", cx);
+  assert.equal(p.selected, "2026-11-30 Alpha.md");
+  assert.equal(p.editor, null);
+  assert.equal(p.note.tooBig, true);
+  await p.flush();
+  assert.equal(state.writes.length, 0);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Too large to edit here; Open in Obsidian"));
+});
+
+test("notes: a note grown past 1 MiB (the listing says so) turns read-only on reload() and is never written", async () => {
+  const { p, state } = await openA();
+  const editor = p.editor;
+  state.sizes[A] = 2 * 1048576;
+  await p.reload();
+  assert.equal(p.editor, null);
+  assert.equal(editor.released, true);
+  assert.equal(p.note.tooBig, true);
+  await p.flush();
+  assert.equal(state.writes.length, 0);
+});
+
+test("notes: a note that grew past 1 MiB while typing keeps the typing, shows the bar, and never writes", async () => {
+  const { p, state } = await openA();
+  p.editor.set_value("typing");
+  state.sizes[A] = 2 * 1048576;
+  await p.reload();
+  assert.equal(p.conflict?.tooBig, true);
+  assert.equal(p.editor.value(), "typing");
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().some((s) => /too large to edit here/i.test(s)));
+  assert.equal(handlers()["notes-keep-mine:on_click"], undefined);
+  await p.flush();
+  await p.keepMine(cx);
+  p.editor._on.change({}, cx);
+  assert.equal(state.writes.length, 0);
+  // Opening another note doesn't drop the typing either.
+  await p.openNote("2026-11-29 Beta.md", cx);
+  assert.equal(p.editor.value(), "typing");
+  const editor = p.editor;
+  await p.useTheirs(cx);
+  assert.equal(p.editor, null);
+  assert.equal(editor.released, true);
+  assert.equal(p.note.tooBig, true);
+  assert.equal(state.writes.length, 0);
+});
+
+test("notes: a re-read of 1 MiB or more turns the open note read-only (nothing unsaved)", async () => {
+  const { p, state } = await openA({}, { sizes: { [A]: 10 } });
+  herdr.data.files.set(A, BIG);
+  await p.reload();
+  assert.equal(p.editor, null);
+  assert.equal(p.note.tooBig, true);
+  await p.flush();
+  assert.equal(state.writes.length, 0);
+});
+
+test("notes: a stale save that finds 1 MiB or more on disk keeps the typing and never writes it", async () => {
+  const { p, state } = await openA({}, { sizes: { [A]: 10 } });
+  herdr.data.files.set(A, BIG);
+  p.editor.set_value("typing");
+  await p.flush();
+  assert.equal(state.writes.length, 1); // the refused one
+  assert.equal(p.conflict?.tooBig, true);
+  assert.equal(p.editor.value(), "typing");
+  await p.keepMine(cx);
+  await p.flush();
+  assert.equal(state.writes.length, 1);
+  assert.equal(herdr.data.files.get(A), BIG);
+});
