@@ -824,3 +824,32 @@ test("todo: the page becoming shown reloads", async () => {
   await settle(); await settle();
   assert.equal(p.todos.length, 2);
 });
+
+test("todo: a failed read keeps the list, count and badge and shows the error; the next good read clears it", async () => {
+  const { p } = await notesPage({ [TODO]: "- [ ] one\n" });
+  const io = p.io();
+  p.io = () => ({ ...io, readTextFile: async () => { throw new Error("EIO"); } });
+  await p.reload();
+  assert.match(p.todoMessage, /couldn't read the to-do file: EIO/);
+  assert.deepEqual(p.todos.map((x) => x.text), ["one"]);
+  assert.equal(p.counts.todo, 1);
+  assert.equal(badge(), 1);
+  p.io = () => io;
+  await p.reload();
+  assert.equal(p.todoMessage, null);
+});
+
+test("todo: a watch that resolves [] is armed again by the next reload", async () => {
+  const calls = watchDouble();
+  const { p } = await notesPage({ [TODO]: "- [ ] one\n" });
+  p.rootCx = cx;
+  p.watchKey = "";
+  p.syncWatching();
+  assert.equal(calls.length, 1);
+  calls[0].fire([]);
+  await settle(); await settle();
+  assert.equal(calls.length, 1); // no tight loop
+  await p.reload();
+  assert.equal(calls.length, 2);
+  p.close(cx);
+});

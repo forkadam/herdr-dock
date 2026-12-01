@@ -599,8 +599,13 @@ export default class Notes extends View {
       this.setTodoCount(null);
       return;
     }
-    const text = await this.io().readTextFile(r.todoPath).catch(() => null);
+    let text;
+    try { text = await this.io().readTextFile(r.todoPath); } catch (e) {
+      if (this.resolved === r) this.todoMessage = `couldn't read the to-do file: ${msg(e)}`; // a failure isn't "missing": the list stays
+      return;
+    }
     if (this.resolved !== r) return; // the settings changed meanwhile; their reload follows
+    if (this.todoMessage?.startsWith("couldn't read")) this.todoMessage = null;
     this.applyTodoText(text ?? "");
   }
 
@@ -675,6 +680,11 @@ export default class Notes extends View {
     for (const dir of dirs) cx.spawn(async (cx) => this.watchLoop(dir, gen, cx));
   }
 
+  // A loop ended on its own (refused or empty): the next reload arms the watches again.
+  watchEnded(gen) {
+    if (gen === this.watchGen) this.watchKey = "";
+  }
+
   // One folder: each change reloads. A refused watch (an error) or an empty answer that wasn't a cancel ends the loop;
   // the REFRESH_MS timer covers it.
   async watchLoop(dir, gen, cx) {
@@ -684,8 +694,9 @@ export default class Notes extends View {
         const w = watchFolder(dir);
         this.watches.push(w);
         try { changed = await w; } finally { this.watches = this.watches.filter((x) => x !== w); }
-      } catch { return; }
-      if (gen !== this.watchGen || !Array.isArray(changed) || changed.length === 0) return;
+      } catch { this.watchEnded(gen); return; }
+      if (gen !== this.watchGen) return;
+      if (!Array.isArray(changed) || changed.length === 0) { this.watchEnded(gen); return; }
       await this.reload();
       cx.notify();
     }
