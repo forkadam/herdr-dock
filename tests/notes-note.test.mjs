@@ -47,3 +47,10 @@ test("file name adds .md", () => assert.equal(noteFileName("{title}", { date: ne
 test("first try keeps the name", () => assert.equal(nextName("2026-12-01 Idea.md", 1), "2026-12-01 Idea.md"));
 test("second try", () => assert.equal(nextName("2026-12-01 Idea.md", 2), "2026-12-01 Idea 2.md"));
 test("third try", () => assert.equal(nextName("Idea.md", 3), "Idea 3.md"));
+test("title with replacement patterns is kept literally", () => assert.equal(noteFileName("{date} {title}.md", { date: new Date(2026, 11, 1), title: "$$ ideas $&" }), "2026-12-01 $$ ideas $&.md"));
+test("safeTitle cap never splits an emoji", () => {
+  const t = safeTitle("a".repeat(119) + "\u{1F600}\u{1F600}");
+  assert.equal(Array.from(t).length, 120);
+  assert.equal(t, "a".repeat(119) + "\u{1F600}");
+  assert.ok(!/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(t));
+});

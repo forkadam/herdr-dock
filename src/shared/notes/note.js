@@ -34,7 +34,7 @@ function value(raw) {
 }
 
 export function parseNote(text) {
-  const src = text.replace(/^﻿/, "");
+  const src = text.replace(/^\uFEFF/, "");
   const lines = src.split("\n");
   if (lines[0].replace(/\r$/, "") !== "---") return { header: null, body: text };
   let end = -1;
@@ -59,13 +59,13 @@ export function safeTitle(title) {
     .replace(/[\\/:*?"<>|\u0000-\u001F\u007F]/g, "")
     .replace(/\s+/g, " ")
     .trim();
-  t = t.slice(0, 120).replace(/[. ]+$/, "");
+  t = Array.from(t).slice(0, 120).join("").replace(/[. ]+$/, "");
   if (t === "") return "Untitled";
   return RESERVED.test(t) ? `_${t}` : t;
 }
 
 export function noteFileName(pattern, { date, title }) {
-  const name = pattern.replace(/\{date\}/g, dayOf(date)).replace(/\{title\}/g, safeTitle(title));
+  const name = pattern.replace(/\{date\}/g, () => dayOf(date)).replace(/\{title\}/g, () => safeTitle(title));
   return /\.md$/i.test(name) ? name : `${name}.md`;
 }
 
