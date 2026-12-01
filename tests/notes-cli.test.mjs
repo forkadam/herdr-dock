@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, readdirSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -122,4 +122,17 @@ test("nodeIo.writeTextFile: wx for null, stale on mismatch, codes kept", async (
   assert.equal(io.platform, "linux");
   const r = await io.exec(process.execPath, ["-e", "console.log('hi')"]);
   assert.deepEqual([r.code, r.stdout.trim()], [0, "hi"]);
+});
+
+test("run through a symlink it still runs main (no silent success)", { skip: process.platform === "win32" }, () => {
+  const s = setup({ configured: false });
+  const link = join(tmp(), "notes-link.js");
+  symlinkSync(SCRIPT, link);
+  const go = (args) => spawnSync(process.execPath, [link, ...args], { encoding: "utf8", env: { ...process.env, HERDR_APP_HOME: s.appHome } });
+  const where = go(["where"]);
+  assert.equal(where.status, 2);
+  assert.match(where.stderr, /Notes isn't set up/);
+  const bogus = go(["bogus"]);
+  assert.equal(bogus.status, 1);
+  assert.match(bogus.stderr, /usage/i);
 });

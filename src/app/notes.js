@@ -3,7 +3,7 @@
 //   notes todo "<text>"   adds a line to the to-do file, tagged #agent
 //   notes where           prints the notes folder and the to-do file
 // Bundled into mods/dock-notes/notes.mjs. Exit codes: 0 ok, 1 usage, 2 Notes isn't set up, 3 the write was refused.
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -120,6 +120,8 @@ export async function main(argv, env = process.env, { out, err, cwd = process.cw
   return 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+// Run directly, also through a symlink (node reports the real path in import.meta.url, argv[1] keeps the link).
+const real = (p) => { try { return realpathSync(p); } catch { return resolve(p); } };
+if (process.argv[1] && real(fileURLToPath(import.meta.url)) === real(process.argv[1])) {
   main(process.argv.slice(2), process.env).then((code) => { process.exitCode = code; }).catch((e) => { console.error(e.message); process.exitCode = 1; });
 }

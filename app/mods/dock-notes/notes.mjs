@@ -1,5 +1,5 @@
 // src/app/notes.js
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -339,7 +339,14 @@ async function main(argv, env = process.env, { out, err, cwd = process.cwd(), st
   out(`added to ${r.todoPath}`);
   return 0;
 }
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
+var real = (p) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+};
+if (process.argv[1] && real(fileURLToPath(import.meta.url)) === real(process.argv[1])) {
   main(process.argv.slice(2), process.env).then((code) => {
     process.exitCode = code;
   }).catch((e) => {
