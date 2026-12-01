@@ -35,19 +35,27 @@ const parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
 
 // Herdr's readTextFile returns at most 1 MiB, so text that long may be cut short: such a note is shown read-only and
 // never written. Bytes are counted by hand (UTF-8), stopping at the limit; TextEncoder may not exist in Herdr.
+// A read cut in the middle of a character decodes a few bytes short of the limit, so anything within CUT_MARGIN of it
+// counts as cut too.
 const MAX_NOTE_BYTES = 1048576;
+const CUT_MARGIN = 4; // the longest UTF-8 character
+const CUT_BYTES = MAX_NOTE_BYTES - CUT_MARGIN;
 function tooBigText(text) {
-  if (typeof text !== "string" || text.length * 3 < MAX_NOTE_BYTES) return false;
+  if (typeof text !== "string" || text.length * 3 < CUT_BYTES) return false;
   let n = 0;
-  for (let i = 0; i < text.length && n < MAX_NOTE_BYTES; i++) {
+  for (let i = 0; i < text.length && n < CUT_BYTES; i++) {
     const c = text.charCodeAt(i);
     if (c < 0x80) n += 1;
     else if (c < 0x800) n += 2;
     else if (c >= 0xd800 && c <= 0xdbff && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { n += 4; i++; }
     else n += 3;
   }
-  return n >= MAX_NOTE_BYTES;
+  return n >= CUT_BYTES;
 }
+
+// Whether the open note may be written: not too large, not opened read-only (an editor that didn't load its text).
+const editable = (note) => Boolean(note && !note.tooBig && !note.readOnly);
+const EDITOR_FAILED = "This editor didn't load the note's text; opened read-only — Open in Obsidian";
 
 export default class Notes extends View {
   init(_props, cx) {
@@ -68,8 +76,9 @@ export default class Notes extends View {
     this.notes = []; // NoteRow[], newest first
     this.listing = null; // listNotes's result when it failed ({ ok: false, missing, error }); null when listed
     this.selected = null; // the open note's file name
-    this.note = null; // the open note: { name, path, tooBig, disk }; disk is its text as last read or written (what the next save expects)
-    this.editor = null; // its editor state (makeNoteEditor); null for a tooBig note
+    this.note = null; // the open note: { name, path, tooBig, readOnly, disk }; disk is its text as last read or written (what
+    // the next save expects); readOnly: why it is shown without an editor and never written (null: editable)
+    this.editor = null; // its editor state (makeNoteEditor); null for a tooBig or readOnly note
     this.mode = "edit"; // "edit" | "preview"
     this.previewText = ""; // the text Preview shows (taken from the editor when Preview is picked)
     this.conflict = null; // { diskText, tooBig? }: the note changed (diskText) or went (null) on disk while it had unsaved
@@ -89,7 +98,6 @@ export default class Notes extends View {
     this.watchGen = 0; // bumped to stop the folder watches
     this.watches = []; // the pending watchFolder handles
     this.watchKey = ""; // the folders watched
-    this.rootCx = null; // init's cx: restarts the watches when the settings change
     // Host calls: made here and in event handlers, never in render.
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
@@ -108,27 +116,45 @@ export default class Notes extends View {
     });
 
     if (checking()) return;
-    this.rootCx = cx;
     cx.spawn(async (cx) => {
-      await this.load();
+      await this.load(cx);
       cx.notify();
     });
     cx.timer.every(TICK_MS, (cx) => cx.spawn(async (cx) => this.reloadSettings(cx)));
     cx.timer.every(SHOWN_MS, (cx) => this.watchShown(cx));
-    cx.timer.every(REFRESH_MS, (cx) => this.run(cx, () => this.reload()));
+    cx.timer.every(REFRESH_MS, (cx) => this.run(cx, (cx) => this.reload(cx)));
   }
 
-  // The host closes this copy: the folder watches stop.
-  close(_cx) {
+  // The host closes this copy: the folder watches stop, and typing the autosave hasn't written yet is written now
+  // (best effort: the host gives close a short time; a write already in flight is left to finish on its own).
+  async close(_cx) {
     this.stopWatching();
+    this.saveTimer?.cancel();
+    this.saveTimer = null;
+    const note = this.note;
+    if (this.writing || this.conflict || !editable(note) || !this.editor) return;
+    const text = this.editor.value();
+    if (text !== note.disk) await this.writeNote(note, text);
   }
 
-  // Runs f(cx) as a task (a click or a key can't await), then redraws.
+  // Runs f(cx) as a task (a click or a key can't await), then redraws. A throw is logged and shown on the current tab.
   run(cx, f) {
     cx.spawn(async (cx) => {
-      await f(cx);
+      try {
+        await f(cx);
+      } catch (e) {
+        console.log(`dock-notes: ${msg(e)}`);
+        this.showError(msg(e));
+      }
       cx.notify();
     });
+  }
+
+  // The current tab's message line.
+  showError(text) {
+    if (this.tab === "notes") this.noteMessage = text;
+    else if (this.tab === "todo") this.todoMessage = text;
+    else this.formMessage = text;
   }
 
   io() {
@@ -146,23 +172,24 @@ export default class Notes extends View {
   watchShown(cx) {
     const shown = pageShown(MOD);
     if (this.shown && !shown) this.run(cx, () => this.flush());
-    if (!this.shown && shown) this.run(cx, () => this.reload());
+    if (!this.shown && shown) this.run(cx, (cx) => this.reload(cx));
     this.shown = shown;
   }
 
-  // Settings, the vault list and the agents' status; the first-run page (no vault yet) opens on Settings.
-  async load() {
+  // Settings, the vault list and the agents' status; the first-run page (no vault yet) opens on Settings. cx (the
+  // caller's) arms the folder watches; without one (tests) nothing is watched.
+  async load(cx) {
     const first = this.settings === null;
     this.applyLoaded(await loadNotesSettings(this.io()));
     await this.loadVaults();
     await this.loadAgents();
     if (first && !this.settings.vault) this.tab = "settings";
-    await this.reload();
+    await this.reload(cx);
   }
 
-  // The notes and the to-do file again; the folder watches follow the settings.
-  async reload() {
-    this.syncWatching();
+  // The notes and the to-do file again; the folder watches follow the settings (armed with the caller's cx).
+  async reload(cx) {
+    this.syncWatching(cx);
     await this.reloadNotes();
     await this.reloadTodos();
   }
@@ -209,7 +236,7 @@ export default class Notes extends View {
     const text = await readTextFile(notesPaths(slashPath(appHome())).settingsPath).catch(() => null);
     if (text === this.settingsText || this.draft.dirty) return;
     this.applyLoaded(await loadNotesSettings(this.io()));
-    await this.reload();
+    await this.reload(cx);
     cx.notify();
   }
 
@@ -239,7 +266,7 @@ export default class Notes extends View {
     this.formMessage = null;
     cx.notify();
     this.applyLoaded(await loadNotesSettings(this.io()));
-    await this.reload();
+    await this.reload(cx);
     cx.notify();
   }
 
@@ -263,7 +290,7 @@ export default class Notes extends View {
         this.problem = null;
         this.resolved = r;
         this.resetDraft();
-        await this.reload();
+        await this.reload(cx);
       } else if (s.stale) {
         // Read the file as it is now, keeping the edits: the next Save replaces that text.
         // Only the fields the person changed are kept; the rest follow the file.
@@ -273,7 +300,7 @@ export default class Notes extends View {
         Object.assign(this.draft, edits);
         for (const key of TEXT_FIELDS) if (this.inputs[key].value() !== this.draft[key]) this.inputs[key].set_value(this.draft[key]);
         this.draft.dirty = FIELDS.some((k) => this.draft[k] !== this.settings[k]);
-        await this.reload();
+        await this.reload(cx);
         this.formMessage = "notes.json changed on disk; your edits are kept. Save again to replace it, or Cancel to load it";
       } else this.formMessage = s.error;
     } finally {
@@ -334,7 +361,7 @@ export default class Notes extends View {
     this.notes = l.ok ? l.notes : [];
     this.counts.notes = l.ok ? l.notes.length : null;
     const note = this.note;
-    if (note && !note.tooBig && this.notes.some((n) => n.tooBig && joinPath(r.notesDir, n.name) === note.path)) this.grewTooBig(note);
+    if (editable(note) && this.notes.some((n) => n.tooBig && joinPath(r.notesDir, n.name) === note.path)) this.grewTooBig(note);
     await this.rereadNote();
   }
 
@@ -342,11 +369,11 @@ export default class Notes extends View {
   // conflict bar when there is typing. Skipped while a write is in flight (that write's own check covers it).
   async rereadNote() {
     const note = this.note;
-    if (!note || note.tooBig || this.writing || this.conflict) return;
+    if (!editable(note) || this.writing || this.conflict) return;
     const before = note.disk;
     let text;
     try { text = await this.io().readTextFile(note.path); } catch { return; }
-    if (this.note !== note || note.tooBig || this.writing || this.conflict || note.disk !== before || text === before) return;
+    if (this.note !== note || !editable(note) || this.writing || this.conflict || note.disk !== before || text === before) return;
     this.diskChanged(note, text);
   }
 
@@ -387,7 +414,7 @@ export default class Notes extends View {
 
   // Whether the open note has typing not yet on disk.
   unsaved() {
-    return Boolean(this.note && !this.note.tooBig && this.editor && this.editor.value() !== this.note.disk);
+    return Boolean(editable(this.note) && this.editor && this.editor.value() !== this.note.disk);
   }
 
   setEditorText(text) {
@@ -429,7 +456,7 @@ export default class Notes extends View {
     this.noteMessage = null;
     this.selected = name;
     if (row?.tooBig) {
-      this.note = { name, path, tooBig: true, disk: null };
+      this.note = { name, path, tooBig: true, readOnly: null, disk: null };
       return;
     }
     const text = await this.io().readTextFile(path).catch(() => null);
@@ -441,11 +468,19 @@ export default class Notes extends View {
       return;
     }
     if (tooBigText(text)) {
-      this.note = { name, path, tooBig: true, disk: null };
+      this.note = { name, path, tooBig: true, readOnly: null, disk: null };
       return;
     }
-    this.note = { name, path, tooBig: false, disk: text };
-    this.editor = makeNoteEditor(text);
+    // An editor that doesn't give back the text it was made with would have its own text saved over the note: the note
+    // is shown read-only instead and never written.
+    const editor = makeNoteEditor(text);
+    if (editor.value() !== text) {
+      editor.release?.();
+      this.note = { name, path, tooBig: false, readOnly: EDITOR_FAILED, disk: null };
+      return;
+    }
+    this.note = { name, path, tooBig: false, readOnly: null, disk: text };
+    this.editor = editor;
     this.editor.on("change", (_e, cx) => this.edited(cx));
     if (this.mode === "preview") this.previewText = text;
   }
@@ -474,7 +509,7 @@ export default class Notes extends View {
 
   // The editor's change event: autosave AUTOSAVE_MS after the last one.
   edited(cx) {
-    if (!this.note || this.note.tooBig) return;
+    if (!editable(this.note)) return;
     this.saveTimer?.cancel();
     this.saveTimer = cx.timer.after(AUTOSAVE_MS, (cx) => {
       this.saveTimer = null;
@@ -483,7 +518,7 @@ export default class Notes extends View {
   }
 
   // Saves the open note's typing now. One write at a time: typing that arrives during a write is written after it,
-  // expecting what it wrote. Nothing is written for a tooBig note, while the conflict bar is up, or again after a
+  // expecting what it wrote. Nothing is written for a tooBig or readOnly note, while the conflict bar is up, or again after a
   // failed write until the next call.
   async flush() {
     this.saveTimer?.cancel();
@@ -491,7 +526,7 @@ export default class Notes extends View {
     for (;;) {
       while (this.writing) await this.writing;
       const note = this.note;
-      if (!note || note.tooBig || !this.editor || this.conflict) return;
+      if (!editable(note) || !this.editor || this.conflict) return;
       const text = this.editor.value();
       if (text === note.disk) return;
       const write = this.writeNote(note, text);
@@ -505,7 +540,7 @@ export default class Notes extends View {
   // -> true when written. A stale write (changed or gone on disk) takes the disk text when nothing is unsaved against
   // it, else raises the conflict bar with the typing kept; a gone note (diskText null) always raises it.
   async writeNote(note, text) {
-    if (note.tooBig) return false;
+    if (!editable(note)) return false;
     const r = await saveNote(this.io(), note.path, text, note.disk);
     if (r.ok) {
       note.disk = text;
@@ -516,7 +551,7 @@ export default class Notes extends View {
       this.saveError = r.error;
       return false;
     }
-    if (this.note !== note || note.tooBig) return false;
+    if (this.note !== note || !editable(note)) return false;
     if (r.diskText === null) this.conflict = { diskText: null }; // gone: the typing is kept, never taken as ""
     else this.diskChanged(note, r.diskText);
     return false;
@@ -524,7 +559,7 @@ export default class Notes extends View {
 
   // Keep mine: the typing written over what is on disk now (re-created when the note went).
   async keepMine(_cx) {
-    if (!this.conflict || this.conflict.tooBig || !this.note) return;
+    if (!this.conflict || this.conflict.tooBig || !editable(this.note)) return;
     this.note.disk = this.conflict.diskText;
     this.conflict = null;
     this.noteMessage = null;
@@ -667,17 +702,22 @@ export default class Notes extends View {
     this.watchKey = "";
   }
 
-  // The notes folder, and the to-do file's folder when that is elsewhere; restarted only when they change.
-  syncWatching() {
+  // The notes folder, and the to-do file's folder when that is elsewhere; restarted only when they change. cx is the
+  // caller's (none: nothing is armed). A failure to arm is logged and never stops the listing; the next reload retries.
+  syncWatching(cx) {
     const r = this.resolved;
     const dirs = r.ok ? [...new Set([trimSlash(r.notesDir), parentOf(r.todoPath)])] : [];
     const key = dirs.join("\n");
-    const cx = this.rootCx;
     if (!cx || key === this.watchKey) return;
-    this.stopWatching();
-    this.watchKey = key;
-    const gen = this.watchGen;
-    for (const dir of dirs) cx.spawn(async (cx) => this.watchLoop(dir, gen, cx));
+    try {
+      this.stopWatching();
+      this.watchKey = key;
+      const gen = this.watchGen;
+      for (const dir of dirs) cx.spawn(async (cx) => this.watchLoop(dir, gen, cx));
+    } catch (e) {
+      console.log(`dock-notes: couldn't watch the notes folder: ${msg(e)}`);
+      this.stopWatching();
+    }
   }
 
   // A loop ended on its own (refused or empty): the next reload arms the watches again.
@@ -697,7 +737,7 @@ export default class Notes extends View {
       } catch { this.watchEnded(gen); return; }
       if (gen !== this.watchGen) return;
       if (!Array.isArray(changed) || changed.length === 0) { this.watchEnded(gen); return; }
-      await this.reload();
+      await this.reload(cx);
       cx.notify();
     }
   }

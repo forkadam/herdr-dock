@@ -775,9 +775,7 @@ function watchDouble() {
 test("todo: the notes folder is watched, a change reloads, and the loop watches again", async () => {
   const calls = watchDouble();
   const { p } = await notesPage({ [TODO]: "- [ ] one\n" });
-  p.rootCx = cx;
-  p.watchKey = "";
-  p.syncWatching();
+  await p.reload(cx);
   assert.deepEqual(calls.map((c) => c.dir), [DIR]);
   herdr.data.files.set(TODO, "- [ ] one\n- [ ] two\n");
   calls[0].fire([TODO]);
@@ -793,13 +791,11 @@ test("todo: the notes folder is watched, a change reloads, and the loop watches 
 test("todo: a to-do file in another folder is watched too; a settings change restarts both", async () => {
   const calls = watchDouble();
   const { p } = await notesPage({}, { settings: { v: 1, vault: VAULT, todoFile: "Other/Tasks.md" } });
-  p.rootCx = cx;
-  p.watchKey = "";
-  p.syncWatching();
+  await p.reload(cx);
   assert.deepEqual(calls.map((c) => c.dir).sort(), [DIR, "/v/Open/Other"].sort());
   p.settings = { ...p.settings, todoFile: "Quick Notes/To-do.md" };
   p.resolved = { ...p.resolved, ok: true, todoPath: TODO, todoName: "To-do.md" };
-  p.syncWatching();
+  await p.reload(cx);
   assert.equal(calls.filter((c) => c.cancelled).length, 2);
   assert.equal(calls.length, 3);
   assert.equal(calls[2].dir, DIR);
@@ -808,9 +804,7 @@ test("todo: a to-do file in another folder is watched too; a settings change res
 test("todo: a refused watch ends its loop without a crash", async () => {
   herdr.data.watchFolder = () => Promise.reject(new Error("too many files"));
   const { p } = await notesPage();
-  p.rootCx = cx;
-  p.watchKey = "";
-  p.syncWatching();
+  await p.reload(cx);
   await settle();
   assert.equal(p.watches.length, 0);
 });
@@ -842,14 +836,109 @@ test("todo: a failed read keeps the list, count and badge and shows the error; t
 test("todo: a watch that resolves [] is armed again by the next reload", async () => {
   const calls = watchDouble();
   const { p } = await notesPage({ [TODO]: "- [ ] one\n" });
-  p.rootCx = cx;
-  p.watchKey = "";
-  p.syncWatching();
+  await p.reload(cx);
   assert.equal(calls.length, 1);
   calls[0].fire([]);
   await settle(); await settle();
   assert.equal(calls.length, 1); // no tight loop
-  await p.reload();
+  await p.reload(cx);
   assert.equal(calls.length, 2);
   p.close(cx);
+});
+
+// ---- final review fixes ----
+
+test("C1: an editor that doesn't hold the note's text opens the note read-only, and nothing is ever written", async () => {
+  const base = await import("gpui-base");
+  const real = base.EditorState.new;
+  base.EditorState.new = (o) => ({ ...real(o), value: () => "", released: false, release() { this.released = true; return true; } });
+  let r;
+  try {
+    r = await notesPage({ [A]: A_TEXT, [B]: B_TEXT });
+    await r.p.openNote("2026-11-30 Alpha.md", cx);
+  } finally { base.EditorState.new = real; }
+  const { p, state } = r;
+  assert.equal(p.selected, "2026-11-30 Alpha.md");
+  assert.equal(p.editor, null);
+  assert.ok(p.note.readOnly);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("This editor didn't load the note's text; opened read-only — Open in Obsidian"));
+  await p.flush();
+  p.showTab("todo", cx);
+  await cx.last;
+  p.showTab("notes", cx);
+  await p.close(cx);
+  assert.equal(await p.writeNote(p.note, "x"), false);
+  await p.openNote("2026-11-29 Beta.md", cx);
+  assert.equal(state.writes.length, 0);
+});
+
+test("I1: the folder watch is armed through reload(cx) (no kept cx), and a failing arm never blocks the listing", async () => {
+  const calls = watchDouble();
+  const { p } = await notesPage({ [A]: A_TEXT });
+  assert.equal("rootCx" in p, false);
+  await p.reload(cx);
+  assert.deepEqual(calls.map((c) => c.dir), [DIR]);
+  p.close(cx);
+  const broken = { ...cx, spawn: () => { throw new Error("no spawn"); } };
+  const logged = [];
+  const log = console.log;
+  console.log = (...a) => logged.push(a.join(" "));
+  try {
+    herdr.data.files.set(B, B_TEXT);
+    p.watchKey = "";
+    await p.reload(broken);
+  } finally { console.log = log; }
+  assert.deepEqual(p.notes.map((n) => n.title), ["Alpha", "Beta"]);
+  assert.equal(p.watchKey, ""); // armed again by the next reload
+  assert.ok(logged.some((l) => /^dock-notes: /.test(l)));
+});
+
+test("I5: close() saves pending typing at once", async () => {
+  const { p, state } = await openA();
+  p.editor.set_value("typed just now");
+  p.editor._on.change({}, cx);
+  const timer = cx.afters.at(-1).task;
+  await p.close(cx);
+  assert.equal(timer.cancelled, true);
+  assert.deepEqual(state.writes.at(-1), [A, "typed just now", A_TEXT]);
+});
+
+test("F1: a task that throws shows its message in the current tab and still redraws", async () => {
+  const { p } = await notesPage();
+  let notified = 0;
+  const c = { ...cx, spawn: (f) => { c.last = f(c); }, notify: () => { notified++; } };
+  const logged = [];
+  const log = console.log;
+  console.log = (...a) => logged.push(a.join(" "));
+  try {
+    p.tab = "notes";
+    p.run(c, async () => { throw new Error("host said no"); });
+    await c.last;
+    assert.equal(p.noteMessage, "host said no");
+    p.tab = "todo";
+    p.run(c, async () => { throw new Error("todo said no"); });
+    await c.last;
+    assert.equal(p.todoMessage, "todo said no");
+    p.tab = "settings";
+    p.run(c, async () => { throw new Error("settings said no"); });
+    await c.last;
+    assert.equal(p.formMessage, "settings said no");
+  } finally { console.log = log; }
+  assert.equal(notified, 3);
+  assert.deepEqual(logged, ["dock-notes: host said no", "dock-notes: todo said no", "dock-notes: settings said no"]);
+});
+
+test("F2: a read within 4 bytes of 1 MiB counts as cut short (read-only); 5 bytes under is editable", async () => {
+  const near = "a".repeat(1048576 - 4);
+  const under = "a".repeat(1048576 - 5);
+  const r1 = await notesPage({ [A]: near }, { sizes: { [A]: 10 } });
+  await r1.p.openNote("2026-11-30 Alpha.md", cx);
+  assert.equal(r1.p.note.tooBig, true);
+  assert.equal(r1.p.editor, null);
+  const r2 = await notesPage({ [A]: under }, { sizes: { [A]: 10 } });
+  await r2.p.openNote("2026-11-30 Alpha.md", cx);
+  assert.equal(r2.p.note.tooBig, false);
+  assert.equal(r2.p.editor.value(), under);
 });

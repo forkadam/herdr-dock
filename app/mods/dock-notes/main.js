@@ -538,7 +538,7 @@ function modeButton(page, t, mode, label) {
 function toolbar(page, t) {
   const note = page.note;
   const title = page.notes.find((n) => n.name === page.selected)?.title ?? page.selected.replace(/\.md$/i, "");
-  return h_flex3().flex_none().h(44).px(14).gap(8).items_center().border_b(1).border_color(t.border).child(div3().flex_1().min_w(0).truncate().text_size(14).font_semibold().child(title)).when(Boolean(page.writing), (el) => el.child(div3().flex_none().text_size(11.5).text_color(t.dim).child("Saving\u2026"))).when(Boolean(note && !note.tooBig), (el) => el.child(h_flex3().flex_none().gap(2).p(2).rounded(8).border_1().border_color(t.border).child(modeButton(page, t, "edit", "Edit")).child(modeButton(page, t, "preview", "Preview")))).when(Boolean(note) && page.vaults.length > 0, (el) => el.child(page.button(t, "notes-open-obsidian", "Open in Obsidian", (cx) => page.run(cx, (cx2) => page.openInObsidian(cx2))))).when(Boolean(note), (el) => el.child(page.button(t, "notes-delete", "Delete", (cx) => {
+  return h_flex3().flex_none().h(44).px(14).gap(8).items_center().border_b(1).border_color(t.border).child(div3().flex_1().min_w(0).truncate().text_size(14).font_semibold().child(title)).when(Boolean(page.writing), (el) => el.child(div3().flex_none().text_size(11.5).text_color(t.dim).child("Saving\u2026"))).when(Boolean(note && !note.tooBig && !note.readOnly), (el) => el.child(h_flex3().flex_none().gap(2).p(2).rounded(8).border_1().border_color(t.border).child(modeButton(page, t, "edit", "Edit")).child(modeButton(page, t, "preview", "Preview")))).when(Boolean(note) && page.vaults.length > 0, (el) => el.child(page.button(t, "notes-open-obsidian", "Open in Obsidian", (cx) => page.run(cx, (cx2) => page.openInObsidian(cx2))))).when(Boolean(note), (el) => el.child(page.button(t, "notes-delete", "Delete", (cx) => {
     page.confirmDelete = true;
     cx.notify();
   })));
@@ -575,6 +575,7 @@ function preview(page, t) {
 function noteBody(page, t) {
   const note = page.note;
   if (!note) return div3().p(18).child(dim(t, "Opening\u2026"));
+  if (note.readOnly) return v_flex2().p(18).gap(10).child(dim(t, note.readOnly));
   if (note.tooBig && !page.editor) return v_flex2().p(18).gap(10).child(dim(t, "Too large to edit here; Open in Obsidian"));
   if (page.mode === "preview" && !note.tooBig) return preview(page, t);
   return page.editor ? noteEditorElement(page.editor, t) : div3();
@@ -625,10 +626,12 @@ var trimSlash = (p) => p.replace(/\/+$/, "");
 var joinPath = (dir, name) => `${trimSlash(dir)}/${name}`;
 var parentOf2 = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
 var MAX_NOTE_BYTES2 = 1048576;
+var CUT_MARGIN = 4;
+var CUT_BYTES = MAX_NOTE_BYTES2 - CUT_MARGIN;
 function tooBigText(text) {
-  if (typeof text !== "string" || text.length * 3 < MAX_NOTE_BYTES2) return false;
+  if (typeof text !== "string" || text.length * 3 < CUT_BYTES) return false;
   let n = 0;
-  for (let i = 0; i < text.length && n < MAX_NOTE_BYTES2; i++) {
+  for (let i = 0; i < text.length && n < CUT_BYTES; i++) {
     const c = text.charCodeAt(i);
     if (c < 128) n += 1;
     else if (c < 2048) n += 2;
@@ -637,8 +640,10 @@ function tooBigText(text) {
       i++;
     } else n += 3;
   }
-  return n >= MAX_NOTE_BYTES2;
+  return n >= CUT_BYTES;
 }
+var editable = (note) => Boolean(note && !note.tooBig && !note.readOnly);
+var EDITOR_FAILED = "This editor didn't load the note's text; opened read-only \u2014 Open in Obsidian";
 var Notes = class extends View {
   init(_props, cx) {
     this.tab = "notes";
@@ -676,7 +681,6 @@ var Notes = class extends View {
     this.watchGen = 0;
     this.watches = [];
     this.watchKey = "";
-    this.rootCx = null;
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
       this.inputs[key] = InputState.new({ placeholder: NOTES_DEFAULTS[key] });
@@ -693,25 +697,42 @@ var Notes = class extends View {
       this.run(cx2, (cx3) => this.addTodoItem(text, cx3));
     });
     if (checking()) return;
-    this.rootCx = cx;
     cx.spawn(async (cx2) => {
-      await this.load();
+      await this.load(cx2);
       cx2.notify();
     });
     cx.timer.every(TICK_MS, (cx2) => cx2.spawn(async (cx3) => this.reloadSettings(cx3)));
     cx.timer.every(SHOWN_MS, (cx2) => this.watchShown(cx2));
-    cx.timer.every(REFRESH_MS, (cx2) => this.run(cx2, () => this.reload()));
+    cx.timer.every(REFRESH_MS, (cx2) => this.run(cx2, (cx3) => this.reload(cx3)));
   }
-  // The host closes this copy: the folder watches stop.
-  close(_cx) {
+  // The host closes this copy: the folder watches stop, and typing the autosave hasn't written yet is written now
+  // (best effort: the host gives close a short time; a write already in flight is left to finish on its own).
+  async close(_cx) {
     this.stopWatching();
+    this.saveTimer?.cancel();
+    this.saveTimer = null;
+    const note = this.note;
+    if (this.writing || this.conflict || !editable(note) || !this.editor) return;
+    const text = this.editor.value();
+    if (text !== note.disk) await this.writeNote(note, text);
   }
-  // Runs f(cx) as a task (a click or a key can't await), then redraws.
+  // Runs f(cx) as a task (a click or a key can't await), then redraws. A throw is logged and shown on the current tab.
   run(cx, f) {
     cx.spawn(async (cx2) => {
-      await f(cx2);
+      try {
+        await f(cx2);
+      } catch (e) {
+        console.log(`dock-notes: ${msg2(e)}`);
+        this.showError(msg2(e));
+      }
       cx2.notify();
     });
+  }
+  // The current tab's message line.
+  showError(text) {
+    if (this.tab === "notes") this.noteMessage = text;
+    else if (this.tab === "todo") this.todoMessage = text;
+    else this.formMessage = text;
   }
   io() {
     return { appHome: slashPath(appHome()), home: slashPath(home()), platform: window()?.platform, readTextFile, writeTextFile, exec };
@@ -726,21 +747,22 @@ var Notes = class extends View {
   watchShown(cx) {
     const shown = pageShown(MOD);
     if (this.shown && !shown) this.run(cx, () => this.flush());
-    if (!this.shown && shown) this.run(cx, () => this.reload());
+    if (!this.shown && shown) this.run(cx, (cx2) => this.reload(cx2));
     this.shown = shown;
   }
-  // Settings, the vault list and the agents' status; the first-run page (no vault yet) opens on Settings.
-  async load() {
+  // Settings, the vault list and the agents' status; the first-run page (no vault yet) opens on Settings. cx (the
+  // caller's) arms the folder watches; without one (tests) nothing is watched.
+  async load(cx) {
     const first = this.settings === null;
     this.applyLoaded(await loadNotesSettings(this.io()));
     await this.loadVaults();
     await this.loadAgents();
     if (first && !this.settings.vault) this.tab = "settings";
-    await this.reload();
+    await this.reload(cx);
   }
-  // The notes and the to-do file again; the folder watches follow the settings.
-  async reload() {
-    this.syncWatching();
+  // The notes and the to-do file again; the folder watches follow the settings (armed with the caller's cx).
+  async reload(cx) {
+    this.syncWatching(cx);
     await this.reloadNotes();
     await this.reloadTodos();
   }
@@ -782,7 +804,7 @@ var Notes = class extends View {
     const text = await readTextFile(notesPaths(slashPath(appHome())).settingsPath).catch(() => null);
     if (text === this.settingsText || this.draft.dirty) return;
     this.applyLoaded(await loadNotesSettings(this.io()));
-    await this.reload();
+    await this.reload(cx);
     cx.notify();
   }
   // ---- the draft ----
@@ -812,7 +834,7 @@ var Notes = class extends View {
     this.formMessage = null;
     cx.notify();
     this.applyLoaded(await loadNotesSettings(this.io()));
-    await this.reload();
+    await this.reload(cx);
     cx.notify();
   }
   async saveSettings(cx) {
@@ -835,7 +857,7 @@ var Notes = class extends View {
         this.problem = null;
         this.resolved = r;
         this.resetDraft();
-        await this.reload();
+        await this.reload(cx);
       } else if (s.stale) {
         const old = this.settings;
         const edits = Object.fromEntries(FIELDS.filter((k) => this.draft[k] !== old[k]).map((k) => [k, this.draft[k]]));
@@ -843,7 +865,7 @@ var Notes = class extends View {
         Object.assign(this.draft, edits);
         for (const key of TEXT_FIELDS) if (this.inputs[key].value() !== this.draft[key]) this.inputs[key].set_value(this.draft[key]);
         this.draft.dirty = FIELDS.some((k) => this.draft[k] !== this.settings[k]);
-        await this.reload();
+        await this.reload(cx);
         this.formMessage = "notes.json changed on disk; your edits are kept. Save again to replace it, or Cancel to load it";
       } else this.formMessage = s.error;
     } finally {
@@ -901,14 +923,14 @@ var Notes = class extends View {
     this.notes = l.ok ? l.notes : [];
     this.counts.notes = l.ok ? l.notes.length : null;
     const note = this.note;
-    if (note && !note.tooBig && this.notes.some((n) => n.tooBig && joinPath(r.notesDir, n.name) === note.path)) this.grewTooBig(note);
+    if (editable(note) && this.notes.some((n) => n.tooBig && joinPath(r.notesDir, n.name) === note.path)) this.grewTooBig(note);
     await this.rereadNote();
   }
   // The open note's text on disk, when it changed: shown at once when nothing is unsaved (a gone note closes), the
   // conflict bar when there is typing. Skipped while a write is in flight (that write's own check covers it).
   async rereadNote() {
     const note = this.note;
-    if (!note || note.tooBig || this.writing || this.conflict) return;
+    if (!editable(note) || this.writing || this.conflict) return;
     const before = note.disk;
     let text;
     try {
@@ -916,7 +938,7 @@ var Notes = class extends View {
     } catch {
       return;
     }
-    if (this.note !== note || note.tooBig || this.writing || this.conflict || note.disk !== before || text === before) return;
+    if (this.note !== note || !editable(note) || this.writing || this.conflict || note.disk !== before || text === before) return;
     this.diskChanged(note, text);
   }
   // The open note's text on disk is `text` (null: gone), not what it was. Nothing unsaved: shown at once (a gone note
@@ -956,7 +978,7 @@ var Notes = class extends View {
   }
   // Whether the open note has typing not yet on disk.
   unsaved() {
-    return Boolean(this.note && !this.note.tooBig && this.editor && this.editor.value() !== this.note.disk);
+    return Boolean(editable(this.note) && this.editor && this.editor.value() !== this.note.disk);
   }
   setEditorText(text) {
     if (this.editor.value() !== text) this.editor.set_value(text);
@@ -995,7 +1017,7 @@ var Notes = class extends View {
     this.noteMessage = null;
     this.selected = name;
     if (row?.tooBig) {
-      this.note = { name, path, tooBig: true, disk: null };
+      this.note = { name, path, tooBig: true, readOnly: null, disk: null };
       return;
     }
     const text = await this.io().readTextFile(path).catch(() => null);
@@ -1007,11 +1029,17 @@ var Notes = class extends View {
       return;
     }
     if (tooBigText(text)) {
-      this.note = { name, path, tooBig: true, disk: null };
+      this.note = { name, path, tooBig: true, readOnly: null, disk: null };
       return;
     }
-    this.note = { name, path, tooBig: false, disk: text };
-    this.editor = makeNoteEditor(text);
+    const editor = makeNoteEditor(text);
+    if (editor.value() !== text) {
+      editor.release?.();
+      this.note = { name, path, tooBig: false, readOnly: EDITOR_FAILED, disk: null };
+      return;
+    }
+    this.note = { name, path, tooBig: false, readOnly: null, disk: text };
+    this.editor = editor;
     this.editor.on("change", (_e, cx2) => this.edited(cx2));
     if (this.mode === "preview") this.previewText = text;
   }
@@ -1038,7 +1066,7 @@ var Notes = class extends View {
   }
   // The editor's change event: autosave AUTOSAVE_MS after the last one.
   edited(cx) {
-    if (!this.note || this.note.tooBig) return;
+    if (!editable(this.note)) return;
     this.saveTimer?.cancel();
     this.saveTimer = cx.timer.after(AUTOSAVE_MS, (cx2) => {
       this.saveTimer = null;
@@ -1046,7 +1074,7 @@ var Notes = class extends View {
     });
   }
   // Saves the open note's typing now. One write at a time: typing that arrives during a write is written after it,
-  // expecting what it wrote. Nothing is written for a tooBig note, while the conflict bar is up, or again after a
+  // expecting what it wrote. Nothing is written for a tooBig or readOnly note, while the conflict bar is up, or again after a
   // failed write until the next call.
   async flush() {
     this.saveTimer?.cancel();
@@ -1054,7 +1082,7 @@ var Notes = class extends View {
     for (; ; ) {
       while (this.writing) await this.writing;
       const note = this.note;
-      if (!note || note.tooBig || !this.editor || this.conflict) return;
+      if (!editable(note) || !this.editor || this.conflict) return;
       const text = this.editor.value();
       if (text === note.disk) return;
       const write = this.writeNote(note, text);
@@ -1071,7 +1099,7 @@ var Notes = class extends View {
   // -> true when written. A stale write (changed or gone on disk) takes the disk text when nothing is unsaved against
   // it, else raises the conflict bar with the typing kept; a gone note (diskText null) always raises it.
   async writeNote(note, text) {
-    if (note.tooBig) return false;
+    if (!editable(note)) return false;
     const r = await saveNote(this.io(), note.path, text, note.disk);
     if (r.ok) {
       note.disk = text;
@@ -1082,14 +1110,14 @@ var Notes = class extends View {
       this.saveError = r.error;
       return false;
     }
-    if (this.note !== note || note.tooBig) return false;
+    if (this.note !== note || !editable(note)) return false;
     if (r.diskText === null) this.conflict = { diskText: null };
     else this.diskChanged(note, r.diskText);
     return false;
   }
   // Keep mine: the typing written over what is on disk now (re-created when the note went).
   async keepMine(_cx) {
-    if (!this.conflict || this.conflict.tooBig || !this.note) return;
+    if (!this.conflict || this.conflict.tooBig || !editable(this.note)) return;
     this.note.disk = this.conflict.diskText;
     this.conflict = null;
     this.noteMessage = null;
@@ -1224,17 +1252,22 @@ var Notes = class extends View {
     this.watches = [];
     this.watchKey = "";
   }
-  // The notes folder, and the to-do file's folder when that is elsewhere; restarted only when they change.
-  syncWatching() {
+  // The notes folder, and the to-do file's folder when that is elsewhere; restarted only when they change. cx is the
+  // caller's (none: nothing is armed). A failure to arm is logged and never stops the listing; the next reload retries.
+  syncWatching(cx) {
     const r = this.resolved;
     const dirs = r.ok ? [.../* @__PURE__ */ new Set([trimSlash(r.notesDir), parentOf2(r.todoPath)])] : [];
     const key = dirs.join("\n");
-    const cx = this.rootCx;
     if (!cx || key === this.watchKey) return;
-    this.stopWatching();
-    this.watchKey = key;
-    const gen = this.watchGen;
-    for (const dir of dirs) cx.spawn(async (cx2) => this.watchLoop(dir, gen, cx2));
+    try {
+      this.stopWatching();
+      this.watchKey = key;
+      const gen = this.watchGen;
+      for (const dir of dirs) cx.spawn(async (cx2) => this.watchLoop(dir, gen, cx2));
+    } catch (e) {
+      console.log(`dock-notes: couldn't watch the notes folder: ${msg2(e)}`);
+      this.stopWatching();
+    }
   }
   // A loop ended on its own (refused or empty): the next reload arms the watches again.
   watchEnded(gen) {
@@ -1262,7 +1295,7 @@ var Notes = class extends View {
         this.watchEnded(gen);
         return;
       }
-      await this.reload();
+      await this.reload(cx);
       cx.notify();
     }
   }

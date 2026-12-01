@@ -86,7 +86,7 @@ function toolbar(page, t) {
   return h_flex().flex_none().h(44).px(14).gap(8).items_center().border_b(1).border_color(t.border)
     .child(div().flex_1().min_w(0).truncate().text_size(14).font_semibold().child(title))
     .when(Boolean(page.writing), (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child("Saving…")))
-    .when(Boolean(note && !note.tooBig), (el) => el.child(h_flex().flex_none().gap(2).p(2).rounded(8).border_1().border_color(t.border)
+    .when(Boolean(note && !note.tooBig && !note.readOnly), (el) => el.child(h_flex().flex_none().gap(2).p(2).rounded(8).border_1().border_color(t.border)
       .child(modeButton(page, t, "edit", "Edit"))
       .child(modeButton(page, t, "preview", "Preview"))))
     .when(Boolean(note) && page.vaults.length > 0, (el) => el.child(page.button(t, "notes-open-obsidian", "Open in Obsidian", (cx) => page.run(cx, (cx) => page.openInObsidian(cx)))))
@@ -130,6 +130,7 @@ function preview(page, t) {
 function noteBody(page, t) {
   const note = page.note;
   if (!note) return div().p(18).child(dim(t, "Opening…"));
+  if (note.readOnly) return v_flex().p(18).gap(10).child(dim(t, note.readOnly));
   if (note.tooBig && !page.editor) return v_flex().p(18).gap(10).child(dim(t, "Too large to edit here; Open in Obsidian"));
   if (page.mode === "preview" && !note.tooBig) return preview(page, t);
   return page.editor ? noteEditorElement(page.editor, t) : div();
