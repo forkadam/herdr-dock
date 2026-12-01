@@ -36,6 +36,12 @@ test("template: marker after the frontmatter, heredoc form, exit codes, generic 
   assert.doesNotMatch(template, /Jira|QNAP|00_Inbox/i);
 });
 
+test("template description stays narrow", () => {
+  const description = template.match(/^description: (.*)$/m)[1];
+  assert.doesNotMatch(description, /remember/i);
+  assert.match(description, /Not for your own/);
+});
+
 test("notesSkillFiles and isOurSkill", () => {
   const files = notesSkillFiles("/h/");
   assert.deepEqual(files, [

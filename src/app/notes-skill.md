@@ -1,6 +1,6 @@
 ---
 name: dock-notes
-description: Save something to the person's notes or to-do list through the Notes page in Herdr (herdr-dock). Use it when they say "put that in my notes", "keep this in my notes", "add a to-do" or "add to my to-do list", or ask you to remember something for later.
+description: Save something to the person's own notes or their own to-do list through the Notes page in Herdr (herdr-dock). Use it only when they ask to save to their notes or their list: "put that in my notes", "keep this in my notes", "add a to-do to my list", "add to my to-do list". Not for your own task list or memory.
 ---
 <!-- herdr-dock: dock-notes -->
 
