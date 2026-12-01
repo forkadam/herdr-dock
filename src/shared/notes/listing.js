@@ -1,5 +1,7 @@
 // Listing the notes folder (pure, no host or Node imports): NODE_LIST is a script string run with `node -e`; its one
-// JSON line is turned into rows here. Paths arrive as argv, never inside the script text.
+// JSON line is turned into rows here. Paths arrive as argv, never inside the script text. Each file's `head` is only its
+// header block (a first line `---` to the closing `---`, at most 4096 code points), or "" with no header: the body is
+// never sent, so a folder of many notes stays well under Herdr's exec output cap.
 import { parseNote } from "./note.js";
 
 export const NODE_LIST = [
@@ -13,7 +15,9 @@ export const NODE_LIST = [
   "try{",
   "const st=fs.statSync(p);if(!st.isFile())continue;",
   "const fd=fs.openSync(p,'r');let head='';",
-  "try{const buf=Buffer.alloc(16384);const n=fs.readSync(fd,buf,0,buf.length,0);head=Array.from(buf.toString('utf8',0,n)).slice(0,4096).join('')}finally{fs.closeSync(fd)}",
+  "try{const buf=Buffer.alloc(16384);const n=fs.readSync(fd,buf,0,buf.length,0);",
+  "const m=/^---\\r?\\n(?:[\\s\\S]*?\\r?\\n)?---(?:\\r?\\n|$)/.exec(buf.toString('utf8',0,n).replace(/^\\uFEFF/,''));",
+  "head=m?Array.from(m[0]).slice(0,4096).join(''):''}finally{fs.closeSync(fd)}",
   "files.push({name:e.name,mtimeMs:st.mtimeMs,size:st.size,head});",
   "}catch{}",
   "}",

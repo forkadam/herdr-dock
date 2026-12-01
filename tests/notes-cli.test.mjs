@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, readdirSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, readdirSync, chmodSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,7 +100,7 @@ test("a read-only notes folder: exit 3 with the refused message", { skip: proces
   mkdirSync(dir);
   chmodSync(dir, 0o500);
   try {
-    for (const args of [["add", "Nope"], ["todo", "nope"]]) {
+    for (const args of [["add", "Nope"], ["todo", "nope"], ["add", "Stale cache fix"]]) {
       const r = run(args, s);
       assert.equal(r.status, 3, `${args[0]}: ${r.stderr}`);
       assert.match(r.stderr + r.stdout, /The write was refused \((EACCES|EPERM|EROFS)\)\. Ask the person to allow it, then run the same command again\./);
@@ -113,8 +113,8 @@ test("nodeIo.writeTextFile: wx for null, stale on mismatch, codes kept", async (
   const io = nodeIo({ appHome: dir, home: dir, platform: "linux" });
   const f = join(dir, "a.md");
   await io.writeTextFile(f, "one", null);
-  await assert.rejects(io.writeTextFile(f, "two", null), /stale/i);
-  await assert.rejects(io.writeTextFile(f, "two", "other"), /stale/i);
+  await assert.rejects(io.writeTextFile(f, "two", null), (e) => e.message === "stale");
+  await assert.rejects(io.writeTextFile(f, "two", "other"), (e) => e.message === "stale");
   await io.writeTextFile(f, "two", "one");
   assert.equal(await io.readTextFile(f), "two");
   assert.equal(await io.readTextFile(join(dir, "missing")), null);
@@ -135,4 +135,33 @@ test("run through a symlink it still runs main (no silent success)", { skip: pro
   const bogus = go(["bogus"]);
   assert.equal(bogus.status, 1);
   assert.match(bogus.stderr, /usage/i);
+});
+
+test("M1: nodeIo replaces a file by renaming a temp file over it, keeping the expected check and the mode", { skip: process.platform === "win32" }, async () => {
+  const dir = tmp();
+  const io = nodeIo({ appHome: dir, home: dir, platform: "linux" });
+  const f = join(dir, "To-do.md");
+  writeFileSync(f, "- [ ] a\n");
+  chmodSync(f, 0o640);
+  const before = statSync(f).ino;
+  await io.writeTextFile(f, "- [ ] a\n- [ ] b\n", "- [ ] a\n");
+  assert.equal(readFileSync(f, "utf8"), "- [ ] a\n- [ ] b\n");
+  assert.notEqual(statSync(f).ino, before); // a new file renamed into place: a reader never sees half of it
+  assert.equal(statSync(f).mode & 0o777, 0o640);
+  assert.deepEqual(readdirSync(dir), ["To-do.md"]); // no temp file left
+  await assert.rejects(io.writeTextFile(f, "x", "- [ ] a\n"), (e) => e.message === "stale");
+  assert.deepEqual(readdirSync(dir), ["To-do.md"]);
+});
+
+test("a read-only folder with a writable to-do file named Stale: exit 3, not a stale retry", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {
+  const s = setup();
+  writeFileSync(join(s.appHome, "herdr-dock", "notes.json"), JSON.stringify({ vault: s.vault, todoFile: "Quick Notes/Stale list.md" }));
+  const dir = join(s.vault, "Quick Notes");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "Stale list.md"), "- [ ] a\n");
+  chmodSync(dir, 0o500);
+  try {
+    const r = run(["todo", "b"], s);
+    assert.equal(r.status, 3, r.stderr);
+  } finally { chmodSync(dir, 0o700); }
 });

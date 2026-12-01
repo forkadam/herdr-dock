@@ -112,6 +112,7 @@ function resolveNotes(settings, home2) {
   for (const key of ["notesFolder", "todoFile"]) {
     if (!insideVault(settings[key] ?? "")) return { ok: false, problem: `${key} must be inside the vault` };
   }
+  if (/[\\/]|\.\./.test(String(settings.noteName ?? ""))) return { ok: false, problem: "New note name can't contain folders" };
   const vault = expandHome(vaultRaw, home2);
   const join2 = (rel) => {
     const r = slashPath(rel).replace(/^\.?\/+/, "");
@@ -202,7 +203,9 @@ var NODE_LIST = [
   "try{",
   "const st=fs.statSync(p);if(!st.isFile())continue;",
   "const fd=fs.openSync(p,'r');let head='';",
-  "try{const buf=Buffer.alloc(16384);const n=fs.readSync(fd,buf,0,buf.length,0);head=Array.from(buf.toString('utf8',0,n)).slice(0,4096).join('')}finally{fs.closeSync(fd)}",
+  "try{const buf=Buffer.alloc(16384);const n=fs.readSync(fd,buf,0,buf.length,0);",
+  "const m=/^---\\r?\\n(?:[\\s\\S]*?\\r?\\n)?---(?:\\r?\\n|$)/.exec(buf.toString('utf8',0,n).replace(/^\\uFEFF/,''));",
+  "head=m?Array.from(m[0]).slice(0,4096).join(''):''}finally{fs.closeSync(fd)}",
   "files.push({name:e.name,mtimeMs:st.mtimeMs,size:st.size,head});",
   "}catch{}",
   "}",
@@ -275,10 +278,18 @@ var NODE_TRASH = [
   "fs.renameSync(src,to);out({ok:true,to});",
   "}catch(e){out({ok:false,error:String(e&&e.message||e)})}"
 ].join("");
-var isStale = (e) => /stale/i.test(String(e?.message ?? e));
 var msg = (e) => String(e?.message ?? e);
 var join = (dir, name) => dir.replace(/\/+$/, "") + "/" + name;
 var parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
+function isStale(e, path) {
+  let text = msg(e);
+  const p = String(path ?? "");
+  for (const x of [p, parentOf(p)]) {
+    if (x === "") continue;
+    text = text.split(x).join("").split(x.replace(/\//g, "\\")).join("");
+  }
+  return /stale/i.test(text);
+}
 async function ensureFolder(io, dir) {
   try {
     const r = await io.exec("node", ["-e", NODE_MKDIR, dir]);
@@ -310,7 +321,7 @@ async function writeWithFolder(io, path, text, expected, makeDir) {
   try {
     await io.writeTextFile(path, text, expected);
   } catch (e) {
-    if (isStale(e)) throw e;
+    if (isStale(e, path)) throw e;
     const err = await ensureFolder(io, makeDir);
     if (err) throw new Error(`couldn't create ${makeDir}: ${err}`);
     await io.writeTextFile(path, text, expected);
@@ -332,7 +343,7 @@ async function saveNotesSettings(io, settings, expectedText) {
     await writeWithFolder(io, paths.settingsPath, text, expectedText ?? null, paths.dir);
     return { ok: true, text };
   } catch (e) {
-    if (isStale(e)) return { ok: false, stale: true, error: "notes.json changed on disk meanwhile; reopen Settings and save again" };
+    if (isStale(e, paths.settingsPath)) return { ok: false, stale: true, error: "notes.json changed on disk meanwhile; reopen Settings and save again" };
     return { ok: false, error: `couldn't save: ${msg(e)}` };
   }
 }
@@ -352,7 +363,7 @@ async function createNote(io, { notesDir, pattern, title, body, source, repo, br
       await io.writeTextFile(path, text, null);
       return { ok: true, path, name: candidate };
     } catch (e) {
-      if (isStale(e)) {
+      if (isStale(e, path)) {
         attempt++;
         continue;
       }
@@ -369,7 +380,7 @@ async function saveNote(io, path, text, expected) {
     await io.writeTextFile(path, text, expected);
     return { ok: true };
   } catch (e) {
-    if (!isStale(e)) return { ok: false, error: `couldn't save the note: ${msg(e)}` };
+    if (!isStale(e, path)) return { ok: false, error: `couldn't save the note: ${msg(e)}` };
     const diskText = await io.readTextFile(path).catch(() => null);
     return { ok: false, stale: true, diskText };
   }
@@ -389,7 +400,7 @@ async function updateTodoFile(io, todoPath, change) {
       await io.writeTextFile(todoPath, next, raw);
       return { ok: true, text: next };
     } catch (e) {
-      if (!isStale(e)) return { ok: false, error: `couldn't save the to-do file: ${msg(e)}` };
+      if (!isStale(e, todoPath)) return { ok: false, error: `couldn't save the to-do file: ${msg(e)}` };
       lastError = "The to-do file kept changing; try again";
     }
   }

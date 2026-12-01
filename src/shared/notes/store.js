@@ -1,7 +1,7 @@
 // The Notes page's and the agent command's store, with the file calls handed in (no host or Node imports):
 // io = { appHome, home, platform, readTextFile, writeTextFile(path, text, expected), exec }. writeTextFile replaces a
-// file only if it still holds `expected` (null: it must not exist yet), rejecting with /stale/i otherwise, and may not
-// create folders, so folders are made and notes moved with node (`node -e SCRIPT args…`, one JSON line out).
+// file only if it still holds `expected` (null: it must not exist yet), rejecting with /stale/i otherwise (see isStale),
+// and may not create folders, so folders are made and notes moved with node (`node -e SCRIPT args…`, one JSON line out).
 import { formatNotesSettings, notesPaths, parseNotesSettings, resolveNotes } from "./settings.js";
 import { NODE_LIST, parseListing } from "./listing.js";
 import { nextName, noteFileName, noteText, stamp } from "./note.js";
@@ -23,10 +23,21 @@ export const NODE_TRASH = [
   "}catch(e){out({ok:false,error:String(e&&e.message||e)})}",
 ].join("");
 
-const isStale = (e) => /stale/i.test(String(e?.message ?? e));
 const msg = (e) => String(e?.message ?? e);
 const join = (dir, name) => dir.replace(/\/+$/, "") + "/" + name;
 const parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
+
+// Whether a failed write of `path` was refused as stale. The file's path and its folder's (slash and backslash forms)
+// are taken out of the message first, so a note or folder named "Stale …" isn't mistaken for one.
+function isStale(e, path) {
+  let text = msg(e);
+  const p = String(path ?? "");
+  for (const x of [p, parentOf(p)]) {
+    if (x === "") continue;
+    text = text.split(x).join("").split(x.replace(/\//g, "\\")).join("");
+  }
+  return /stale/i.test(text);
+}
 
 // -> error text, or null when the folder exists now
 export async function ensureFolder(io, dir) {
@@ -64,7 +75,7 @@ async function writeWithFolder(io, path, text, expected, makeDir) {
   try {
     await io.writeTextFile(path, text, expected);
   } catch (e) {
-    if (isStale(e)) throw e;
+    if (isStale(e, path)) throw e;
     const err = await ensureFolder(io, makeDir);
     if (err) throw new Error(`couldn't create ${makeDir}: ${err}`);
     await io.writeTextFile(path, text, expected);
@@ -89,7 +100,7 @@ export async function saveNotesSettings(io, settings, expectedText) {
     await writeWithFolder(io, paths.settingsPath, text, expectedText ?? null, paths.dir);
     return { ok: true, text };
   } catch (e) {
-    if (isStale(e)) return { ok: false, stale: true, error: "notes.json changed on disk meanwhile; reopen Settings and save again" };
+    if (isStale(e, paths.settingsPath)) return { ok: false, stale: true, error: "notes.json changed on disk meanwhile; reopen Settings and save again" };
     return { ok: false, error: `couldn't save: ${msg(e)}` };
   }
 }
@@ -112,7 +123,7 @@ export async function createNote(io, { notesDir, pattern, title, body, source, r
       await io.writeTextFile(path, text, null);
       return { ok: true, path, name: candidate };
     } catch (e) {
-      if (isStale(e)) { attempt++; continue; }
+      if (isStale(e, path)) { attempt++; continue; }
       if (madeFolder) return { ok: false, error: `couldn't save the note: ${msg(e)}` };
       madeFolder = true;
       const err = await ensureFolder(io, notesDir);
@@ -127,7 +138,7 @@ export async function saveNote(io, path, text, expected) {
     await io.writeTextFile(path, text, expected);
     return { ok: true };
   } catch (e) {
-    if (!isStale(e)) return { ok: false, error: `couldn't save the note: ${msg(e)}` };
+    if (!isStale(e, path)) return { ok: false, error: `couldn't save the note: ${msg(e)}` };
     const diskText = await io.readTextFile(path).catch(() => null);
     return { ok: false, stale: true, diskText };
   }
@@ -151,7 +162,7 @@ export async function updateTodoFile(io, todoPath, change) {
       await io.writeTextFile(todoPath, next, raw);
       return { ok: true, text: next };
     } catch (e) {
-      if (!isStale(e)) return { ok: false, error: `couldn't save the to-do file: ${msg(e)}` };
+      if (!isStale(e, todoPath)) return { ok: false, error: `couldn't save the to-do file: ${msg(e)}` };
       lastError = "The to-do file kept changing; try again";
     }
   }

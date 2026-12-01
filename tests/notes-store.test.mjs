@@ -81,7 +81,7 @@ test("NODE_LIST on a real folder with spaces and non-ASCII", () => {
   assert.equal(out.ok, true);
   assert.equal(out.files.length, 1);
   assert.equal(out.files[0].name, "筆記.md");
-  assert.equal(Array.from(out.files[0].head).length, 4096);
+  assert.equal(out.files[0].head, "---\ncreated: 2026-12-01T10:00\n---\n");
   assert.ok(out.files[0].size > 15000);
   const missing = JSON.parse(execFileSync("node", ["-e", NODE_LIST, join(root, "nope")], { encoding: "utf8" }));
   assert.deepEqual(missing, { ok: false, missing: true });
@@ -239,4 +239,46 @@ test("whenText", () => {
   assert.equal(whenText(new Date(2026, 10, 30, 9, 10).getTime(), new Date(2026, 11, 1, 18)), "yesterday 09:10");
   assert.equal(whenText(new Date(2026, 10, 29, 9, 10).getTime(), new Date(2026, 11, 1, 18)), "Nov 29");
   assert.equal(whenText(new Date(2025, 10, 29, 9, 10).getTime(), new Date(2026, 11, 1, 18)), "Nov 29, 2025");
+});
+
+// I2: "stale" in a file or folder name is not a stale write.
+test("a refused write on a path containing \"Stale\" is not treated as stale", async () => {
+  const refusing = (message) => {
+    const io = fakeIo();
+    io.writeTextFile = async (p, text, expected) => { io.writes.push({ p, text, expected }); throw new Error(message(p)); };
+    return io;
+  };
+  const dir = "/v/Stale notes/Q";
+  const c = await createNote(refusing((p) => `EACCES: permission denied, open '${p}'`), { notesDir: dir, pattern: "{title}", title: "Stale cache fix", body: "", source: "agent", now });
+  assert.equal(c.ok, false);
+  assert.match(c.error, /EACCES/);
+  const win = await createNote(refusing((p) => `EPERM: operation not permitted, open '${p.replaceAll("/", "\\")}'`), { notesDir: "C:/v/Stale", pattern: "{title}", title: "Stale", body: "", source: "agent", now });
+  assert.match(win.error, /EPERM/);
+  const folder = await saveNote(refusing((p) => `EROFS: read-only file system, open '${p.slice(0, p.lastIndexOf("/"))}'`), `${dir}/Stale.md`, "x", "a");
+  assert.deepEqual([folder.ok, folder.stale], [false, undefined]);
+  assert.match(folder.error, /EROFS/);
+  const todo = await updateTodoFile(refusing((p) => `EACCES: permission denied, open '${p}'`), "/v/Stale/To-do.md", (t) => t + "x");
+  assert.match(todo.error, /EACCES/);
+  // a real stale answer is still stale, whatever the path
+  const stale = await saveNote(refusing(() => "stale"), `${dir}/Stale.md`, "x", "a");
+  assert.equal(stale.stale, true);
+});
+
+// I3: the listing carries each note's header only, never its body.
+test("NODE_LIST head is the header block only; a long body leaves it short and parseListing reads the same", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "notes-head-"));
+  const header = "---\ncreated: 2026-12-01T10:00\nsource: agent\nrepo: r\n---\n";
+  writeFileSync(join(dir, "long.md"), header + "\n" + "字".repeat(20000));
+  writeFileSync(join(dir, "crlf.md"), "\uFEFF---\r\nsource: me\r\n---\r\nbody\r\n");
+  writeFileSync(join(dir, "plain.md"), "no header here\n---\nnot one\n---\n");
+  const out = JSON.parse(execFileSync("node", ["-e", NODE_LIST, dir], { encoding: "utf8" }));
+  const heads = Object.fromEntries(out.files.map((f) => [f.name, f.head]));
+  assert.equal(heads["long.md"], header);
+  assert.equal(heads["crlf.md"], "---\r\nsource: me\r\n---\r\n");
+  assert.equal(heads["plain.md"], "");
+  const l = await listNotes(fakeIo({}, { exec: realExec }), dir, "To-do.md");
+  const byName = Object.fromEntries(l.notes.map((n) => [n.name, n]));
+  assert.deepEqual([byName["long.md"].source, byName["long.md"].repo, byName["long.md"].createdMs], ["agent", "r", new Date(2026, 11, 1, 10, 0).getTime()]);
+  assert.equal(byName["crlf.md"].source, "me");
+  assert.equal(byName["plain.md"].source, null);
 });

@@ -53,3 +53,9 @@ test("~ and spaces resolve", () =>
   assert.deepEqual(resolveNotes({ ...NOTES_DEFAULTS, vault: "~/My Vault" }, "/h"),
     { ok: true, vault: "/h/My Vault", notesDir: "/h/My Vault/Quick Notes", todoPath: "/h/My Vault/Quick Notes/To-do.md", todoName: "To-do.md" }));
 test("a lone ~ is the home folder", () => assert.equal(resolveNotes({ ...NOTES_DEFAULTS, vault: "~" }, "/h").vault, "/h"));
+test("M4: a new note name with a folder in it is a problem", () => {
+  for (const noteName of ["sub/{title}.md", "sub\\{title}.md", "../{title}.md", "..", "{title}..md"]) {
+    assert.deepEqual(resolveNotes({ ...NOTES_DEFAULTS, vault: "/v", noteName }, "/h"), { ok: false, problem: "New note name can't contain folders" }, noteName);
+  }
+  assert.equal(resolveNotes({ ...NOTES_DEFAULTS, vault: "/v", noteName: "{date} {title}.md" }, "/h").ok, true);
+});

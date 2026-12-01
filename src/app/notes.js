@@ -3,9 +3,9 @@
 //   notes todo "<text>"   adds a line to the to-do file, tagged #agent
 //   notes where           prints the notes folder and the to-do file
 // Bundled into mods/dock-notes/notes.mjs. Exit codes: 0 ok, 1 usage, 2 Notes isn't set up, 3 the write was refused.
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { slashPath } from "../shared/path.js";
@@ -23,7 +23,9 @@ const parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
 
 const PLATFORMS = { darwin: "macos", win32: "windows" };
 
-// The io the store works through, backed by node's fs. Exported for tests.
+// The io the store works through, backed by node's fs. Exported for tests. Its own stale refusals throw exactly
+// "stale". A replace is written to a temp file in the same folder and renamed over the file, so a reader (the page,
+// Obsidian) never sees half of it.
 export function nodeIo({ appHome, home, platform }) {
   return {
     appHome, home, platform,
@@ -36,15 +38,24 @@ export function nodeIo({ appHome, home, platform }) {
     async writeTextFile(path, text, expected) {
       if (expected === null) {
         try { writeFileSync(path, text, { flag: "wx" }); } catch (e) {
-          if (e.code === "EEXIST") throw new Error("stale: the file already exists");
+          if (e.code === "EEXIST") throw new Error("stale");
           throw e;
         }
         return;
       }
       let current = null;
       try { current = readFileSync(path, "utf8"); } catch (e) { if (e.code !== "ENOENT") throw e; }
-      if (current !== expected) throw new Error("stale: the file changed");
-      writeFileSync(path, text);
+      if (current !== expected) throw new Error("stale");
+      const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${Date.now()}.tmp`);
+      try {
+        writeFileSync(tmp, text, { flag: "wx" });
+        try { chmodSync(tmp, statSync(path).mode & 0o7777); } catch { /* keep the default mode */ }
+        renameSync(tmp, path);
+      } catch (e) {
+        try { unlinkSync(tmp); } catch { /* never made, or already renamed */ }
+        if (typeof e?.message === "string") e.message = e.message.split(tmp).join(path); // the file's path, as the store expects
+        throw e;
+      }
     },
     async exec(cmd, args) {
       const r = spawnSync(cmd === "node" ? process.execPath : cmd, args, { encoding: "utf8", windowsHide: true });

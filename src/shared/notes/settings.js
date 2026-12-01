@@ -55,6 +55,7 @@ export function resolveNotes(settings, home) {
   for (const key of ["notesFolder", "todoFile"]) {
     if (!insideVault(settings[key] ?? "")) return { ok: false, problem: `${key} must be inside the vault` };
   }
+  if (/[\\/]|\.\./.test(String(settings.noteName ?? ""))) return { ok: false, problem: "New note name can't contain folders" };
   const vault = expandHome(vaultRaw, home);
   const join = (rel) => {
     const r = slashPath(rel).replace(/^\.?\/+/, "");

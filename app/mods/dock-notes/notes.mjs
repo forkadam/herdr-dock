@@ -1,7 +1,7 @@
 // src/app/notes.js
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, join as join2, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -63,13 +63,14 @@ function resolveNotes(settings, home) {
   for (const key of ["notesFolder", "todoFile"]) {
     if (!insideVault(settings[key] ?? "")) return { ok: false, problem: `${key} must be inside the vault` };
   }
+  if (/[\\/]|\.\./.test(String(settings.noteName ?? ""))) return { ok: false, problem: "New note name can't contain folders" };
   const vault = expandHome(vaultRaw, home);
-  const join2 = (rel) => {
+  const join3 = (rel) => {
     const r = slashPath(rel).replace(/^\.?\/+/, "");
     return r === "" || r === "/" ? vault : vault.replace(/\/$/, "") + "/" + r;
   };
-  const todoPath = join2(settings.todoFile);
-  return { ok: true, vault, notesDir: join2(settings.notesFolder), todoPath, todoName: todoPath.split("/").pop() };
+  const todoPath = join3(settings.todoFile);
+  return { ok: true, vault, notesDir: join3(settings.notesFolder), todoPath, todoName: todoPath.split("/").pop() };
 }
 
 // src/shared/notes/todo.js
@@ -127,7 +128,9 @@ var NODE_LIST = [
   "try{",
   "const st=fs.statSync(p);if(!st.isFile())continue;",
   "const fd=fs.openSync(p,'r');let head='';",
-  "try{const buf=Buffer.alloc(16384);const n=fs.readSync(fd,buf,0,buf.length,0);head=Array.from(buf.toString('utf8',0,n)).slice(0,4096).join('')}finally{fs.closeSync(fd)}",
+  "try{const buf=Buffer.alloc(16384);const n=fs.readSync(fd,buf,0,buf.length,0);",
+  "const m=/^---\\r?\\n(?:[\\s\\S]*?\\r?\\n)?---(?:\\r?\\n|$)/.exec(buf.toString('utf8',0,n).replace(/^\\uFEFF/,''));",
+  "head=m?Array.from(m[0]).slice(0,4096).join(''):''}finally{fs.closeSync(fd)}",
   "files.push({name:e.name,mtimeMs:st.mtimeMs,size:st.size,head});",
   "}catch{}",
   "}",
@@ -154,9 +157,18 @@ var NODE_TRASH = [
   "fs.renameSync(src,to);out({ok:true,to});",
   "}catch(e){out({ok:false,error:String(e&&e.message||e)})}"
 ].join("");
-var isStale = (e) => /stale/i.test(String(e?.message ?? e));
 var msg = (e) => String(e?.message ?? e);
 var join = (dir, name) => dir.replace(/\/+$/, "") + "/" + name;
+var parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
+function isStale(e, path) {
+  let text = msg(e);
+  const p = String(path ?? "");
+  for (const x of [p, parentOf(p)]) {
+    if (x === "") continue;
+    text = text.split(x).join("").split(x.replace(/\//g, "\\")).join("");
+  }
+  return /stale/i.test(text);
+}
 async function ensureFolder(io, dir) {
   try {
     const r = await io.exec("node", ["-e", NODE_MKDIR, dir]);
@@ -185,7 +197,7 @@ async function createNote(io, { notesDir, pattern, title, body, source, repo, br
       await io.writeTextFile(path, text, null);
       return { ok: true, path, name: candidate };
     } catch (e) {
-      if (isStale(e)) {
+      if (isStale(e, path)) {
         attempt++;
         continue;
       }
@@ -208,7 +220,7 @@ async function updateTodoFile(io, todoPath, change) {
       await io.writeTextFile(todoPath, next, raw);
       return { ok: true, text: next };
     } catch (e) {
-      if (!isStale(e)) return { ok: false, error: `couldn't save the to-do file: ${msg(e)}` };
+      if (!isStale(e, todoPath)) return { ok: false, error: `couldn't save the to-do file: ${msg(e)}` };
       lastError = "The to-do file kept changing; try again";
     }
   }
@@ -222,7 +234,7 @@ var USAGE = `usage:
   notes where           show the notes folder and the to-do file`;
 var NOT_SET_UP = "Notes isn't set up: open the Notes page \u2192 Settings";
 var REFUSED = /\b(EACCES|EPERM|EROFS)\b/;
-var parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
+var parentOf2 = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
 var PLATFORMS = { darwin: "macos", win32: "windows" };
 function nodeIo({ appHome, home, platform }) {
   return {
@@ -242,7 +254,7 @@ function nodeIo({ appHome, home, platform }) {
         try {
           writeFileSync(path, text, { flag: "wx" });
         } catch (e) {
-          if (e.code === "EEXIST") throw new Error("stale: the file already exists");
+          if (e.code === "EEXIST") throw new Error("stale");
           throw e;
         }
         return;
@@ -253,8 +265,23 @@ function nodeIo({ appHome, home, platform }) {
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
       }
-      if (current !== expected) throw new Error("stale: the file changed");
-      writeFileSync(path, text);
+      if (current !== expected) throw new Error("stale");
+      const tmp = join2(dirname(path), `.${basename(path)}.${process.pid}.${Date.now()}.tmp`);
+      try {
+        writeFileSync(tmp, text, { flag: "wx" });
+        try {
+          chmodSync(tmp, statSync(path).mode & 4095);
+        } catch {
+        }
+        renameSync(tmp, path);
+      } catch (e) {
+        try {
+          unlinkSync(tmp);
+        } catch {
+        }
+        if (typeof e?.message === "string") e.message = e.message.split(tmp).join(path);
+        throw e;
+      }
     },
     async exec(cmd, args) {
       const r = spawnSync(cmd === "node" ? process.execPath : cmd, args, { encoding: "utf8", windowsHide: true });
@@ -332,7 +359,7 @@ async function main(argv, env = process.env, { out, err, cwd = process.cwd(), st
     out(res2.path);
     return 0;
   }
-  const folderErr = await ensureFolder(io, parentOf(r.todoPath));
+  const folderErr = await ensureFolder(io, parentOf2(r.todoPath));
   if (folderErr) return failed(folderErr);
   const res = await updateTodoFile(io, r.todoPath, (text) => addTodo(text, arg, { agent: true }));
   if (!res.ok) return failed(res.error);
