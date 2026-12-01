@@ -179,6 +179,8 @@ time, for the whole window (not per space or tab), so a page is never open twice
   (`dock.page.active`), never in the config.
 - **Overview** (`dock-overview`) is the first page: every agent in every space, grouped by status (needs you
   first), as cards; click one to go to it. Its Pages badge counts the agents that need you.
+- **Notes** (`dock-notes`) keeps quick notes and a to-do list as Markdown files in a folder you pick, for you and
+  your agents. Its Pages badge is the number of open to-dos. See [Notes page](#notes-page).
 - A page mod gets `props().dockRegion === "pages"`. It may show a badge in the Pages bar by setting the shared key
   `dock.page.badge.<its mod id>` (a number, a short string, or `{ "count": 3, "tone": "bad" | "warn" | "info" }`), and can call `showTerminal()` (`src/mods/_page.js`)
   to hand the work area back.
@@ -460,6 +462,87 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
 - **Developing without Jira**: `npm run mock:jira` starts a mock Jira at `http://127.0.0.1:8089` (token
   `mock-token`) with 40 issues, a workflow and favourite filters; changes are kept in memory. `--slow <ms>`,
   `--status 500` and `--token <other>` rehearse failures.
+
+## Notes page
+
+`dock-notes` is a dock page for things you want to pick up later: quick notes and a to-do list, kept as plain
+Markdown files in a folder you choose, normally inside an Obsidian vault. You write them in the page; an agent writes
+them when you say "put that in my notes" or "add a to-do: ...". Obsidian is optional: any folder works.
+
+- **Add it** on a PC in the Dock layout dialog (Pages section), like Overview. It isn't in the shared config.
+- **Three tabs**: **Notes**, **To-do** (each with a count) and **Settings**. With no folder chosen yet, Settings
+  opens as "Set up Notes".
+- **Settings** (one **Save** and one **Cancel**):
+  - **Vault**: the vaults Obsidian knows on this PC (the one open in Obsidian is marked), or **Choose folder...**
+    for any folder. With no Obsidian installed the list is simply absent.
+  - **Notes folder** (default `Quick Notes`) and **To-do file** (default `Quick Notes/To-do.md`), both inside the
+    vault; a missing notes folder is made on Save.
+  - **New note name** (default `{date} {title}.md`): `{date}` is `YYYY-MM-DD`, `{title}` is what you typed, with
+    characters a file name can't hold removed. A name that already exists gets ` 2`, ` 3`...
+  - **Agents**: whether the skill is installed, with **Set up** and **Remove** (see Agents below).
+  - **Open notes.json** opens the settings file.
+  - **Where it lives**: `<app home>/herdr-dock/notes.json`, per PC. It is never in `config/dock.json`. Keys the
+    page doesn't know are kept on save, and editing the file by hand works: the page reads it again when it changes.
+- **Notes tab**: the notes on the left, newest first, each with its title, when, and a tag (`me`, or
+  `agent · <repo>`); the open note on the right.
+  - **Capture**: type a title in the box at the top of the list and press Enter. The note is created and opens in
+    the editor.
+  - **Autosave**: about a second after you stop typing, and when you switch notes, tabs or pages. There is no Save
+    button; **Saving...** shows while it writes.
+  - **Edit / Preview**: Edit is a Markdown editor; Preview renders it, with the header shown as one dim line.
+  - **Changed in another app**: if the file changes on disk while you have unsaved typing, a bar keeps your text
+    and offers **Use theirs** (load the file) or **Keep mine** (write yours over it). With no unsaved typing the
+    note reloads silently. If the file was deleted or moved, the bar offers **Discard** or **Keep mine (save it
+    again)**.
+  - **Delete** asks once ("Move to the vault's .trash?"), then moves the note to `<vault>/.trash`, where Obsidian
+    shows it in its own trash.
+  - **Open in Obsidian** opens the note in Obsidian; it is hidden when no Obsidian vault list was found.
+  - **1 MiB or more**: a note that big is read-only here ("Too large to edit here; Open in Obsidian") and is never
+    written by the page.
+  - **Folder not found**: if the notes folder doesn't exist, the list says so and a **Settings** button goes to it.
+  - What counts as a note: every `.md` file directly in the notes folder (not in subfolders), except the to-do file.
+    A note with no header still shows, with no tag.
+- **To-do tab**: one Markdown file of task lines.
+  - **Add**: type in the box and press Enter. **Click a row** to tick or untick it.
+  - Open items come first, in file order; done items follow, dimmed, until **Clear done** removes them from the
+    file. Items an agent added show an **agent** tag (`#agent` at the end of the line, hidden from the text).
+  - The page reads only the lines that look like `- [ ] ...` or `- [x] ...` and leaves every other line alone. If
+    the file changed under a tick, add or Clear done, the page reads it again and applies the same change to the
+    line with the same text.
+  - The **Pages badge** is the number of open to-dos.
+- **The note file**: `<notes folder>/2026-12-01 Short title.md`, with a header and then the body:
+
+  ```markdown
+  ---
+  type: quick-note
+  created: 2026-12-01T14:02
+  source: agent
+  repo: my-project
+  branch: main
+  tags: [quick-note]
+  related_notes: []
+  ---
+  ```
+
+  `source` is `me` or `agent`; `repo` and `branch` are only on agent notes, from the agent's working folder, and are
+  left out outside a git repository. The title is the file name. `type` and `tags` let Obsidian search find every
+  quick note; `related_notes` holds `[[wikilinks]]`.
+- **Agents**: Settings → Agents → **Set up** writes a `dock-notes` skill for each of Claude Code, Codex and
+  Antigravity found on the PC. It changes none of those tools' settings or allow rules. **Remove** deletes the
+  skill only where it is ours. A deploy refreshes a skill that is already installed and never adds or removes one.
+  The skill names a command, not the folder, so changing the folder in Settings needs no reinstall.
+  - **The command**, `node "<app home>/mods/dock-notes/notes.mjs"`:
+    - `add "<title>"` writes a new note, with the body on stdin, and prints its path. Always give it a body: a
+      heredoc, a pipe, or `</dev/null` for none. Without one it waits for input.
+    - `todo "<text>"` appends one `- [ ] <text> #agent` line to the to-do file. It only appends, so a box you just
+      ticked is never overwritten.
+    - `where` prints the notes folder and the to-do file.
+  - **Exit codes**: `0` done, `1` wrong usage or another failure (the message says which), `2` Notes isn't set up
+    (open the page, Settings), `3` the write was refused.
+  - **A sandbox refusal** (the vault is outside the agent's working folder) exits `3`; the skill tells the agent to
+    ask you to approve the command and run it again.
+- **Live updates**: the page watches the notes folder, so a note or to-do written by an agent, or by Obsidian,
+  appears without a refresh.
 
 ## Render
 
