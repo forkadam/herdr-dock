@@ -89,6 +89,12 @@ export async function buildAll(distDir = join(ROOT, "dist")) {
         entryPoints: [join(ROOT, "src/app/notes.js")], outfile: join(dest, "notes.mjs"),
         bundle: true, platform: "node", format: "esm", logLevel: "warning", absWorkingDir: ROOT,
       });
+      // The setup that installs the dock-notes skill (node herdr-notes-setup.mjs [--remove]), and the skill it fills in.
+      await build({
+        entryPoints: [join(ROOT, "src/app/notes-setup.js")], outfile: join(dest, "herdr-notes-setup.mjs"),
+        bundle: true, platform: "node", format: "esm", logLevel: "warning", absWorkingDir: ROOT,
+      });
+      copyFileSync(join(ROOT, "src/app/notes-skill.md"), join(dest, "notes-skill.md"));
     }
     if (name === "dock-quotas") {
       // The status-line writer Claude Code runs, and the setup that puts it in ~/.claude/settings.json (one file,

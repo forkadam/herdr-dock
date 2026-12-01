@@ -7,6 +7,7 @@ import { LOCAL_REL, mergeWithLocal, migrationPlan, missingMods, parseConfig, par
 import { buildLayout } from "../src/shared/layout.js";
 import { rightStateFromShared } from "../src/shared/panel.js";
 import { slashPath } from "../src/shared/path.js";
+import { NOTES_SKILL_DIR, NOTES_SKILL_MARK, notesSkillText } from "../src/shared/notes/skill.js";
 import { BINDINGS, mergeKeys, SECTION } from "./keys.mjs";
 import { resolveAppHome } from "./app-home.mjs";
 import { setupStatusline } from "../src/app/statusline-setup.js";
@@ -15,7 +16,7 @@ import { AGY_MARK } from "../src/shared/statusline.js";
 import { browserOf } from "../src/shared/browser/config.js";
 import { BROWSER_REL, binRel } from "../src/shared/browser/session.js";
 import { endResult, startResult } from "../src/shared/browser/setup-result.js";
-import { MISSING_CHROME, ensureChrome, installAgentBrowser, installSkills, removeBrowser, removeSkills, skillTargets, skillText, writeSetupResult } from "../src/app/browser-install.js";
+import { MISSING_CHROME, ensureChrome, installAgentBrowser, installSkills, refreshSkills, removeBrowser, removeSkills, skillTargets, skillText, writeSetupResult } from "../src/app/browser-install.js";
 
 const args = process.argv.slice(2);
 const dry = args.includes("--dry-run");
@@ -225,6 +226,18 @@ try {
   console.error(`browser setup failed (run node mods/dock-browser/herdr-browser-setup.mjs to retry): ${e.message}`);
   process.exitCode = 1;
   endBrowser("failed", String(e.message).split("\n")[0]);
+}
+
+// The dock-notes skill: refreshed only where one is already installed (the Notes page's Install button puts it
+// in; deploy never adds it to a new tool).
+if (noSkills) console.log("--no-skills: not refreshing the dock-notes skill");
+else {
+  try {
+    const template = readFileSync(join(ROOT, "src/app/notes-skill.md"), "utf8");
+    refreshSkills({ targets: skillTargetList, text: notesSkillText(template, join(appHome, "mods/dock-notes/notes.mjs")), dir: NOTES_SKILL_DIR, mark: NOTES_SKILL_MARK, dry, say });
+  } catch (e) {
+    console.error(`dock-notes skill refresh failed: ${e.message}`);
+  }
 }
 
 if (!hasKeys) {

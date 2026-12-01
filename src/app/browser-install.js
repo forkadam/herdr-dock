@@ -110,15 +110,15 @@ export function skillTargets({ home = homedir(), env = process.env } = {}) {
   ];
 }
 
-// Writes <dir>/dock-browser/SKILL.md where the tool's folder exists. -> { written: [names] }
-export function installSkills({ targets, text, dry = false, say = console.log }) {
+// Writes <tool skills>/<dir>/SKILL.md (dir defaults to dock-browser) where the tool's folder exists. -> { written: [names] }
+export function installSkills({ targets, text, dir = SKILL_DIR, dry = false, say = console.log }) {
   const written = [];
   for (const t of targets) {
     if (!existsSync(t.needs)) {
       say(t.name === "Antigravity" ? `skill: Antigravity has no skills folder (${slashPath(t.dir)}); skipped` : `skill: no ${slashPath(t.needs)}; ${t.name} skipped`);
       continue;
     }
-    const file = join(t.dir, SKILL_DIR, "SKILL.md");
+    const file = join(t.dir, dir, "SKILL.md");
     say(`${dry ? "would write" : "wrote"} skill for ${t.name}: ${slashPath(file)}`);
     if (!dry) {
       mkdirSync(dirname(file), { recursive: true });
@@ -129,19 +129,35 @@ export function installSkills({ targets, text, dry = false, say = console.log })
   return { written };
 }
 
-// Deletes <dir>/dock-browser only when its SKILL.md is ours (starts with the marker line). -> { removed: [names] }
-export function removeSkills({ targets, dry = false, say = console.log }) {
+// Deletes <tool skills>/<dir> (default dock-browser) only when its SKILL.md is ours (the marker among its first lines).
+// -> { removed: [names] }
+export function removeSkills({ targets, dir: name = SKILL_DIR, mark = SKILL_MARK, dry = false, say = console.log }) {
   const removed = [];
   for (const t of targets) {
-    const dir = join(t.dir, SKILL_DIR);
+    const dir = join(t.dir, name);
     const text = readOrNull(join(dir, "SKILL.md"));
     if (text == null) continue;
-    if (!text.split(/\r?\n/).some((l, i) => i < 8 && l.trim() === SKILL_MARK)) { say(`skill: ${slashPath(dir)} is not herdr-dock's; left alone`); continue; }
+    if (!text.split(/\r?\n/).some((l, i) => i < 8 && l.trim() === mark)) { say(`skill: ${slashPath(dir)} is not herdr-dock's; left alone`); continue; }
     say(`${dry ? "would remove" : "removed"} skill for ${t.name}: ${slashPath(dir)}`);
     if (!dry) rmSync(dir, { recursive: true, force: true });
     removed.push(t.name);
   }
   return { removed };
+}
+
+// Rewrites <tool skills>/<dir>/SKILL.md only where one already exists and is ours (the marker among its first lines):
+// a deploy keeps an installed skill current without installing it anywhere new. -> { written: [names] }
+export function refreshSkills({ targets, text, dir = SKILL_DIR, mark = SKILL_MARK, dry = false, say = console.log }) {
+  const written = [];
+  for (const t of targets) {
+    const file = join(t.dir, dir, "SKILL.md");
+    const current = readOrNull(file);
+    if (current == null || !current.split(/\r?\n/).some((l, i) => i < 8 && l.trim() === mark)) continue;
+    say(`${dry ? "would refresh" : "refreshed"} skill for ${t.name}: ${slashPath(file)}`);
+    if (!dry) writeFileSync(file, text);
+    written.push(t.name);
+  }
+  return { written };
 }
 
 // The template with {{BROWSE}} replaced by the command that runs browse.mjs (a slash path).
