@@ -1,7 +1,7 @@
 // src/mods/dock-notes/main.js
-import { View, div as div4 } from "gpui-kit";
-import { h_flex as h_flex4, v_flex as v_flex3, InputState } from "gpui-base";
-import { appHome, checking, exec, home, pickFolder, readTextFile, theme, window, writeTextFile } from "herdr";
+import { View, div as div5 } from "gpui-kit";
+import { h_flex as h_flex5, v_flex as v_flex4, InputState } from "gpui-base";
+import { appHome, checking, exec, home, pickFolder, readTextFile, setShared as setShared2, theme, watchFolder, window, writeTextFile } from "herdr";
 
 // src/shared/path.js
 function slashPath(p) {
@@ -378,6 +378,75 @@ async function trashNote(io, vault, path) {
   const r = await runJson(io, NODE_TRASH, [vault, path]);
   return r.ok === true ? { ok: true, to: r.to } : { ok: false, error: r.error || "couldn't move the note to the trash" };
 }
+async function updateTodoFile(io, todoPath, change) {
+  let lastError = "That to-do changed in another app";
+  for (let round = 0; round < 2; round++) {
+    const raw = await io.readTextFile(todoPath).catch(() => null);
+    const next = change(raw ?? "");
+    if (next === null) return { ok: false, gone: true, error: "That to-do changed in another app" };
+    if (raw !== null && next === raw) return { ok: true, text: next };
+    try {
+      await io.writeTextFile(todoPath, next, raw);
+      return { ok: true, text: next };
+    } catch (e) {
+      if (!isStale(e)) return { ok: false, error: `couldn't save the to-do file: ${msg(e)}` };
+      lastError = "The to-do file kept changing; try again";
+    }
+  }
+  return { ok: false, error: lastError };
+}
+
+// src/shared/notes/todo.js
+var TASK = /^\s*[-*] \[( |x|X)\] /;
+var BOX = /^(\s*[-*] \[)[ xX](\] )/;
+var AGENT_TAG = / #agent$/;
+function splitLines(text) {
+  const out = [];
+  const re = /([^\n]*?)(\r?\n|$)/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m[0] === "") break;
+    out.push({ body: m[1], eol: m[2] });
+  }
+  return out;
+}
+function parseLine(body, line) {
+  const m = TASK.exec(body);
+  if (!m) return null;
+  const rest = body.slice(m[0].length);
+  const agent = AGENT_TAG.test(rest);
+  return { line, done: m[1] !== " ", text: agent ? rest.replace(AGENT_TAG, "") : rest, agent, raw: body };
+}
+function parseTodos(text) {
+  const items = [];
+  splitLines(text).forEach((l, i) => {
+    const item = parseLine(l.body, i);
+    if (item) items.push(item);
+  });
+  return items;
+}
+function toggleTodo(fileText, item, done) {
+  const lines = splitLines(fileText);
+  const at = lines.findIndex((l) => l.body === item.raw && TASK.test(l.body));
+  if (at < 0) return null;
+  lines[at].body = lines[at].body.replace(BOX, `$1${done ? "x" : " "}$2`);
+  return lines.map((l) => l.body + l.eol).join("");
+}
+function addTodo(fileText, text, { agent } = {}) {
+  const eol = fileText.includes("\r\n") ? "\r\n" : "\n";
+  const clean = String(text).replace(/\r\n|\r|\n/g, " ");
+  const lead = fileText === "" || /\n$/.test(fileText) ? "" : eol;
+  return `${fileText}${lead}- [ ] ${clean}${agent ? " #agent" : ""}${eol}`;
+}
+function clearDone(fileText) {
+  return splitLines(fileText).filter((l) => {
+    const m = TASK.exec(l.body);
+    return !(m && m[1] !== " ");
+  }).map((l) => l.body + l.eol).join("");
+}
+function openCount(fileText) {
+  return parseTodos(fileText).filter((t) => !t.done).length;
+}
 
 // src/mods/_page.js
 import { setShared, shared } from "herdr";
@@ -522,9 +591,31 @@ function notesTab(page, t) {
   return div3().id("notes-notes").flex().flex_row().flex_1().min_h(0).min_w(0).child(listColumn(page, t)).child(notePane(page, t));
 }
 
+// src/mods/dock-notes/todo-tab.js
+import { div as div4 } from "gpui-kit";
+import { h_flex as h_flex4, v_flex as v_flex3, Input as Input3 } from "gpui-base";
+var WARN3 = "#d29922";
+function todoRow(page, t, item, i) {
+  return h_flex4().id(`todo-row-${i}`).flex_none().px(10).py(7).gap(10).items_center().rounded(7).cursor_pointer().hover((s) => s.bg(t.hover)).when(item.done, (el) => el.opacity(0.5)).on_click((_e, cx) => page.run(cx, (cx2) => page.toggle(item, cx2))).child(h_flex4().id(`todo-box-${i}`).w(16).h(16).flex_none().items_center().justify_center().rounded(4).border_1().border_color(t.muted).when(item.done, (el) => el.bg(t.solid).text_color(t.solid_foreground).text_size(11).child("\u2713"))).child(div4().flex_1().min_w(0).text_size(13).child(item.text)).when(item.agent, (el) => el.child(div4().flex_none().px(5).rounded(4).border_1().border_color(t.border).text_size(11).text_color(t.dim).child("agent")));
+}
+function todoTab(page, t) {
+  const r = page.resolved;
+  const open = page.todos.filter((x) => !x.done);
+  const done = page.todos.filter((x) => x.done);
+  const rows = [...open, ...done];
+  const header = v_flex3().flex_none().p(12).gap(6).border_b(1).border_color(t.border).child(Input3.new(page.todoInput).h(32).px(10).rounded(8).border_1().border_color(t.input ?? t.border).bg(t.background).text_size(12.8).text_color(t.foreground)).when(Boolean(page.todoMessage), (el) => el.child(div4().text_size(11.5).text_color(t.blocked).child(page.todoMessage)));
+  if (!r.ok) {
+    return v_flex3().id("todo-tab").flex_1().min_h(0).min_w(0).p(24).gap(8).child(div4().text_size(12.5).text_color(WARN3).child(r.problem)).child(h_flex4().child(page.button(t, "todo-go-settings", "Settings", (cx) => page.showTab("settings", cx))));
+  }
+  return v_flex3().id("todo-tab").flex_1().min_h(0).min_w(0).child(header).child(v_flex3().id("todo-list").flex_1().min_h(0).overflow_y_scrollbar().p(8).gap(2).when(page.todoLoaded && rows.length === 0, (el) => el.child(div4().p(10).text_size(12.5).text_color(t.dim).child("Nothing to do. Type one above and press Enter."))).children(rows.map((item, i) => todoRow(page, t, item, i))).when(done.length > 0, (el) => el.child(h_flex4().flex_none().p(8).child(page.button(t, "todo-clear-done", "Clear done", (cx) => page.run(cx, (cx2) => page.clearDoneItems(cx2)))))));
+}
+
 // src/mods/dock-notes/main.js
 var MOD = "dock-notes";
 var TICK_MS = 3e4;
+var REFRESH_MS = 6e4;
+var GONE_MS = 5e3;
+var BADGE_KEY = `dock.page.badge.${MOD}`;
 var AUTOSAVE_MS = 1e3;
 var SHOWN_MS = 500;
 var FIELDS = ["vault", "notesFolder", "todoFile", "noteName"];
@@ -579,6 +670,13 @@ var Notes = class extends View {
     this.saveTimer = null;
     this.openSeq = 0;
     this.shown = false;
+    this.todos = [];
+    this.todoLoaded = false;
+    this.todoMessage = null;
+    this.watchGen = 0;
+    this.watches = [];
+    this.watchKey = "";
+    this.rootCx = null;
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
       this.inputs[key] = InputState.new({ placeholder: NOTES_DEFAULTS[key] });
@@ -589,13 +687,24 @@ var Notes = class extends View {
       const title = this.captureInput.value();
       this.run(cx2, (cx3) => this.capture(title, cx3));
     });
+    this.todoInput = InputState.new({ placeholder: "New to-do, then Enter" });
+    this.todoInput.on("submit", (_e, cx2) => {
+      const text = this.todoInput.value();
+      this.run(cx2, (cx3) => this.addTodoItem(text, cx3));
+    });
     if (checking()) return;
+    this.rootCx = cx;
     cx.spawn(async (cx2) => {
       await this.load();
       cx2.notify();
     });
     cx.timer.every(TICK_MS, (cx2) => cx2.spawn(async (cx3) => this.reloadSettings(cx3)));
     cx.timer.every(SHOWN_MS, (cx2) => this.watchShown(cx2));
+    cx.timer.every(REFRESH_MS, (cx2) => this.run(cx2, () => this.reload()));
+  }
+  // The host closes this copy: the folder watches stop.
+  close(_cx) {
+    this.stopWatching();
   }
   // Runs f(cx) as a task (a click or a key can't await), then redraws.
   run(cx, f) {
@@ -617,6 +726,7 @@ var Notes = class extends View {
   watchShown(cx) {
     const shown = pageShown(MOD);
     if (this.shown && !shown) this.run(cx, () => this.flush());
+    if (!this.shown && shown) this.run(cx, () => this.reload());
     this.shown = shown;
   }
   // Settings, the vault list and the agents' status; the first-run page (no vault yet) opens on Settings.
@@ -628,9 +738,11 @@ var Notes = class extends View {
     if (first && !this.settings.vault) this.tab = "settings";
     await this.reload();
   }
-  // The notes and the to-do file again (the To-do tab adds its file).
+  // The notes and the to-do file again; the folder watches follow the settings.
   async reload() {
+    this.syncWatching();
     await this.reloadNotes();
+    await this.reloadTodos();
   }
   // A file that doesn't parse after a good load keeps the last good settings (the tabs keep their folder) and shows
   // why; only the first load falls back to the defaults.
@@ -1036,13 +1148,115 @@ var Notes = class extends View {
     const r = await io.exec(c.command, c.args).catch((e) => ({ code: 1, stderr: msg2(e) }));
     this.noteMessage = r.code === 0 ? null : `Couldn't open Obsidian: ${(r.stderr || `exit ${r.code}`).trim()}`;
   }
+  // ---- the To-do tab ----
+  // The to-do file read again (a missing file is an empty list); the tab's count and the Pages badge follow.
+  async reloadTodos() {
+    const r = this.resolved;
+    if (!r.ok) {
+      this.todos = [];
+      this.todoLoaded = false;
+      this.setTodoCount(null);
+      return;
+    }
+    const text = await this.io().readTextFile(r.todoPath).catch(() => null);
+    if (this.resolved !== r) return;
+    this.applyTodoText(text ?? "");
+  }
+  applyTodoText(text) {
+    this.todos = parseTodos(text);
+    this.todoLoaded = true;
+    this.setTodoCount(openCount(text));
+  }
+  setTodoCount(n) {
+    this.counts.todo = n;
+    setShared2(BADGE_KEY, n || null);
+  }
+  // Writes the to-do file through change(text) (the file is created when absent). A line that changed or went meanwhile
+  // shows its message for GONE_MS, then the list is read again; any other failure shows its message and changes nothing.
+  async changeTodos(change, cx) {
+    const r = this.resolved;
+    if (!r.ok) {
+      this.todoMessage = r.problem;
+      return false;
+    }
+    const u = await updateTodoFile(this.io(), r.todoPath, change);
+    if (u.ok) {
+      this.todoMessage = null;
+      this.applyTodoText(u.text);
+      return true;
+    }
+    this.todoMessage = u.error;
+    if (u.gone) {
+      cx.timer.after(GONE_MS, (cx2) => {
+        this.todoMessage = null;
+        this.run(cx2, () => this.reloadTodos());
+      });
+    }
+    return false;
+  }
+  async addTodoItem(text, cx) {
+    const t = String(text ?? "").trim();
+    if (t === "") return;
+    if (await this.changeTodos((file) => addTodo(file, t, { agent: false }), cx)) this.todoInput.set_value("");
+  }
+  async toggle(item, cx) {
+    await this.changeTodos((file) => toggleTodo(file, item, !item.done), cx);
+  }
+  async clearDoneItems(cx) {
+    await this.changeTodos((file) => clearDone(file), cx);
+  }
+  // ---- live updates ----
+  stopWatching() {
+    this.watchGen++;
+    for (const w of this.watches) {
+      try {
+        w.cancel();
+      } catch {
+      }
+    }
+    this.watches = [];
+    this.watchKey = "";
+  }
+  // The notes folder, and the to-do file's folder when that is elsewhere; restarted only when they change.
+  syncWatching() {
+    const r = this.resolved;
+    const dirs = r.ok ? [.../* @__PURE__ */ new Set([trimSlash(r.notesDir), parentOf2(r.todoPath)])] : [];
+    const key = dirs.join("\n");
+    const cx = this.rootCx;
+    if (!cx || key === this.watchKey) return;
+    this.stopWatching();
+    this.watchKey = key;
+    const gen = this.watchGen;
+    for (const dir of dirs) cx.spawn(async (cx2) => this.watchLoop(dir, gen, cx2));
+  }
+  // One folder: each change reloads. A refused watch (an error) or an empty answer that wasn't a cancel ends the loop;
+  // the REFRESH_MS timer covers it.
+  async watchLoop(dir, gen, cx) {
+    while (gen === this.watchGen) {
+      let changed;
+      try {
+        const w = watchFolder(dir);
+        this.watches.push(w);
+        try {
+          changed = await w;
+        } finally {
+          this.watches = this.watches.filter((x) => x !== w);
+        }
+      } catch {
+        return;
+      }
+      if (gen !== this.watchGen || !Array.isArray(changed) || changed.length === 0) return;
+      await this.reload();
+      cx.notify();
+    }
+  }
   // ---- drawing ----
   button(t, id, label, onClick, { primary = false, enabled = true, tip } = {}) {
-    return h_flex4().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
+    return h_flex5().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
   }
   render() {
     const t = theme();
-    return v_flex3().id("dock-notes").size_full().min_h(0).bg(t.background).text_color(t.foreground).child(tabBar(this, t)).child(this.tab === "settings" ? settingsTab(this, t) : this.tab === "notes" ? notesTab(this, t) : div4().flex_1().min_h(0).p(24).text_size(13).text_color(t.dim).child("To-do: coming next."));
+    return v_flex4().id("dock-notes").size_full().min_h(0).bg(t.background).text_color(t.foreground).child(tabBar(this, t)).child(this.tab === "settings" ? settingsTab(this, t) : this.tab === "notes" ? notesTab(this, t) : todoTab(this, t));
   }
 };
 function pick(o) {

@@ -36,7 +36,7 @@ const STUBS = {
     export const exec = async (c, a, o) => (d().exec ? d().exec(c, a, o) : { code: 1, stdout: "", stderr: "not a git repository" }); // a test sets herdr.data.exec to answer
     export const run = (c, a) => d().runs.push([c, a]);
     export const window = () => ({ active: false, platform: "macos" });
-    export const watchFolder = () => new Promise(() => {});
+    export const watchFolder = (p) => (d().watchFolder ? d().watchFolder(p) : new Promise(() => {})); // a test sets herdr.data.watchFolder to drive it
     const noop = () => {};
     export const focused = () => null; export const setAgentOrder = noop; export const openOverlay = noop;
     export const closeOverlay = (id) => d().closedOverlays.push(id);

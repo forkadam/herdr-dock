@@ -5,20 +5,25 @@
 // by a later task from the members here: tab, showTab, io(), settings, resolved, load(), reload(), draft, counts.
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState } from "gpui-base";
-import { appHome, checking, exec, home, pickFolder, readTextFile, theme, window, writeTextFile } from "herdr";
+import { appHome, checking, exec, home, pickFolder, readTextFile, setShared, theme, watchFolder, window, writeTextFile } from "herdr";
 import { slashPath } from "../../shared/path.js";
 import { openUrlCommand } from "../../shared/platform.js";
 import { obsidianConfigPaths, obsidianOpenUrl, parseVaultList } from "../../shared/notes/obsidian.js";
 import { isOurSkill, notesSkillFiles } from "../../shared/notes/skill.js";
 import { NOTES_DEFAULTS, notesPaths, resolveNotes } from "../../shared/notes/settings.js";
-import { createNote, listNotes, loadNotesSettings, saveNote, saveNotesSettings, trashNote } from "../../shared/notes/store.js";
+import { createNote, listNotes, loadNotesSettings, saveNote, saveNotesSettings, trashNote, updateTodoFile } from "../../shared/notes/store.js";
+import { addTodo, clearDone, openCount, parseTodos, toggleTodo } from "../../shared/notes/todo.js";
 import { pageShown } from "../_page.js";
 import { tabBar } from "./tabs.js";
 import { settingsTab } from "./settings-tab.js";
 import { makeNoteEditor, notesTab } from "./notes-tab.js";
+import { todoTab } from "./todo-tab.js";
 
 const MOD = "dock-notes";
 const TICK_MS = 30000;
+const REFRESH_MS = 60000; // the fallback when a folder watch is refused (Linux) or misses a change
+const GONE_MS = 5000; // how long a "changed in another app" message shows before the list is read again
+const BADGE_KEY = `dock.page.badge.${MOD}`;
 const AUTOSAVE_MS = 1000; // after the last change
 const SHOWN_MS = 500; // how often the page checks whether it was hidden (pending typing is saved then)
 const FIELDS = ["vault", "notesFolder", "todoFile", "noteName"];
@@ -77,6 +82,14 @@ export default class Notes extends View {
     this.saveTimer = null; // autosave, AUTOSAVE_MS after the last change
     this.openSeq = 0; // the latest openNote; an older one that finishes later gives way
     this.shown = false; // whether the page was shown at the last check
+    // The To-do tab.
+    this.todos = []; // parseTodos items of the to-do file
+    this.todoLoaded = false; // whether the file was read (so "nothing to do" isn't drawn before)
+    this.todoMessage = null;
+    this.watchGen = 0; // bumped to stop the folder watches
+    this.watches = []; // the pending watchFolder handles
+    this.watchKey = ""; // the folders watched
+    this.rootCx = null; // init's cx: restarts the watches when the settings change
     // Host calls: made here and in event handlers, never in render.
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
@@ -88,14 +101,26 @@ export default class Notes extends View {
       const title = this.captureInput.value();
       this.run(cx, (cx) => this.capture(title, cx));
     });
+    this.todoInput = InputState.new({ placeholder: "New to-do, then Enter" });
+    this.todoInput.on("submit", (_e, cx) => {
+      const text = this.todoInput.value();
+      this.run(cx, (cx) => this.addTodoItem(text, cx));
+    });
 
     if (checking()) return;
+    this.rootCx = cx;
     cx.spawn(async (cx) => {
       await this.load();
       cx.notify();
     });
     cx.timer.every(TICK_MS, (cx) => cx.spawn(async (cx) => this.reloadSettings(cx)));
     cx.timer.every(SHOWN_MS, (cx) => this.watchShown(cx));
+    cx.timer.every(REFRESH_MS, (cx) => this.run(cx, () => this.reload()));
+  }
+
+  // The host closes this copy: the folder watches stop.
+  close(_cx) {
+    this.stopWatching();
   }
 
   // Runs f(cx) as a task (a click or a key can't await), then redraws.
@@ -121,6 +146,7 @@ export default class Notes extends View {
   watchShown(cx) {
     const shown = pageShown(MOD);
     if (this.shown && !shown) this.run(cx, () => this.flush());
+    if (!this.shown && shown) this.run(cx, () => this.reload());
     this.shown = shown;
   }
 
@@ -134,9 +160,11 @@ export default class Notes extends View {
     await this.reload();
   }
 
-  // The notes and the to-do file again (the To-do tab adds its file).
+  // The notes and the to-do file again; the folder watches follow the settings.
   async reload() {
+    this.syncWatching();
     await this.reloadNotes();
+    await this.reloadTodos();
   }
 
   // A file that doesn't parse after a good load keeps the last good settings (the tabs keep their folder) and shows
@@ -560,6 +588,109 @@ export default class Notes extends View {
     this.noteMessage = r.code === 0 ? null : `Couldn't open Obsidian: ${(r.stderr || `exit ${r.code}`).trim()}`;
   }
 
+  // ---- the To-do tab ----
+
+  // The to-do file read again (a missing file is an empty list); the tab's count and the Pages badge follow.
+  async reloadTodos() {
+    const r = this.resolved;
+    if (!r.ok) {
+      this.todos = [];
+      this.todoLoaded = false;
+      this.setTodoCount(null);
+      return;
+    }
+    const text = await this.io().readTextFile(r.todoPath).catch(() => null);
+    if (this.resolved !== r) return; // the settings changed meanwhile; their reload follows
+    this.applyTodoText(text ?? "");
+  }
+
+  applyTodoText(text) {
+    this.todos = parseTodos(text);
+    this.todoLoaded = true;
+    this.setTodoCount(openCount(text));
+  }
+
+  setTodoCount(n) {
+    this.counts.todo = n;
+    setShared(BADGE_KEY, n || null);
+  }
+
+  // Writes the to-do file through change(text) (the file is created when absent). A line that changed or went meanwhile
+  // shows its message for GONE_MS, then the list is read again; any other failure shows its message and changes nothing.
+  async changeTodos(change, cx) {
+    const r = this.resolved;
+    if (!r.ok) {
+      this.todoMessage = r.problem;
+      return false;
+    }
+    const u = await updateTodoFile(this.io(), r.todoPath, change);
+    if (u.ok) {
+      this.todoMessage = null;
+      this.applyTodoText(u.text);
+      return true;
+    }
+    this.todoMessage = u.error;
+    if (u.gone) {
+      cx.timer.after(GONE_MS, (cx) => {
+        this.todoMessage = null;
+        this.run(cx, () => this.reloadTodos());
+      });
+    }
+    return false;
+  }
+
+  async addTodoItem(text, cx) {
+    const t = String(text ?? "").trim();
+    if (t === "") return;
+    if (await this.changeTodos((file) => addTodo(file, t, { agent: false }), cx)) this.todoInput.set_value("");
+  }
+
+  async toggle(item, cx) {
+    await this.changeTodos((file) => toggleTodo(file, item, !item.done), cx);
+  }
+
+  async clearDoneItems(cx) {
+    await this.changeTodos((file) => clearDone(file), cx);
+  }
+
+  // ---- live updates ----
+
+  stopWatching() {
+    this.watchGen++;
+    for (const w of this.watches) { try { w.cancel(); } catch { /* already settled */ } }
+    this.watches = [];
+    this.watchKey = "";
+  }
+
+  // The notes folder, and the to-do file's folder when that is elsewhere; restarted only when they change.
+  syncWatching() {
+    const r = this.resolved;
+    const dirs = r.ok ? [...new Set([trimSlash(r.notesDir), parentOf(r.todoPath)])] : [];
+    const key = dirs.join("\n");
+    const cx = this.rootCx;
+    if (!cx || key === this.watchKey) return;
+    this.stopWatching();
+    this.watchKey = key;
+    const gen = this.watchGen;
+    for (const dir of dirs) cx.spawn(async (cx) => this.watchLoop(dir, gen, cx));
+  }
+
+  // One folder: each change reloads. A refused watch (an error) or an empty answer that wasn't a cancel ends the loop;
+  // the REFRESH_MS timer covers it.
+  async watchLoop(dir, gen, cx) {
+    while (gen === this.watchGen) {
+      let changed;
+      try {
+        const w = watchFolder(dir);
+        this.watches.push(w);
+        try { changed = await w; } finally { this.watches = this.watches.filter((x) => x !== w); }
+      } catch { return; }
+      if (gen !== this.watchGen || !Array.isArray(changed) || changed.length === 0) return;
+      await this.reload();
+      cx.notify();
+    }
+  }
+
   // ---- drawing ----
 
   button(t, id, label, onClick, { primary = false, enabled = true, tip } = {}) {
@@ -578,7 +709,7 @@ export default class Notes extends View {
       .child(tabBar(this, t))
       .child(this.tab === "settings" ? settingsTab(this, t)
         : this.tab === "notes" ? notesTab(this, t)
-        : div().flex_1().min_h(0).p(24).text_size(13).text_color(t.dim).child("To-do: coming next."));
+        : todoTab(this, t));
   }
 }
 

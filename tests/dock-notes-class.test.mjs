@@ -656,3 +656,171 @@ test("notes: a stale save that finds 1 MiB or more on disk keeps the typing and 
   assert.equal(state.writes.length, 1);
   assert.equal(herdr.data.files.get(A), BIG);
 });
+
+// ---- the To-do tab, the badge and live updates ----
+
+const TODO = `${DIR}/To-do.md`;
+const badge = () => herdr.shared("dock.page.badge.dock-notes");
+
+test("todo: reload reads the file in order, counts the open ones and sets the badge (null at zero)", async () => {
+  const { p } = await notesPage({ [TODO]: "- [x] done one\n- [ ] first\n- [ ] second #agent\n" });
+  assert.deepEqual(p.todos.map((x) => [x.text, x.done, x.agent]), [["done one", true, false], ["first", false, false], ["second", false, true]]);
+  assert.equal(p.counts.todo, 2);
+  assert.equal(badge(), 2);
+  herdr.data.files.set(TODO, "- [x] a\n");
+  await p.reload();
+  assert.equal(p.counts.todo, 0);
+  assert.equal(badge(), null);
+});
+
+test("todo: add writes `- [ ] x` to the to-do path and clears the box; with no file it is created (expected null)", async () => {
+  const { p, state } = await notesPage();
+  await p.addTodoItem("   ", cx);
+  assert.equal(state.writes.length, 0);
+  p.todoInput.set_value("Buy milk");
+  await p.addTodoItem("  Buy milk ", cx);
+  assert.deepEqual(state.writes[0], [TODO, "- [ ] Buy milk\n", null]);
+  assert.equal(p.todoInput.value(), "");
+  assert.equal(badge(), 1);
+  assert.deepEqual(p.todos.map((x) => x.text), ["Buy milk"]);
+});
+
+test("todo: toggle writes the ticked line, and an undo unticks it", async () => {
+  const { p, state } = await notesPage({ [TODO]: "- [ ] one\n- [ ] two\n" });
+  await p.toggle(p.todos[1], cx);
+  assert.equal(state.writes.at(-1)[1], "- [ ] one\n- [x] two\n");
+  assert.equal(badge(), 1);
+  await p.toggle(p.todos[1], cx);
+  assert.equal(state.writes.at(-1)[1], "- [ ] one\n- [ ] two\n");
+  assert.equal(badge(), 2);
+});
+
+test("todo: a stale write is retried on the fresh file and keeps a line an agent added meanwhile", async () => {
+  const { p, state } = await notesPage({ [TODO]: "- [ ] one\n" });
+  const item = p.todos[0];
+  herdr.data.files.set(TODO, "- [ ] one\n- [ ] from agent #agent\n");
+  // the page's read now returns the new text, but make the first write stale by changing the file after the read
+  const read = p.io().readTextFile;
+  let reads = 0;
+  const io = p.io();
+  p.io = () => ({ ...io, readTextFile: async (path) => { const t = await read(path); if (path === TODO && reads++ === 0) herdr.data.files.set(TODO, `${t}- [ ] late #agent\n`); return t; } });
+  await p.toggle(item, cx);
+  assert.equal(herdr.data.files.get(TODO), "- [x] one\n- [ ] from agent #agent\n- [ ] late #agent\n");
+  assert.equal(state.writes.length, 2);
+  assert.equal(p.todos.length, 3);
+});
+
+test("todo: Clear done removes the done lines and only those", async () => {
+  const { p } = await notesPage({ [TODO]: "- [x] a\n- [ ] b\nnotes\n- [x] c\n" });
+  await p.clearDoneItems(cx);
+  assert.equal(herdr.data.files.get(TODO), "- [ ] b\nnotes\n");
+  assert.equal(badge(), 1);
+});
+
+test("todo: a line that went shows its error, then after 5 s the list is read again; other errors change nothing else", async () => {
+  const { p } = await notesPage({ [TODO]: "- [ ] one\n" });
+  const item = p.todos[0];
+  herdr.data.files.set(TODO, "- [ ] different\n");
+  cx.afters = [];
+  await p.toggle(item, cx);
+  assert.match(p.todoMessage, /changed in another app/);
+  assert.deepEqual(p.todos.map((x) => x.text), ["one"]); // not reloaded yet
+  const after = cx.afters.find((a) => a.ms === 5000);
+  assert.ok(after);
+  after.f(cx);
+  await settle();
+  assert.equal(p.todoMessage, null);
+  assert.deepEqual(p.todos.map((x) => x.text), ["different"]);
+  // a failing write: its message, the list stays
+  const io = p.io();
+  p.io = () => ({ ...io, writeTextFile: async () => { throw new Error("disk full"); } });
+  await p.toggle(p.todos[0], cx);
+  assert.match(p.todoMessage, /disk full/);
+  assert.deepEqual(p.todos.map((x) => x.text), ["different"]);
+});
+
+test("todo: the tab draws open items, then done ones dimmed, the agent tag and Clear done", async () => {
+  const { p } = await notesPage({ [TODO]: "- [x] finished\n- [ ] open one\n- [ ] by agent #agent\n" });
+  p.tab = "todo";
+  clearTexts();
+  p.render(cx);
+  const t = texts();
+  assert.ok(t.indexOf("open one") < t.indexOf("finished"));
+  assert.ok(t.includes("agent"));
+  assert.ok(Object.keys(handlers()).includes("todo-clear-done:on_click"));
+  handlers()["todo-row-0:on_click"]({}, cx);
+  await cx.last;
+  assert.equal(herdr.data.files.get(TODO), "- [x] finished\n- [x] open one\n- [ ] by agent #agent\n");
+  herdr.data.files.set(TODO, "- [ ] x\n");
+  await p.reload();
+  for (const k of Object.keys(handlers())) delete handlers()[k];
+  p.render(cx);
+  assert.ok(!Object.keys(handlers()).includes("todo-clear-done:on_click"));
+});
+
+// A watchFolder double: each call is kept with a way to fire it (resolve with paths) and cancel() resolves with [].
+function watchDouble() {
+  const calls = [];
+  herdr.data.watchFolder = (dir) => {
+    let resolve;
+    const w = new Promise((r) => { resolve = r; });
+    const call = { dir, fire: (paths) => resolve(paths), cancelled: false };
+    w.cancel = () => { call.cancelled = true; resolve([]); };
+    calls.push(call);
+    return w;
+  };
+  return calls;
+}
+
+test("todo: the notes folder is watched, a change reloads, and the loop watches again", async () => {
+  const calls = watchDouble();
+  const { p } = await notesPage({ [TODO]: "- [ ] one\n" });
+  p.rootCx = cx;
+  p.watchKey = "";
+  p.syncWatching();
+  assert.deepEqual(calls.map((c) => c.dir), [DIR]);
+  herdr.data.files.set(TODO, "- [ ] one\n- [ ] two\n");
+  calls[0].fire([TODO]);
+  await settle(); await settle(); await settle();
+  assert.equal(p.todos.length, 2);
+  assert.equal(calls.length, 2); // watching again
+  p.close(cx);
+  assert.equal(calls[1].cancelled, true);
+  await settle();
+  assert.equal(calls.length, 2); // no restart after close
+});
+
+test("todo: a to-do file in another folder is watched too; a settings change restarts both", async () => {
+  const calls = watchDouble();
+  const { p } = await notesPage({}, { settings: { v: 1, vault: VAULT, todoFile: "Other/Tasks.md" } });
+  p.rootCx = cx;
+  p.watchKey = "";
+  p.syncWatching();
+  assert.deepEqual(calls.map((c) => c.dir).sort(), [DIR, "/v/Open/Other"].sort());
+  p.settings = { ...p.settings, todoFile: "Quick Notes/To-do.md" };
+  p.resolved = { ...p.resolved, ok: true, todoPath: TODO, todoName: "To-do.md" };
+  p.syncWatching();
+  assert.equal(calls.filter((c) => c.cancelled).length, 2);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].dir, DIR);
+});
+
+test("todo: a refused watch ends its loop without a crash", async () => {
+  herdr.data.watchFolder = () => Promise.reject(new Error("too many files"));
+  const { p } = await notesPage();
+  p.rootCx = cx;
+  p.watchKey = "";
+  p.syncWatching();
+  await settle();
+  assert.equal(p.watches.length, 0);
+});
+
+test("todo: the page becoming shown reloads", async () => {
+  const { p } = await notesPage({ [TODO]: "- [ ] one\n" });
+  herdr.data.files.set(TODO, "- [ ] one\n- [ ] two\n");
+  herdr.data.shared.set("dock.page.active", "dock-notes");
+  p.shown = false;
+  p.watchShown(cx);
+  await settle(); await settle();
+  assert.equal(p.todos.length, 2);
+});
