@@ -328,9 +328,9 @@ export default class Notes extends View {
 
   // ---- the agents' skill ----
 
-  // Set up / Remove: the setup script shipped with this mod, then the status read again. A Set up that wrote no skill
-  // and changed no tool's status (no tool folder found, a skill that isn't ours) shows what the script said; a plain
-  // reinstall says nothing more than the Agents line.
+  // Set up / Remove: the setup script shipped with this mod, then the status read again. A Set up that changed no
+  // tool's status shows the script's reasons (no tool folder found, a skill that isn't ours), never its "wrote skill"
+  // lines: a plain reinstall says nothing more than the Agents line.
   runSetup(remove, cx) {
     if (this.setupBusy) return;
     this.setupBusy = true;
@@ -349,7 +349,8 @@ export default class Notes extends View {
       } finally {
         this.setupBusy = false;
         await this.loadAgents();
-        if (said && statusOf(this.agents) === before && !/^wrote skill /m.test(said)) this.agentsMessage = said;
+        const reasons = (said ?? "").split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("wrote skill ")).join("\n");
+        if (reasons && statusOf(this.agents) === before) this.agentsMessage = reasons;
         cx.notify();
       }
     });

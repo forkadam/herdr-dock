@@ -1096,11 +1096,22 @@ test("F1: a task that fails after a tab switch shows its message on the tab it s
 test("M6: a Set up that only rewrote installed skills shows no output", async () => {
   const files = notesSkillFiles("C:/home");
   const p = await page({ [files[0].file]: `---\n${NOTES_SKILL_MARK}\n` });
-  herdr.data.exec = async () => ({ code: 0, stdout: `wrote skill for Claude Code: ${files[0].file}\nskill: Antigravity has no skills folder (x); skipped\n`, stderr: "" });
+  herdr.data.exec = async () => ({ code: 0, stdout: `wrote skill for Claude Code: ${files[0].file}\n`, stderr: "" });
   p.tab = "settings";
   p.render(cx);
   handlers()["notes-setup:on_click"]({}, cx);
   await cx.last;
   assert.deepEqual(p.agents.map((a) => a.installed), [true, false, false]);
   assert.equal(p.agentsMessage, null);
+});
+
+test("M6: a reinstall that rewrote one skill shows why another tool was skipped", async () => {
+  const files = notesSkillFiles("C:/home");
+  const p = await page({ [files[0].file]: `---\n${NOTES_SKILL_MARK}\n` });
+  herdr.data.exec = async () => ({ code: 0, stdout: `wrote skill for Claude Code: ${files[0].file}\nskill: no C:/home/.codex; Codex skipped\n`, stderr: "" });
+  p.tab = "settings";
+  p.render(cx);
+  handlers()["notes-setup:on_click"]({}, cx);
+  await cx.last;
+  assert.equal(p.agentsMessage, "skill: no C:/home/.codex; Codex skipped");
 });
