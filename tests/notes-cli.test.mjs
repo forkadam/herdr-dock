@@ -187,6 +187,7 @@ test("nodeIo: a dangling symlink is stale, never replaced by a file", async () =
   symlinkSync(join(dir, "missing.md"), link);
   const io = nodeIo({ appHome: tmp(), home: tmp(), platform: "macos" });
   await assert.rejects(io.writeTextFile(link, "x", ""), { message: "stale" });
+  await assert.rejects(io.writeTextFile(link, "x", null), { message: "stale" });
   assert.ok(lstatSync(link).isSymbolicLink());
 });
 

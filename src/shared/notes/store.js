@@ -153,8 +153,10 @@ export async function trashNote(io, vault, path) {
 // write. change -> null means the line is gone.
 export async function updateTodoFile(io, todoPath, change) {
   let lastError = "That to-do changed in another app";
+  let neverThere = true; // every read found no file, yet creating it was refused: something else is at the path
   for (let round = 0; round < 2; round++) {
     const raw = await io.readTextFile(todoPath).catch(() => null);
+    if (raw !== null) neverThere = false;
     const next = change(raw ?? "");
     if (next === null) return { ok: false, gone: true, error: "That to-do changed in another app" };
     if (raw !== null && next === raw) return { ok: true, text: next };
@@ -166,5 +168,6 @@ export async function updateTodoFile(io, todoPath, change) {
       lastError = "The to-do file kept changing; try again";
     }
   }
+  if (neverThere) return { ok: false, error: `Couldn't create ${todoPath}: something is already there (a broken link or a folder?)` };
   return { ok: false, error: lastError };
 }

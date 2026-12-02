@@ -282,3 +282,14 @@ test("NODE_LIST head is the header block only; a long body leaves it short and p
   assert.equal(byName["crlf.md"].source, "me");
   assert.equal(byName["plain.md"].source, null);
 });
+
+test("updateTodoFile: a missing file whose create is refused twice says something is in the way", async () => {
+  const io = fakeIo();
+  io.writeTextFile = async (_p, _text, expected) => {
+    assert.equal(expected, null);
+    throw new Error("stale");
+  };
+  const r = await updateTodoFile(io, "/v/To-do.md", (t) => t + "- [ ] x\n");
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "Couldn't create /v/To-do.md: something is already there (a broken link or a folder?)");
+});
