@@ -654,6 +654,9 @@ function tooBigText(text) {
   return n >= CUT_BYTES;
 }
 var editable = (note) => Boolean(note && !note.tooBig && !note.readOnly);
+var lf = (text) => text.replace(/\r\n/g, "\n");
+var sameText = (a, b) => a === b || typeof a === "string" && typeof b === "string" && lf(a) === lf(b);
+var toEol = (text, disk) => typeof disk === "string" && disk.includes("\r\n") ? lf(text).replace(/\n/g, "\r\n") : text;
 var EDITOR_FAILED = "This editor didn't load the note's text; opened read-only \u2014 Open in Obsidian";
 var Notes = class extends View {
   init(_props, cx) {
@@ -725,24 +728,26 @@ var Notes = class extends View {
     const note = this.note;
     if (this.writing || this.conflict || !editable(note) || !this.editor) return;
     const text = this.editor.value();
-    if (text !== note.disk) await this.writeNote(note, text);
+    if (!sameText(text, note.disk)) await this.writeNote(note, text);
   }
-  // Runs f(cx) as a task (a click or a key can't await), then redraws. A throw is logged and shown on the current tab.
+  // Runs f(cx) as a task (a click or a key can't await), then redraws. A throw is logged and shown on the tab the task
+  // started from, even when another tab is showing by then.
   run(cx, f) {
+    const tab = this.tab;
     cx.spawn(async (cx2) => {
       try {
         await f(cx2);
       } catch (e) {
         console.log(`dock-notes: ${msg2(e)}`);
-        this.showError(msg2(e));
+        this.showError(msg2(e), tab);
       }
       cx2.notify();
     });
   }
-  // The current tab's message line.
-  showError(text) {
-    if (this.tab === "notes") this.noteMessage = text;
-    else if (this.tab === "todo") this.todoMessage = text;
+  // A tab's message line (the current tab's by default).
+  showError(text, tab = this.tab) {
+    if (tab === "notes") this.noteMessage = text;
+    else if (tab === "todo") this.todoMessage = text;
     else this.formMessage = text;
   }
   io() {
@@ -896,8 +901,9 @@ var Notes = class extends View {
     });
   }
   // ---- the agents' skill ----
-  // Set up / Remove: the setup script shipped with this mod, then the status read again. A Set up that changed no
-  // tool's status (no tool folder found, a skill that isn't ours) shows what the script said.
+  // Set up / Remove: the setup script shipped with this mod, then the status read again. A Set up that wrote no skill
+  // and changed no tool's status (no tool folder found, a skill that isn't ours) shows what the script said; a plain
+  // reinstall says nothing more than the Agents line.
   runSetup(remove, cx) {
     if (this.setupBusy) return;
     this.setupBusy = true;
@@ -916,7 +922,7 @@ var Notes = class extends View {
       } finally {
         this.setupBusy = false;
         await this.loadAgents();
-        if (said && statusOf(this.agents) === before) this.agentsMessage = said;
+        if (said && statusOf(this.agents) === before && !/^wrote skill /m.test(said)) this.agentsMessage = said;
         cx2.notify();
       }
     });
@@ -965,13 +971,13 @@ var Notes = class extends View {
       return;
     }
     const current = this.editor.value();
-    if (current === note.disk) {
+    if (sameText(current, note.disk)) {
       if (text === null) this.closeNote();
       else {
         note.disk = text;
         this.setEditorText(text);
       }
-    } else if (text === current) note.disk = text;
+    } else if (sameText(text, current)) note.disk = text;
     else this.conflict = { diskText: text };
   }
   // The open note is now too large to edit here: read-only at once when nothing is unsaved; with typing, the typing stays
@@ -994,13 +1000,13 @@ var Notes = class extends View {
   }
   // Whether the open note has typing not yet on disk.
   unsaved() {
-    return Boolean(editable(this.note) && this.editor && this.editor.value() !== this.note.disk);
+    return Boolean(editable(this.note) && this.editor && !sameText(this.editor.value(), this.note.disk));
   }
   // Shows the disk's `text` in the editor. An editor that doesn't take it would have its old text saved over the
   // change: the note turns read-only instead (as openNote does) and is never written.
   setEditorText(text) {
-    if (this.editor.value() !== text) this.editor.set_value(text);
-    if (this.editor.value() !== text) {
+    if (!sameText(this.editor.value(), text)) this.editor.set_value(text);
+    if (!sameText(this.editor.value(), text)) {
       this.saveTimer?.cancel();
       this.saveTimer = null;
       this.editor.release?.();
@@ -1062,7 +1068,7 @@ var Notes = class extends View {
       return;
     }
     const editor = makeNoteEditor(text);
-    if (editor.value() !== text) {
+    if (!sameText(editor.value(), text)) {
       editor.release?.();
       this.note = { name, path, tooBig: false, readOnly: EDITOR_FAILED, disk: null };
       return;
@@ -1113,7 +1119,7 @@ var Notes = class extends View {
       const note = this.note;
       if (!editable(note) || !this.editor || this.conflict) return;
       const text = this.editor.value();
-      if (text === note.disk) return;
+      if (sameText(text, note.disk)) return;
       const write = this.writeNote(note, text);
       this.writing = write;
       let ok = false;
@@ -1129,9 +1135,10 @@ var Notes = class extends View {
   // it, else raises the conflict bar with the typing kept; a gone note (diskText null) always raises it.
   async writeNote(note, text) {
     if (!editable(note)) return false;
-    const r = await saveNote(this.io(), note.path, text, note.disk);
+    const out = toEol(text, note.disk);
+    const r = await saveNote(this.io(), note.path, out, note.disk);
     if (r.ok) {
-      note.disk = text;
+      note.disk = out;
       this.saveError = null;
       return true;
     }

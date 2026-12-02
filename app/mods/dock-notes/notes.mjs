@@ -266,20 +266,25 @@ function nodeIo({ appHome, home, platform }) {
         if (e.code !== "ENOENT") throw e;
       }
       if (current !== expected) throw new Error("stale");
-      const tmp = join2(dirname(path), `.${basename(path)}.${process.pid}.${Date.now()}.tmp`);
+      let target = path;
+      try {
+        target = realpathSync(path);
+      } catch {
+      }
+      const tmp = join2(dirname(target), `.${basename(target)}.${process.pid}.${Date.now()}.tmp`);
       try {
         writeFileSync(tmp, text, { flag: "wx" });
         try {
-          chmodSync(tmp, statSync(path).mode & 4095);
+          chmodSync(tmp, statSync(target).mode & 4095);
         } catch {
         }
-        renameSync(tmp, path);
+        renameSync(tmp, target);
       } catch (e) {
         try {
           unlinkSync(tmp);
         } catch {
         }
-        if (typeof e?.message === "string") e.message = e.message.split(tmp).join(path);
+        if (typeof e?.message === "string") e.message = e.message.split(tmp).join(path).split(target).join(path);
         throw e;
       }
     },
@@ -345,11 +350,12 @@ async function main(argv, env = process.env, { out, err, cwd = process.cwd(), st
     const folderErr2 = await ensureFolder(io, r.notesDir);
     if (folderErr2) return failed(folderErr2);
     const repoTop = git(cwd, ["rev-parse", "--show-toplevel"]);
+    const body = String(await stdin()).replace(/^\uFEFF/, "");
     const res2 = await createNote(io, {
       notesDir: r.notesDir,
       pattern: settings.noteName,
       title: arg,
-      body: await stdin(),
+      body,
       source: "agent",
       repo: repoTop ? basename(repoTop) : void 0,
       branch: git(cwd, ["branch", "--show-current"]),

@@ -20,15 +20,16 @@ EOF
 
 With no body, end the command with `</dev/null`: `{{NOTES}} add "Short title" </dev/null`. Without a heredoc, a pipe or `</dev/null`, the command waits forever for input.
 
-In PowerShell (no heredoc, no `/dev/null`), pipe the body in with a here-string, or pipe `""` for no body:
+In PowerShell (no heredoc, no `/dev/null`), pipe the body in with a here-string, or pipe `""` for no body. Windows PowerShell 5.1 sends ASCII to programs unless told otherwise; the `$OutputEncoding` line keeps accents and other scripts:
 
 ```
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 @'
 What it is, why it matters, and where it came from.
 '@ | {{NOTES}} add "Short title"
 ```
 
-`"" | {{NOTES}} add "Short title"`
+`$OutputEncoding = [System.Text.UTF8Encoding]::new($false); "" | {{NOTES}} add "Short title"`
 
 The command prints the new file's path. Write a title of a few words and a body that stands alone: someone reading it next month, without this conversation, should understand it.
 
