@@ -55,11 +55,13 @@ function tooBigText(text) {
 
 // Whether the open note may be written: not too large, not opened read-only (an editor that didn't load its text).
 const editable = (note) => Boolean(note && !note.tooBig && !note.readOnly);
-// The editor's text against the disk's, line endings aside (an editor may keep only "\n" from a "\r\n" file).
-const lf = (text) => text.replace(/\r\n/g, "\n");
+// The editor's text against the disk's, line endings aside (an editor may turn "\r\n" or a classic-Mac "\r" into "\n").
+const lf = (text) => text.replace(/\r\n?/g, "\n");
 const sameText = (a, b) => a === b || (typeof a === "string" && typeof b === "string" && lf(a) === lf(b));
-// `text` in the line endings of `disk`: a file with any "\r\n" is written with "\r\n" throughout, any other with "\n".
-const toEol = (text, disk) => (typeof disk === "string" && disk.includes("\r\n") ? lf(text).replace(/\n/g, "\r\n") : lf(text));
+// `text` in the line endings of `disk`: "\r\n" throughout when the file has any "\r\n", "\r" for a classic-Mac file (a
+// "\r" and no "\n" at all), else "\n" (a stray "\r" in an LF file doesn't make it classic Mac).
+const eolOf = (disk) => (typeof disk !== "string" ? "\n" : disk.includes("\r\n") ? "\r\n" : disk.includes("\r") && !disk.includes("\n") ? "\r" : "\n");
+const toEol = (text, disk) => lf(text).replace(/\n/g, eolOf(disk));
 const EDITOR_FAILED = "This editor didn't load the note's text; opened read-only — Open in Obsidian";
 
 export default class Notes extends View {

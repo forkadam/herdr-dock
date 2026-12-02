@@ -1157,3 +1157,46 @@ test("CRLF: closing the page writes pending typing in \\r\\n", async () => {
   await p.close(cx);
   assert.equal(herdr.data.files.get(A), "c\r\n");
 });
+
+// Opens Alpha (holding `text`) with an editor that turns every "\r\n" and lone "\r" into "\n".
+async function openWithNewlineEditor(text) {
+  const base = await import("gpui-base");
+  const real = base.EditorState.new;
+  const nl = (v) => String(v ?? "").replace(/\r\n?/g, "\n");
+  base.EditorState.new = (o) => {
+    const e = real({ ...o, value: nl(o?.value) });
+    const set = e.set_value;
+    e.set_value = function (v) { set.call(this, nl(v)); };
+    return e;
+  };
+  let r;
+  try {
+    r = await notesPage({ [A]: text, [B]: B_TEXT });
+    await r.p.openNote("2026-11-30 Alpha.md", cx);
+  } finally { base.EditorState.new = real; }
+  return r;
+}
+
+test("CR: a classic-Mac (\\r-only) note opens editable, with nothing unsaved and nothing written", async () => {
+  const { p, state } = await openWithNewlineEditor("a\rb\r");
+  assert.notEqual(p.editor, null);
+  assert.equal(p.note.readOnly, null);
+  assert.equal(p.unsaved(), false);
+  await p.flush();
+  assert.equal(state.writes.length, 0);
+});
+
+test("CR: typing in a classic-Mac note is saved with \\r line endings", async () => {
+  const { p } = await openWithNewlineEditor("a\rb\r");
+  p.editor.set_value("a\nb\nc\n");
+  await p.flush();
+  assert.equal(herdr.data.files.get(A), "a\rb\rc\r");
+  assert.equal(p.unsaved(), false);
+});
+
+test("CR: an LF note with one stray \\r is saved with \\n, not turned into a classic-Mac file", async () => {
+  const { p } = await openWithNewlineEditor("a\nb\rc\n");
+  p.editor.set_value("a\nb\nc\nd\n");
+  await p.flush();
+  assert.equal(herdr.data.files.get(A), "a\nb\nc\nd\n");
+});
