@@ -198,3 +198,15 @@ test("add drops a BOM at the start of the body", () => {
   assert.ok(!text.includes("﻿"));
   assert.match(text, /\n\nbody é 中\n$/);
 });
+
+test("nodeIo: when the link can't be resolved, the write fails and the link stays", async () => {
+  const dir = tmp();
+  const real = join(dir, "real.md");
+  const link = join(dir, "link.md");
+  writeFileSync(real, "a\n");
+  symlinkSync(real, link);
+  const io = nodeIo({ appHome: tmp(), home: tmp(), platform: "windows", realpath: () => { throw new Error("EISDIR"); } });
+  await assert.rejects(io.writeTextFile(link, "b", "a\n"), /couldn't follow the link/);
+  assert.ok(lstatSync(link).isSymbolicLink());
+  assert.equal(readFileSync(real, "utf8"), "a\n");
+});

@@ -3,7 +3,7 @@
 //   notes todo "<text>"   adds a line to the to-do file, tagged #agent
 //   notes where           prints the notes folder and the to-do file
 // Bundled into mods/dock-notes/notes.mjs. Exit codes: 0 ok, 1 usage, 2 Notes isn't set up, 3 the write was refused.
-import { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -23,10 +23,16 @@ const parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
 
 const PLATFORMS = { darwin: "macos", win32: "windows" };
 
+// A path's real file: node's JS realpath, then the OS's (the JS one fails on some Windows virtual drives).
+function resolveLink(path) {
+  try { return realpathSync(path); } catch { return realpathSync.native(path); }
+}
+const isLink = (path) => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
+
 // The io the store works through, backed by node's fs. Exported for tests. Its own stale refusals throw exactly
 // "stale". A replace is written to a temp file in the same folder and renamed over the file, so a reader (the page,
-// Obsidian) never sees half of it.
-export function nodeIo({ appHome, home, platform }) {
+// Obsidian) never sees half of it. realpath (tests) resolves a link to its file.
+export function nodeIo({ appHome, home, platform, realpath = resolveLink }) {
   return {
     appHome, home, platform,
     async readTextFile(path) {
@@ -48,7 +54,9 @@ export function nodeIo({ appHome, home, platform }) {
       if (current !== expected) throw new Error("stale");
       // A symlinked file (a to-do file linked from elsewhere) is replaced at its target, so the link stays a link.
       let target = path;
-      try { target = realpathSync(path); } catch { /* the file as named */ }
+      try { target = realpath(path); } catch {
+        if (isLink(path)) throw new Error(`couldn't follow the link ${path}`); // never replaced by a plain file
+      }
       const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${Date.now()}.tmp`);
       try {
         writeFileSync(tmp, text, { flag: "wx" });
