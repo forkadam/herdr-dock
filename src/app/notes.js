@@ -117,8 +117,9 @@ export async function main(argv, env = process.env, { out, err, cwd = process.cw
     const folderErr = await ensureFolder(io, r.notesDir);
     if (folderErr) return failed(folderErr);
     const repoTop = git(cwd, ["rev-parse", "--show-toplevel"]);
+    const body = String(await stdin()).replace(/^\uFEFF/, ""); // a BOM some shells put first
     const res = await createNote(io, {
-      notesDir: r.notesDir, pattern: settings.noteName, title: arg, body: await stdin(), source: "agent",
+      notesDir: r.notesDir, pattern: settings.noteName, title: arg, body, source: "agent",
       repo: repoTop ? basename(repoTop) : undefined, branch: git(cwd, ["branch", "--show-current"]), now: new Date(),
     });
     if (!res.ok) return failed(res.error);

@@ -189,3 +189,12 @@ test("nodeIo: a dangling symlink is stale, never replaced by a file", async () =
   await assert.rejects(io.writeTextFile(link, "x", ""), { message: "stale" });
   assert.ok(lstatSync(link).isSymbolicLink());
 });
+
+test("add drops a BOM at the start of the body", () => {
+  const s = setup();
+  const r = run(["add", "Bom"], { ...s, input: "﻿body é 中\n" });
+  assert.equal(r.status, 0, r.stderr);
+  const text = readFileSync(r.stdout.trim(), "utf8");
+  assert.ok(!text.includes("﻿"));
+  assert.match(text, /\n\nbody é 中\n$/);
+});

@@ -161,3 +161,10 @@ test("M3: notes-setup run through a symlink still runs", { skip: process.platfor
   assert.match(r.stdout, /wrote skill for Claude Code/);
   assert.ok(existsSync(join(env.DOCK_CLAUDE_HOME, "skills/dock-notes/SKILL.md")));
 });
+
+test("the PowerShell form sets a UTF-8 output encoding without BOM before piping", () => {
+  const set = template.match(/\$OutputEncoding = \[System\.Text\.UTF8Encoding\]::new\(\$false\)/g) ?? [];
+  assert.equal(set.length, 2);
+  assert.match(template, /\$OutputEncoding = \[System\.Text\.UTF8Encoding\]::new\(\$false\)\n@'\n[\s\S]*?\n'@ \| \{\{NOTES\}\} add "[^"]+"/);
+  assert.match(template, /\$OutputEncoding = \[System\.Text\.UTF8Encoding\]::new\(\$false\); "" \| \{\{NOTES\}\} add "[^"]+"/);
+});
