@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, readdirSync, chmodSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, readdirSync, chmodSync, statSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, basename } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -164,4 +164,28 @@ test("a read-only folder with a writable to-do file named Stale: exit 3, not a s
     const r = run(["todo", "b"], s);
     assert.equal(r.status, 3, r.stderr);
   } finally { chmodSync(dir, 0o700); }
+});
+
+test("nodeIo: replacing a symlinked file writes through to the target and keeps the link", async () => {
+  const realDir = tmp();
+  const linkDir = tmp();
+  const real = join(realDir, "real.md");
+  const link = join(linkDir, "link.md");
+  writeFileSync(real, "a\n");
+  symlinkSync(real, link);
+  const io = nodeIo({ appHome: tmp(), home: tmp(), platform: "macos" });
+  await io.writeTextFile(link, "b\n", "a\n");
+  assert.ok(lstatSync(link).isSymbolicLink());
+  assert.equal(readFileSync(real, "utf8"), "b\n");
+  assert.deepEqual(readdirSync(realDir).filter((n) => n.endsWith(".tmp")), []);
+  assert.deepEqual(readdirSync(linkDir).filter((n) => n.endsWith(".tmp")), []);
+});
+
+test("nodeIo: a dangling symlink is stale, never replaced by a file", async () => {
+  const dir = tmp();
+  const link = join(dir, "link.md");
+  symlinkSync(join(dir, "missing.md"), link);
+  const io = nodeIo({ appHome: tmp(), home: tmp(), platform: "macos" });
+  await assert.rejects(io.writeTextFile(link, "x", ""), { message: "stale" });
+  assert.ok(lstatSync(link).isSymbolicLink());
 });

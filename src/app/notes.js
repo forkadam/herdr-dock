@@ -46,14 +46,17 @@ export function nodeIo({ appHome, home, platform }) {
       let current = null;
       try { current = readFileSync(path, "utf8"); } catch (e) { if (e.code !== "ENOENT") throw e; }
       if (current !== expected) throw new Error("stale");
-      const tmp = join(dirname(path), `.${basename(path)}.${process.pid}.${Date.now()}.tmp`);
+      // A symlinked file (a to-do file linked from elsewhere) is replaced at its target, so the link stays a link.
+      let target = path;
+      try { target = realpathSync(path); } catch { /* the file as named */ }
+      const tmp = join(dirname(target), `.${basename(target)}.${process.pid}.${Date.now()}.tmp`);
       try {
         writeFileSync(tmp, text, { flag: "wx" });
-        try { chmodSync(tmp, statSync(path).mode & 0o7777); } catch { /* keep the default mode */ }
-        renameSync(tmp, path);
+        try { chmodSync(tmp, statSync(target).mode & 0o7777); } catch { /* keep the default mode */ }
+        renameSync(tmp, target);
       } catch (e) {
         try { unlinkSync(tmp); } catch { /* never made, or already renamed */ }
-        if (typeof e?.message === "string") e.message = e.message.split(tmp).join(path); // the file's path, as the store expects
+        if (typeof e?.message === "string") e.message = e.message.split(tmp).join(path).split(target).join(path); // the file's path, as the store expects
         throw e;
       }
     },
