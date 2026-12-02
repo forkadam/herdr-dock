@@ -55,6 +55,11 @@ function tooBigText(text) {
 
 // Whether the open note may be written: not too large, not opened read-only (an editor that didn't load its text).
 const editable = (note) => Boolean(note && !note.tooBig && !note.readOnly);
+// The editor's text against the disk's, line endings aside (an editor may keep only "\n" from a "\r\n" file).
+const lf = (text) => text.replace(/\r\n/g, "\n");
+const sameText = (a, b) => a === b || (typeof a === "string" && typeof b === "string" && lf(a) === lf(b));
+// `text` in the line endings of `disk` (a file with any "\r\n" is written with "\r\n" throughout).
+const toEol = (text, disk) => (typeof disk === "string" && disk.includes("\r\n") ? lf(text).replace(/\n/g, "\r\n") : text);
 const EDITOR_FAILED = "This editor didn't load the note's text; opened read-only — Open in Obsidian";
 
 export default class Notes extends View {
@@ -134,7 +139,7 @@ export default class Notes extends View {
     const note = this.note;
     if (this.writing || this.conflict || !editable(note) || !this.editor) return;
     const text = this.editor.value();
-    if (text !== note.disk) await this.writeNote(note, text);
+    if (!sameText(text, note.disk)) await this.writeNote(note, text);
   }
 
   // Runs f(cx) as a task (a click or a key can't await), then redraws. A throw is logged and shown on the current tab.
@@ -390,10 +395,10 @@ export default class Notes extends View {
       return;
     }
     const current = this.editor.value();
-    if (current === note.disk) {
+    if (sameText(current, note.disk)) {
       if (text === null) this.closeNote();
       else { note.disk = text; this.setEditorText(text); }
-    } else if (text === current) note.disk = text;
+    } else if (sameText(text, current)) note.disk = text;
     else this.conflict = { diskText: text };
   }
 
@@ -419,14 +424,14 @@ export default class Notes extends View {
 
   // Whether the open note has typing not yet on disk.
   unsaved() {
-    return Boolean(editable(this.note) && this.editor && this.editor.value() !== this.note.disk);
+    return Boolean(editable(this.note) && this.editor && !sameText(this.editor.value(), this.note.disk));
   }
 
   // Shows the disk's `text` in the editor. An editor that doesn't take it would have its old text saved over the
   // change: the note turns read-only instead (as openNote does) and is never written.
   setEditorText(text) {
-    if (this.editor.value() !== text) this.editor.set_value(text);
-    if (this.editor.value() !== text) {
+    if (!sameText(this.editor.value(), text)) this.editor.set_value(text);
+    if (!sameText(this.editor.value(), text)) {
       this.saveTimer?.cancel();
       this.saveTimer = null;
       this.editor.release?.();
@@ -492,7 +497,7 @@ export default class Notes extends View {
     // An editor that doesn't give back the text it was made with would have its own text saved over the note: the note
     // is shown read-only instead and never written.
     const editor = makeNoteEditor(text);
-    if (editor.value() !== text) {
+    if (!sameText(editor.value(), text)) {
       editor.release?.();
       this.note = { name, path, tooBig: false, readOnly: EDITOR_FAILED, disk: null };
       return;
@@ -546,7 +551,7 @@ export default class Notes extends View {
       const note = this.note;
       if (!editable(note) || !this.editor || this.conflict) return;
       const text = this.editor.value();
-      if (text === note.disk) return;
+      if (sameText(text, note.disk)) return;
       const write = this.writeNote(note, text);
       this.writing = write;
       let ok = false;
@@ -559,9 +564,10 @@ export default class Notes extends View {
   // it, else raises the conflict bar with the typing kept; a gone note (diskText null) always raises it.
   async writeNote(note, text) {
     if (!editable(note)) return false;
-    const r = await saveNote(this.io(), note.path, text, note.disk);
+    const out = toEol(text, note.disk); // the file keeps its own line endings
+    const r = await saveNote(this.io(), note.path, out, note.disk);
     if (r.ok) {
-      note.disk = text;
+      note.disk = out;
       this.saveError = null;
       return true;
     }

@@ -999,3 +999,59 @@ test("M6: a Set up that changed nothing shows the script's output", async () => 
   p.render(cx);
   assert.ok(texts().includes(p.agentsMessage));
 });
+
+// ---- CRLF notes ----
+
+const A_CRLF = A_TEXT.replace(/\n/g, "\r\n");
+
+// Opens Alpha (holding `text`) with an editor that, like some editors, keeps only "\n" line endings.
+async function openWithLfEditor(text) {
+  const base = await import("gpui-base");
+  const real = base.EditorState.new;
+  const lf = (v) => String(v ?? "").replace(/\r\n/g, "\n");
+  base.EditorState.new = (o) => {
+    const e = real({ ...o, value: lf(o?.value) });
+    const set = e.set_value;
+    e.set_value = function (v) { set.call(this, lf(v)); };
+    return e;
+  };
+  let r;
+  try {
+    r = await notesPage({ [A]: text, [B]: B_TEXT });
+    await r.p.openNote("2026-11-30 Alpha.md", cx);
+  } finally { base.EditorState.new = real; }
+  return r;
+}
+
+test("CRLF: a CRLF note opens editable in an editor that keeps only \\n, with nothing unsaved", async () => {
+  const { p, state } = await openWithLfEditor(A_CRLF);
+  assert.notEqual(p.editor, null);
+  assert.equal(p.note.readOnly, null);
+  assert.equal(p.unsaved(), false);
+  await p.flush();
+  assert.equal(state.writes.length, 0);
+});
+
+test("CRLF: typing in a CRLF note is saved with \\r\\n line endings", async () => {
+  const { p } = await openWithLfEditor(A_CRLF);
+  p.editor.set_value("x\ny\n");
+  await p.flush();
+  assert.equal(herdr.data.files.get(A), "x\r\ny\r\n");
+  assert.equal(p.unsaved(), false);
+});
+
+test("CRLF: a mixed-ending note saves typing (written with \\r\\n), never an endless stale", async () => {
+  const { p, state } = await openWithLfEditor("a\r\nb\n");
+  p.editor.set_value("a\nb\nc\n");
+  await p.flush();
+  assert.equal(herdr.data.files.get(A), "a\r\nb\r\nc\r\n");
+  assert.equal(state.writes.length, 1);
+});
+
+test("CRLF: an editor that keeps \\r\\n is unchanged", async () => {
+  const { p } = await openA({ [A]: A_CRLF });
+  assert.equal(p.note.readOnly, null);
+  p.editor.set_value("q\r\n");
+  await p.flush();
+  assert.equal(herdr.data.files.get(A), "q\r\n");
+});
