@@ -58,8 +58,8 @@ const editable = (note) => Boolean(note && !note.tooBig && !note.readOnly);
 // The editor's text against the disk's, line endings aside (an editor may keep only "\n" from a "\r\n" file).
 const lf = (text) => text.replace(/\r\n/g, "\n");
 const sameText = (a, b) => a === b || (typeof a === "string" && typeof b === "string" && lf(a) === lf(b));
-// `text` in the line endings of `disk` (a file with any "\r\n" is written with "\r\n" throughout).
-const toEol = (text, disk) => (typeof disk === "string" && disk.includes("\r\n") ? lf(text).replace(/\n/g, "\r\n") : text);
+// `text` in the line endings of `disk`: a file with any "\r\n" is written with "\r\n" throughout, any other with "\n".
+const toEol = (text, disk) => (typeof disk === "string" && disk.includes("\r\n") ? lf(text).replace(/\n/g, "\r\n") : lf(text));
 const EDITOR_FAILED = "This editor didn't load the note's text; opened read-only — Open in Obsidian";
 
 export default class Notes extends View {

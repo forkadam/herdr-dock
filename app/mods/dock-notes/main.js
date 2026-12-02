@@ -656,7 +656,7 @@ function tooBigText(text) {
 var editable = (note) => Boolean(note && !note.tooBig && !note.readOnly);
 var lf = (text) => text.replace(/\r\n/g, "\n");
 var sameText = (a, b) => a === b || typeof a === "string" && typeof b === "string" && lf(a) === lf(b);
-var toEol = (text, disk) => typeof disk === "string" && disk.includes("\r\n") ? lf(text).replace(/\n/g, "\r\n") : text;
+var toEol = (text, disk) => typeof disk === "string" && disk.includes("\r\n") ? lf(text).replace(/\n/g, "\r\n") : lf(text);
 var EDITOR_FAILED = "This editor didn't load the note's text; opened read-only \u2014 Open in Obsidian";
 var Notes = class extends View {
   init(_props, cx) {

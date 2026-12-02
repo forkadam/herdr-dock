@@ -1023,6 +1023,29 @@ async function openWithLfEditor(text) {
   return r;
 }
 
+test("CRLF: an LF note in an editor that hands back \\r\\n is saved as LF, not turned into CRLF", async () => {
+  const base = await import("gpui-base");
+  const real = base.EditorState.new;
+  const crlf = (v) => String(v ?? "").replace(/\r?\n/g, "\r\n");
+  base.EditorState.new = (o) => {
+    const e = real({ ...o, value: crlf(o?.value) });
+    const set = e.set_value;
+    e.set_value = function (v) { set.call(this, crlf(v)); };
+    return e;
+  };
+  let r;
+  try {
+    r = await notesPage({ [A]: A_TEXT, [B]: B_TEXT });
+    await r.p.openNote("2026-11-30 Alpha.md", cx);
+  } finally { base.EditorState.new = real; }
+  const { p } = r;
+  assert.equal(p.note.readOnly, null);
+  p.editor.set_value("x\ny\n");
+  await p.flush();
+  assert.equal(herdr.data.files.get(A), "x\ny\n");
+  assert.equal(p.unsaved(), false);
+});
+
 test("CRLF: a CRLF note opens editable in an editor that keeps only \\n, with nothing unsaved", async () => {
   const { p, state } = await openWithLfEditor(A_CRLF);
   assert.notEqual(p.editor, null);
