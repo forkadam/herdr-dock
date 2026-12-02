@@ -162,9 +162,11 @@ test("M3: notes-setup run through a symlink still runs", { skip: process.platfor
   assert.ok(existsSync(join(env.DOCK_CLAUDE_HOME, "skills/dock-notes/SKILL.md")));
 });
 
-test("the PowerShell form sets a UTF-8 output encoding without BOM before piping", () => {
-  const set = template.match(/\$OutputEncoding = \[System\.Text\.UTF8Encoding\]::new\(\$false\)/g) ?? [];
-  assert.equal(set.length, 2);
-  assert.match(template, /\$OutputEncoding = \[System\.Text\.UTF8Encoding\]::new\(\$false\)\n@'\n[\s\S]*?\n'@ \| \{\{NOTES\}\} add "[^"]+"/);
-  assert.match(template, /\$OutputEncoding = \[System\.Text\.UTF8Encoding\]::new\(\$false\); "" \| \{\{NOTES\}\} add "[^"]+"/);
+test("the PowerShell form sets UTF-8 without BOM both ways (what it sends and what it reads back) before piping", () => {
+  const SET = "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding";
+  const esc = SET.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  assert.equal(template.split(SET).length - 1, 2);
+  assert.match(template, new RegExp(`${esc}\n@'\n[\\s\\S]*?\n'@ \\| \\{\\{NOTES\\}\\} add "[^"]+"`));
+  assert.match(template, new RegExp(`${esc}; "" \\| \\{\\{NOTES\\}\\} add "[^"]+"`));
+  assert.match(template, /printed path/);
 });
