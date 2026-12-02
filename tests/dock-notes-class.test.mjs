@@ -1115,3 +1115,45 @@ test("M6: a reinstall that rewrote one skill shows why another tool was skipped"
   await cx.last;
   assert.equal(p.agentsMessage, "skill: no C:/home/.codex; Codex skipped");
 });
+
+test("CRLF: a CRLF note changed elsewhere is reloaded quietly, with nothing unsaved and nothing written", async () => {
+  const { p, state } = await openWithLfEditor(A_CRLF);
+  herdr.data.files.set(A, "n\r\new\r\n");
+  await p.rereadNote();
+  assert.equal(p.conflict, null);
+  assert.equal(p.editor.value(), "n\new\n");
+  assert.equal(p.unsaved(), false);
+  await p.flush();
+  assert.equal(state.writes.length, 0);
+});
+
+test("CRLF: with typing, a change elsewhere raises the bar; Use theirs takes it with nothing written", async () => {
+  const { p, state } = await openWithLfEditor(A_CRLF);
+  p.editor.set_value("mine\n");
+  herdr.data.files.set(A, "theirs\r\n");
+  await p.rereadNote();
+  assert.deepEqual(p.conflict, { diskText: "theirs\r\n" });
+  await p.useTheirs(cx);
+  assert.equal(p.conflict, null);
+  assert.equal(p.editor.value(), "theirs\n");
+  assert.equal(p.unsaved(), false);
+  await p.flush();
+  assert.equal(state.writes.length, 0);
+});
+
+test("CRLF: Keep mine writes the typing over the change, in \\r\\n", async () => {
+  const { p } = await openWithLfEditor(A_CRLF);
+  p.editor.set_value("mine\n");
+  herdr.data.files.set(A, "theirs\r\n");
+  await p.rereadNote();
+  await p.keepMine(cx);
+  assert.equal(herdr.data.files.get(A), "mine\r\n");
+  assert.equal(p.unsaved(), false);
+});
+
+test("CRLF: closing the page writes pending typing in \\r\\n", async () => {
+  const { p } = await openWithLfEditor(A_CRLF);
+  p.editor.set_value("c\n");
+  await p.close(cx);
+  assert.equal(herdr.data.files.get(A), "c\r\n");
+});
