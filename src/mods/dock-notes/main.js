@@ -422,8 +422,21 @@ export default class Notes extends View {
     return Boolean(editable(this.note) && this.editor && this.editor.value() !== this.note.disk);
   }
 
+  // Shows the disk's `text` in the editor. An editor that doesn't take it would have its old text saved over the
+  // change: the note turns read-only instead (as openNote does) and is never written.
   setEditorText(text) {
     if (this.editor.value() !== text) this.editor.set_value(text);
+    if (this.editor.value() !== text) {
+      this.saveTimer?.cancel();
+      this.saveTimer = null;
+      this.editor.release?.();
+      this.editor = null;
+      this.conflict = null;
+      this.previewText = "";
+      this.note.readOnly = EDITOR_FAILED;
+      this.note.disk = null;
+      return;
+    }
     if (this.mode === "preview") this.previewText = text;
   }
 

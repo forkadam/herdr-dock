@@ -874,6 +874,50 @@ test("C1: an editor that doesn't hold the note's text opens the note read-only, 
   assert.equal(state.writes.length, 0);
 });
 
+// An editor whose set_value is ignored: value() keeps giving back the old text.
+const EDITOR_FAILED_TEXT = "This editor didn't load the note's text; opened read-only — Open in Obsidian";
+function deafToSetValue(editor) {
+  editor.set_value = () => {};
+  editor.released = false;
+  editor.release = function () { this.released = true; return true; };
+  return editor;
+}
+
+test("C1 set_value: a changed-elsewhere note the editor won't take turns read-only, and the old text is never written", async () => {
+  const { p, state } = await openA();
+  const editor = deafToSetValue(p.editor);
+  herdr.data.files.set(A, "theirs");
+  await p.rereadNote();
+  assert.equal(p.editor, null);
+  assert.equal(editor.released, true);
+  assert.equal(p.note.readOnly, EDITOR_FAILED_TEXT);
+  assert.equal(p.note.disk, null);
+  await p.flush();
+  p.showTab("todo", cx);
+  await cx.last;
+  assert.equal(state.writes.length, 0);
+  assert.equal(herdr.data.files.get(A), "theirs");
+});
+
+test("C1 set_value: Use theirs with an editor that won't take the text turns read-only, and Keep mine's text is never written", async () => {
+  const { p, state } = await openA();
+  herdr.data.files.set(A, "theirs");
+  p.editor.set_value("mine");
+  await p.flush();
+  assert.deepEqual(p.conflict, { diskText: "theirs" });
+  const editor = deafToSetValue(p.editor);
+  await p.useTheirs(cx);
+  assert.equal(p.conflict, null);
+  assert.equal(p.editor, null);
+  assert.equal(editor.released, true);
+  assert.equal(p.note.readOnly, EDITOR_FAILED_TEXT);
+  await p.flush();
+  p.showTab("todo", cx);
+  await cx.last;
+  assert.equal(state.writes.length, 1); // only the refused first try
+  assert.equal(herdr.data.files.get(A), "theirs");
+});
+
 test("I1: the folder watch is armed through reload(cx) (no kept cx), and a failing arm never blocks the listing", async () => {
   const calls = watchDouble();
   const { p } = await notesPage({ [A]: A_TEXT });
