@@ -1055,3 +1055,17 @@ test("CRLF: an editor that keeps \\r\\n is unchanged", async () => {
   await p.flush();
   assert.equal(herdr.data.files.get(A), "q\r\n");
 });
+
+test("F1: a task that fails after a tab switch shows its message on the tab it started from", async () => {
+  const { p } = await notesPage();
+  const c = { ...cx, spawn: (f) => { c.last = f(c); }, notify() {} };
+  const log = console.log;
+  console.log = () => {};
+  try {
+    p.tab = "todo";
+    p.run(c, async () => { p.tab = "notes"; throw new Error("todo said no"); });
+    await c.last;
+  } finally { console.log = log; }
+  assert.equal(p.todoMessage, "todo said no");
+  assert.equal(p.noteMessage, null);
+});

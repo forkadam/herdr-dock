@@ -142,23 +142,25 @@ export default class Notes extends View {
     if (!sameText(text, note.disk)) await this.writeNote(note, text);
   }
 
-  // Runs f(cx) as a task (a click or a key can't await), then redraws. A throw is logged and shown on the current tab.
+  // Runs f(cx) as a task (a click or a key can't await), then redraws. A throw is logged and shown on the tab the task
+  // started from, even when another tab is showing by then.
   run(cx, f) {
+    const tab = this.tab;
     cx.spawn(async (cx) => {
       try {
         await f(cx);
       } catch (e) {
         console.log(`dock-notes: ${msg(e)}`);
-        this.showError(msg(e));
+        this.showError(msg(e), tab);
       }
       cx.notify();
     });
   }
 
-  // The current tab's message line.
-  showError(text) {
-    if (this.tab === "notes") this.noteMessage = text;
-    else if (this.tab === "todo") this.todoMessage = text;
+  // A tab's message line (the current tab's by default).
+  showError(text, tab = this.tab) {
+    if (tab === "notes") this.noteMessage = text;
+    else if (tab === "todo") this.todoMessage = text;
     else this.formMessage = text;
   }
 
