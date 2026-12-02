@@ -211,3 +211,18 @@ test("nodeIo: when the link can't be resolved, the write fails and the link stay
   assert.ok(lstatSync(link).isSymbolicLink());
   assert.equal(readFileSync(real, "utf8"), "a\n");
 });
+
+test("todo on a to-do file it isn't allowed to read exits 3 (ask the person)", { skip: process.platform === "win32" || process.getuid?.() === 0 }, () => {
+  const s = setup();
+  const dir = join(s.vault, "Quick Notes");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "To-do.md");
+  writeFileSync(file, "- [ ] mine\n");
+  chmodSync(file, 0o000);
+  try {
+    const r = run(["todo", "x"], s);
+    assert.equal(r.status, 3, r.stderr);
+    assert.match(r.stderr, /refused \(EACCES\)/);
+  } finally { chmodSync(file, 0o644); }
+  assert.equal(readFileSync(file, "utf8"), "- [ ] mine\n");
+});

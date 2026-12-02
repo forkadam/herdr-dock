@@ -150,12 +150,14 @@ export async function trashNote(io, vault, path) {
 }
 
 // Reads the to-do file (missing: ""), applies change(text) and writes it back; one re-read and re-apply after a stale
-// write. change -> null means the line is gone.
+// write. change -> null means the line is gone. A file that can't be read is never written.
 export async function updateTodoFile(io, todoPath, change) {
   let lastError = "That to-do changed in another app";
   let neverThere = true; // every read found no file, yet creating it was refused: something else is at the path
   for (let round = 0; round < 2; round++) {
-    const raw = await io.readTextFile(todoPath).catch(() => null);
+    let readError = null; // a missing file reads as null; a throw is a file that is there but can't be read
+    const raw = await io.readTextFile(todoPath).catch((e) => { readError = e; return null; });
+    if (readError) return { ok: false, error: `couldn't read the to-do file: ${msg(readError)}` };
     if (raw !== null) neverThere = false;
     const next = change(raw ?? "");
     if (next === null) return { ok: false, gone: true, error: "That to-do changed in another app" };

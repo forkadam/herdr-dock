@@ -293,3 +293,14 @@ test("updateTodoFile: a missing file whose create is refused twice says somethin
   assert.equal(r.ok, false);
   assert.equal(r.error, "Couldn't create /v/To-do.md: something is already there (a broken link or a folder?)");
 });
+
+test("updateTodoFile: a to-do file that can't be read says so (with the error) and is never written", async () => {
+  const io = fakeIo();
+  io.readTextFile = async () => { throw new Error("EACCES: permission denied, open '/v/To-do.md'"); };
+  let wrote = false;
+  io.writeTextFile = async () => { wrote = true; };
+  const r = await updateTodoFile(io, "/v/To-do.md", (t) => t + "- [ ] x\n");
+  assert.equal(r.ok, false);
+  assert.equal(r.error, "couldn't read the to-do file: EACCES: permission denied, open '/v/To-do.md'");
+  assert.equal(wrote, false);
+});

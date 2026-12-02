@@ -213,7 +213,12 @@ async function updateTodoFile(io, todoPath, change) {
   let lastError = "That to-do changed in another app";
   let neverThere = true;
   for (let round = 0; round < 2; round++) {
-    const raw = await io.readTextFile(todoPath).catch(() => null);
+    let readError = null;
+    const raw = await io.readTextFile(todoPath).catch((e) => {
+      readError = e;
+      return null;
+    });
+    if (readError) return { ok: false, error: `couldn't read the to-do file: ${msg(readError)}` };
     if (raw !== null) neverThere = false;
     const next = change(raw ?? "");
     if (next === null) return { ok: false, gone: true, error: "That to-do changed in another app" };
