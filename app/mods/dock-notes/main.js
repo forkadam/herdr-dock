@@ -391,8 +391,10 @@ async function trashNote(io, vault, path) {
 }
 async function updateTodoFile(io, todoPath, change) {
   let lastError = "That to-do changed in another app";
+  let neverThere = true;
   for (let round = 0; round < 2; round++) {
     const raw = await io.readTextFile(todoPath).catch(() => null);
+    if (raw !== null) neverThere = false;
     const next = change(raw ?? "");
     if (next === null) return { ok: false, gone: true, error: "That to-do changed in another app" };
     if (raw !== null && next === raw) return { ok: true, text: next };
@@ -404,6 +406,7 @@ async function updateTodoFile(io, todoPath, change) {
       lastError = "The to-do file kept changing; try again";
     }
   }
+  if (neverThere) return { ok: false, error: `Couldn't create ${todoPath}: something is already there (a broken link or a folder?)` };
   return { ok: false, error: lastError };
 }
 
@@ -654,9 +657,10 @@ function tooBigText(text) {
   return n >= CUT_BYTES;
 }
 var editable = (note) => Boolean(note && !note.tooBig && !note.readOnly);
-var lf = (text) => text.replace(/\r\n/g, "\n");
+var lf = (text) => text.replace(/\r\n?/g, "\n");
 var sameText = (a, b) => a === b || typeof a === "string" && typeof b === "string" && lf(a) === lf(b);
-var toEol = (text, disk) => typeof disk === "string" && disk.includes("\r\n") ? lf(text).replace(/\n/g, "\r\n") : lf(text);
+var eolOf = (disk) => typeof disk !== "string" ? "\n" : disk.includes("\r\n") ? "\r\n" : disk.includes("\r") && !disk.includes("\n") ? "\r" : "\n";
+var toEol = (text, disk) => lf(text).replace(/\n/g, eolOf(disk));
 var EDITOR_FAILED = "This editor didn't load the note's text; opened read-only \u2014 Open in Obsidian";
 var Notes = class extends View {
   init(_props, cx) {
@@ -901,9 +905,9 @@ var Notes = class extends View {
     });
   }
   // ---- the agents' skill ----
-  // Set up / Remove: the setup script shipped with this mod, then the status read again. A Set up that wrote no skill
-  // and changed no tool's status (no tool folder found, a skill that isn't ours) shows what the script said; a plain
-  // reinstall says nothing more than the Agents line.
+  // Set up / Remove: the setup script shipped with this mod, then the status read again. A Set up that changed no
+  // tool's status shows the script's reasons (no tool folder found, a skill that isn't ours), never its "wrote skill"
+  // lines: a plain reinstall says nothing more than the Agents line.
   runSetup(remove, cx) {
     if (this.setupBusy) return;
     this.setupBusy = true;
@@ -922,7 +926,8 @@ var Notes = class extends View {
       } finally {
         this.setupBusy = false;
         await this.loadAgents();
-        if (said && statusOf(this.agents) === before && !/^wrote skill /m.test(said)) this.agentsMessage = said;
+        const reasons = (said ?? "").split(/\r?\n/).filter((l) => l.trim() && !l.startsWith("wrote skill ")).join("\n");
+        if (reasons && statusOf(this.agents) === before) this.agentsMessage = reasons;
         cx2.notify();
       }
     });

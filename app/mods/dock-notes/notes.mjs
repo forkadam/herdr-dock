@@ -1,5 +1,5 @@
 // src/app/notes.js
-import { chmodSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join as join2, resolve } from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -211,8 +211,10 @@ async function createNote(io, { notesDir, pattern, title, body, source, repo, br
 }
 async function updateTodoFile(io, todoPath, change) {
   let lastError = "That to-do changed in another app";
+  let neverThere = true;
   for (let round = 0; round < 2; round++) {
     const raw = await io.readTextFile(todoPath).catch(() => null);
+    if (raw !== null) neverThere = false;
     const next = change(raw ?? "");
     if (next === null) return { ok: false, gone: true, error: "That to-do changed in another app" };
     if (raw !== null && next === raw) return { ok: true, text: next };
@@ -224,6 +226,7 @@ async function updateTodoFile(io, todoPath, change) {
       lastError = "The to-do file kept changing; try again";
     }
   }
+  if (neverThere) return { ok: false, error: `Couldn't create ${todoPath}: something is already there (a broken link or a folder?)` };
   return { ok: false, error: lastError };
 }
 
@@ -236,7 +239,21 @@ var NOT_SET_UP = "Notes isn't set up: open the Notes page \u2192 Settings";
 var REFUSED = /\b(EACCES|EPERM|EROFS)\b/;
 var parentOf2 = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
 var PLATFORMS = { darwin: "macos", win32: "windows" };
-function nodeIo({ appHome, home, platform }) {
+function resolveLink(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return realpathSync.native(path);
+  }
+}
+var isLink = (path) => {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
+  }
+};
+function nodeIo({ appHome, home, platform, realpath = resolveLink }) {
   return {
     appHome,
     home,
@@ -268,8 +285,9 @@ function nodeIo({ appHome, home, platform }) {
       if (current !== expected) throw new Error("stale");
       let target = path;
       try {
-        target = realpathSync(path);
+        target = realpath(path);
       } catch {
+        if (isLink(path)) throw new Error(`couldn't follow the link ${path}`);
       }
       const tmp = join2(dirname(target), `.${basename(target)}.${process.pid}.${Date.now()}.tmp`);
       try {
