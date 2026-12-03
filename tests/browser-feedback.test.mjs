@@ -90,7 +90,7 @@ test("redact: real secret shapes", () => {
   assert.equal(redact("private_key: xyz"), "private_key: [redacted]");
   assert.equal(redact("authorization: bearer abc.def-123_xyz"), "authorization: bearer [redacted]");
   assert.equal(redact("id AKIAIOSFODNN7EXAMPLE ok"), "id [redacted] ok");
-  assert.equal(redact("id ASIAY34FZKBOKMUTVV7A ok"), "id [redacted] ok");
+  assert.equal(redact("id ASIAIOSFODNN7EXAMPLE ok"), "id [redacted] ok");
 });
 
 test("redact: ordinary words stay", () => {
