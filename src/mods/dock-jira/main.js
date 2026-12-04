@@ -17,7 +17,7 @@ import { ROW_FIELDS, withSearch } from "../../shared/jira/jql.js";
 import { ago, boardColumns, issueDetail, issueRow, latestOnly } from "../../shared/jira/model.js";
 import {
   CLEARED_VIEW, PAGE_SIZE, actionOutcome, afterProblem, canAssignToMe, commentReady, countFailure, countText, filterList, finishWork, keyColumnWidth, needsDetail,
-  boardProjects, dragColumns, keepMoved, stepFields, stepNeeds, dragStarted, dropPlan, dropTargets, pageState, refusedDropText, workflowStatuses, pickFilter, pollDue, previewTask, REFRESH_CAP, refreshSize, startTemplate, startWork, tabButtonWork, todayFailure, withComment,
+  boardProjects, dragColumns, keepMoved, stepFields, stepNeeds, dragStarted, dropPlan, dropTargets, pageState, refusedDropText, workflowStatuses, pickFilter, pollDue, previewTask, REFRESH_CAP, refreshSize, settleMoved, startTemplate, startWork, tabButtonWork, todayFailure, withComment,
 } from "../../shared/jira/page.js";
 import { jiraOptions, normalizeBaseUrl, parseSettings, settingsReload, siteName } from "../../shared/jira/settings.js";
 import { applyBlockJson, blockJson, canSave, draftProblems, draftReload, editField, fieldText, getAt, openDraft, setAt, toSettings } from "../../shared/jira/settings-draft.js";
@@ -271,7 +271,7 @@ export default class Jira extends View {
   tab() { return pickTab(this.tabs(), this.tabId ?? shared(TAB_KEY)); }
 
   // A tab's list, kept while Herdr runs so switching back finds it as it was. `seq`: its newest search wins.
-  // `moved`: key -> the row as moved, kept on the board in its new status until the tab's search changes.
+  // `moved`: key -> the row as moved, kept on the board in its new status through its move's own refresh (settleMoved).
   state(id) {
     if (!this.states.has(id)) {
       this.states.set(id, { rows: [], total: undefined, query: "", selected: null, fetchedAt: null, listProblem: null, loading: false, seq: latestOnly(), moved: new Map() });
@@ -453,6 +453,7 @@ export default class Jira extends View {
     const base = this.jira.settings.baseUrl;
     const rows = (r.data?.issues ?? []).map((i) => severityRow(i, base, tab.severity));
     s.rows = more ? [...s.rows, ...rows] : rows;
+    if (!more) s.moved = settleMoved(s.moved);
     s.total = r.data?.total;
     s.fetchedAt = Date.now();
     s.listProblem = null;

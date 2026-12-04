@@ -267,7 +267,7 @@ test("stepFields: what the move posts for the chosen value", () => {
   assert.deepEqual(stepFields("resolution", { name: "Done" }), { resolution: { name: "Done" } });
 });
 
-test("keepMoved: a card just moved stays on the board in its new status until the filter changes", () => {
+test("keepMoved: a card just moved stays on the board in its new status", () => {
   const rows = [{ key: "A-1", status: "In Review", category: "indeterminate" }, { key: "A-2", status: "To Do", category: "new" }];
   const moved = new Map([["A-1", { key: "A-1", status: "Done", category: "done" }], ["A-9", { key: "A-9", status: "Done", category: "done" }]]);
   assert.deepEqual(keepMoved(rows, moved).map((r) => `${r.key}:${r.status}`), ["A-1:Done", "A-2:To Do", "A-9:Done"]);
@@ -355,4 +355,30 @@ test("tabButtonWork: a Claude tab named after the label", () => {
   assert.deepEqual(tabButtonWork({ label: "Triage all", task: "/triage\\nall of them" }),
     { command: "tab.new", args: { name: "Triage all", argv: ["claude"], task: "/triage\nall of them" } });
   assert.equal(tabButtonWork(null), null);
+});
+
+import { settleMoved } from "../src/shared/jira/page.js";
+
+test("settleMoved: a moved card outlives its move's own refresh, then the next refresh drops it", () => {
+  const rows = [{ key: "A-1", status: "Open" }];
+  const moved = new Map([["A-2", { key: "A-2", status: "Handling" }]]);
+  // The move's own refresh: Jira no longer returns A-2 (resolved, reassigned); the card stays in its new status.
+  const afterOwn = settleMoved(moved);
+  assert.deepEqual(keepMoved(rows, afterOwn).map((r) => [r.key, r.status]), [["A-1", "Open"], ["A-2", "Handling"]]);
+  // Any later refresh: the card goes, and the list is Jira's again.
+  const afterNext = settleMoved(afterOwn);
+  assert.equal(afterNext.size, 0);
+  assert.deepEqual(keepMoved(rows, afterNext), rows);
+});
+
+test("settleMoved: a card Jira still lists shows Jira's row after the next refresh, not the moved one", () => {
+  const rows = [{ key: "A-1", status: "Resolved" }];
+  const once = settleMoved(new Map([["A-1", { key: "A-1", status: "Handling" }]]));
+  assert.equal(keepMoved(rows, once)[0].status, "Handling");
+  assert.deepEqual(keepMoved(rows, settleMoved(once)), rows);
+});
+
+test("settleMoved: no moves, nothing kept", () => {
+  assert.equal(settleMoved(new Map()).size, 0);
+  assert.equal(settleMoved(undefined).size, 0);
 });

@@ -277,3 +277,12 @@ export function keepMoved(rows, moved) {
   const have = new Set(rows.map((r) => r.key));
   return [...rows.map((r) => (moved.has(r.key) ? { ...r, ...moved.get(r.key) } : r)), ...[...moved.values()].filter((m) => !have.has(m.key))];
 }
+
+// The moved cards to keep once a refresh's rows land: a card stays through the first refresh after its move (the
+// move's own), and the next one drops it, so the list is Jira's again — a card Jira no longer returns (resolved,
+// assigned to someone else) leaves instead of staying until the search changes.
+export function settleMoved(moved) {
+  const out = new Map();
+  for (const [key, row] of moved ?? []) if (!row.settled) out.set(key, { ...row, settled: true });
+  return out;
+}

@@ -935,6 +935,11 @@ function keepMoved(rows, moved) {
   const have = new Set(rows.map((r) => r.key));
   return [...rows.map((r) => moved.has(r.key) ? { ...r, ...moved.get(r.key) } : r), ...[...moved.values()].filter((m) => !have.has(m.key))];
 }
+function settleMoved(moved) {
+  const out = /* @__PURE__ */ new Map();
+  for (const [key, row2] of moved ?? []) if (!row2.settled) out.set(key, { ...row2, settled: true });
+  return out;
+}
 
 // src/shared/path.js
 function slashPath(p) {
@@ -2890,7 +2895,7 @@ var Jira = class extends View {
     return pickTab(this.tabs(), this.tabId ?? shared2(TAB_KEY));
   }
   // A tab's list, kept while Herdr runs so switching back finds it as it was. `seq`: its newest search wins.
-  // `moved`: key -> the row as moved, kept on the board in its new status until the tab's search changes.
+  // `moved`: key -> the row as moved, kept on the board in its new status through its move's own refresh (settleMoved).
   state(id) {
     if (!this.states.has(id)) {
       this.states.set(id, { rows: [], total: void 0, query: "", selected: null, fetchedAt: null, listProblem: null, loading: false, seq: latestOnly(), moved: /* @__PURE__ */ new Map() });
@@ -3088,6 +3093,7 @@ var Jira = class extends View {
     const base = this.jira.settings.baseUrl;
     const rows = (r.data?.issues ?? []).map((i) => severityRow(i, base, tab.severity));
     s.rows = more ? [...s.rows, ...rows] : rows;
+    if (!more) s.moved = settleMoved(s.moved);
     s.total = r.data?.total;
     s.fetchedAt = Date.now();
     s.listProblem = null;
