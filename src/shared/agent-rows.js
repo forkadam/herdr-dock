@@ -54,7 +54,7 @@ export function spaceTags(list, branchOf) {
   return tags;
 }
 
-const URGENCY = { blocked: 4, done: 3, working: 2, idle: 1 };
+export const URGENCY = { blocked: 4, done: 3, working: 2, idle: 1 };
 
 // Spaces' rows (withAgents output) with each space row's children counted and a folded space's
 // children left out. A top-level space's children are every row up to the next top-level space (its
