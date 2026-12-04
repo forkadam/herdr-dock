@@ -5,8 +5,9 @@
 // tested under src/shared/jira/; this file draws and keeps state.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, Popover, ScrollHandle } from "gpui-base";
-import { appHome, checking, exec, focused, nextCommand, panes, pickFolder, props, readTextFile, run, setShared, shared, spaces, theme, window, writeTextFile } from "herdr";
+import { agents, appHome, checking, exec, focused, nextCommand, panes, pickFolder, props, readTextFile, run, setShared, shared, spaces, theme, window, writeTextFile } from "herdr";
 import { pageShown, showTerminal } from "../_page.js";
+import { agentStatus } from "../_agent.js";
 import { fitHeight, textHeight } from "../../shared/fit-height.js";
 import { createClient } from "../../shared/jira/client.js";
 import {
@@ -23,6 +24,7 @@ import { jiraOptions, normalizeBaseUrl, parseSettings, settingsReload, siteName 
 import { applyBlockJson, blockJson, canSave, draftProblems, draftReload, editField, fieldText, getAt, openDraft, setAt, toSettings } from "../../shared/jira/settings-draft.js";
 import { attentionLine, chipOf, chipWidth, colorOf, severityFields, severityRow, tint } from "../../shared/jira/severity.js";
 import { folderProbe, normPath, openCommand, parseFolderProbe, pickerChoices, pickerKey, pickerReason, probePaths, remember, spaceFor, startPlace } from "../../shared/jira/start-in.js";
+import { statusWord, terminalsTip, ticketTerminals } from "../../shared/jira/terminals.js";
 import { closedNeeded, columnDrop, laneCells, pickSprint, shownSprint, sprintCacheDue, sprintColumns, sprintJql, sprintMineJql, sprintRows } from "../../shared/jira/sprint.js";
 import { clearToken, loadJira, saveRawSettings, saveSettings, saveToken, syncCurlConfig } from "../../shared/jira/store.js";
 import {
@@ -168,6 +170,9 @@ export default class Jira extends View {
     this.actionMsg = null; // actionOutcome(): { ok, message, link? }
     // Board drag and drop: a press on a card, the drag once it moved, and a choice when several moves lead there.
     this.press = null; // { row, from: Point }
+    // Each ticket's Claude terminals, by the key their tab is named after (terminals.js), read from agents() once per
+    // draw (render), so rows, cards and the detail pane agree and a status change shows at the next draw.
+    this.terms = new Map();
     this.drag = null; // { row, transitions: "loading" | [..] | { problem }, targets: Set, over: status | null, at: Point | null }
     this.dropChoice = null; // { row, status, transitions }: shown in the column dropped on
     this.dropNote = null; // { status, text }: why a drop on a dimmed column did nothing, in that column
@@ -1777,11 +1782,50 @@ export default class Jira extends View {
       .child(div().w(70).flex_none().truncate().text_size(11.5).text_color(hot ? WARN : t.dim).child(r.priority ?? ""))
       .child(div().w(110).flex_none().truncate().text_size(11.5).text_color(r.assignee ? t.muted : t.dim).child(r.assignee ?? "Unassigned"))
       .child(div().w(34).flex_none().text_size(11.5).text_color(t.dim).child(ago(r.updatedMs, Date.now())))
+      // A fixed slot, so the columns line up whether or not the ticket has a terminal.
+      .child(h_flex().w(18).flex_none().items_center().justify_center().children([this.termMarker(t, r.key, "jira-row-term")].filter(Boolean)))
       .child(div().id(`jira-start-${r.key}`).size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
         .hover((st) => st.bg(t.raised ?? t.hover).text_color(t.foreground)).tooltip(`Start work on ${r.key}: a Claude tab with\n${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.startTask))}`)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.startWork(r, cx); })
         .child(svg("mods/dock-jira/play.svg").size(11)));
+  }
+
+  // A ticket's terminals on its row or card (`idPrefix`): the most urgent one's status; a click shows that terminal,
+  // and neither the click nor the press under it reaches the row or card (no select, no drag). Null: no terminal.
+  termMarker(t, key, idPrefix) {
+    const terms = this.terms.get(key);
+    if (!terms?.length) return null;
+    return div().id(`${idPrefix}-${key}`).size(18).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
+      .hover((s) => s.bg(t.raised ?? t.hover)).tooltip(terminalsTip(terms))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); this.focusTerminal(terms[0].pane, cx); })
+      .child(agentStatus(t, terms[0], true));
+  }
+
+  // The detail pane's Terminals: one line per terminal (status, tab, space, status word), most urgent first; a click
+  // shows it.
+  terminalLines(t, terms) {
+    return v_flex().gap(2)
+      .child(div().text_size(11.5).text_color(t.dim).child("Terminals"))
+      .children(terms.map((x) => h_flex().id(`jira-detail-term-${x.pane}`).h(26).px(6).gap(8).items_center().rounded(6).cursor_pointer()
+        .hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => this.focusTerminal(x.pane, cx))
+        .child(h_flex().w(16).flex_none().items_center().justify_center().child(agentStatus(t, x, true)))
+        .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(x.name))
+        .child(div().flex_none().max_w(120).truncate().text_size(11.5).text_color(t.dim).child(x.space ?? ""))
+        .child(div().flex_none().text_size(11.5).text_color(x.status === "blocked" ? t.blocked : t.dim).child(statusWord(x.status)))));
+  }
+
+  // Shows a ticket's terminal, as the Spaces and Agents panels do; a pane gone since the draw is said in the detail pane.
+  focusTerminal(pane, cx) {
+    try {
+      showTerminal();
+      run("pane.focus", { pane });
+    } catch (e) {
+      this.actionMsg = { ok: false, message: `Couldn't show the terminal: ${e?.message ?? e}` };
+      cx.notify();
+    }
   }
 
   // `id`: the button's (the list's own, or the attention box's).
@@ -1875,6 +1919,7 @@ export default class Jira extends View {
         .child(div().text_size(11.5).text_color(t.dim).child(r.key))
         .when(Boolean(r.priority), (el) => el.child(div().text_size(11).text_color(r.priority === "Highest" || r.priority === "High" ? WARN : t.dim).child(r.priority)))
         .child(div().flex_1())
+        .children([this.termMarker(t, r.key, "jira-card-term")].filter(Boolean))
         .child(div().text_size(11).text_color(t.dim).max_w(110).truncate().child(r.assignee ?? "Unassigned")));
   }
 
@@ -1993,6 +2038,7 @@ export default class Jira extends View {
               .child(svg("mods/workspace-chrome/chevron-down.svg").size(12))))
           .when(Boolean(finish), (el) => el.child(this.button(t, "jira-finish", "Finish", (cx) => this.finishWork(d, cx), { tip: `Opens a Claude tab named ${d.key} finish with:\n${finish.args.task}` })))
           .child(this.button(t, "jira-open", "Open in browser", () => this.openUrl(d.url))))
+        .when(Boolean(this.terms.get(d.key)?.length), (el) => el.child(this.terminalLines(t, this.terms.get(d.key))))
         .when(this.pendingStep?.key === d.key, (el) => el.child(this.stepBox(t)))
         .when(Boolean(this.actionMsg) || this.actionBusy === "transition", (el) => el.child(this.actionLine(t)))
         .child(v_flex().gap(4).text_size(12.5)
@@ -2074,6 +2120,7 @@ export default class Jira extends View {
 
   render() {
     const t = theme();
+    this.terms = ticketTerminals(agents());
     const state = checking() || !this.jira ? "setup"
       : pageState({ settings: this.jira.settings, token: this.jira.token, editing: this.settingsShown, connected: this.connected, problem: this.problem, checking: this.checkingNow });
     const root = v_flex().id("dock-jira").relative().size_full().min_h(0).bg(t.background).text_color(t.foreground)

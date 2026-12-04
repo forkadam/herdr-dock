@@ -1,7 +1,7 @@
 // src/mods/dock-jira/main.js
-import { View, div as div9, svg as svg4 } from "gpui-kit";
+import { View, div as div10, svg as svg5 } from "gpui-kit";
 import { h_flex as h_flex9, v_flex as v_flex8, InputState as InputState2, Input as Input2, Popover as Popover2, ScrollHandle } from "gpui-base";
-import { appHome, checking, exec, focused, nextCommand, panes, pickFolder, props, readTextFile, run, setShared as setShared2, shared as shared2, spaces, theme, window, writeTextFile } from "herdr";
+import { agents, appHome, checking, exec, focused, nextCommand, panes, pickFolder, props, readTextFile, run, setShared as setShared2, shared as shared2, spaces, theme, window, writeTextFile } from "herdr";
 
 // src/mods/_page.js
 import { setShared, shared } from "herdr";
@@ -14,6 +14,17 @@ function showTerminal() {
   if ((shared(PAGE_KEY) ?? null) !== null) setShared(PAGE_KEY, null);
 }
 var pageShown = (myMod) => shared(PAGE_KEY) === myMod;
+
+// src/mods/_agent.js
+import { div, image, svg } from "gpui-kit";
+function agentStatus(t, a, compact = false) {
+  const color = t[a.status] ?? t.dim;
+  if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
+  if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
+  if (a.status === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
+  if (a.status === "idle") return div().size(7).mx(3).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
+  return div().size(7).mx(3).flex_none().rounded(4).bg(a.status === "done" ? color : t.dim + "00");
+}
 
 // src/shared/fit-height.js
 function fitHeight({ rows = 0, rowH = 0, gap = 0, pad = 0, extra = 0, max = Infinity } = {}) {
@@ -1805,6 +1816,28 @@ function applyBlockJson(draft, path, text) {
 }
 var draftReload = (draft, fileText) => fileText === draft.base ? "same" : draft.dirty ? "conflict" : "load";
 
+// src/shared/agent-rows.js
+var URGENCY = { blocked: 4, done: 3, working: 2, idle: 1 };
+
+// src/shared/jira/terminals.js
+var KEY = /^([A-Z][A-Z0-9_]*-\d+)(?= |$)/;
+var WORDS = { blocked: "Needs you", done: "Done", working: "Working", idle: "Idle" };
+function ticketTerminals(list3) {
+  const byKey = /* @__PURE__ */ new Map();
+  for (const a of Array.isArray(list3) ? list3 : []) {
+    const key = KEY.exec(typeof a?.tab_name === "string" ? a.tab_name : "")?.[1];
+    if (!key) continue;
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push({ pane: a.pane, name: a.tab_name, space: a.space_name, status: a.status });
+  }
+  for (const terms of byKey.values()) {
+    terms.sort((x, y) => (URGENCY[y.status] ?? 0) - (URGENCY[x.status] ?? 0) || x.name.localeCompare(y.name));
+  }
+  return byKey;
+}
+var statusWord = (status) => WORDS[status] ?? status;
+var terminalsTip = (terms) => terms.map((x) => `${x.name} \xB7 ${x.space} \xB7 ${statusWord(x.status)}`).join("\n");
+
 // src/shared/jira/sprint.js
 var DAY_MS = 864e5;
 var KEEP_CLOSED = 5;
@@ -2054,7 +2087,7 @@ function openUrlCommand(platform, url) {
 }
 
 // src/mods/dock-jira/brief-view.js
-import { div, svg } from "gpui-kit";
+import { div as div2, svg as svg2 } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 var WARN = "#d29922";
 var BRIEF_MAX_H = 280;
@@ -2068,18 +2101,18 @@ var green = (t) => t.ansi2 ?? "#46a758";
 var red = (t) => t.ansi1 ?? "#e5484d";
 var stats = (t, ops) => {
   const { added, removed } = diffStats(ops);
-  return h_flex().flex_none().gap(6).text_size(11).child(div().text_color(green(t)).child(`+${added}`)).child(div().text_color(red(t)).child(`\u2212${removed}`));
+  return h_flex().flex_none().gap(6).text_size(11).child(div2().text_color(green(t)).child(`+${added}`)).child(div2().text_color(red(t)).child(`\u2212${removed}`));
 };
 function diffView(t, id, ops, full, showAll) {
   const shown = full ? ops : foldDiff(ops, CONTEXT);
   const line = (o, i) => {
     if (o.op === "skip") {
-      return div().id(`${id}-skip-${i}`).px(8).py(2).text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).tooltip("Show the whole text").on_click((_e, cx) => showAll(cx)).child(`\u22EF ${o.count} unchanged line${o.count === 1 ? "" : "s"}`);
+      return div2().id(`${id}-skip-${i}`).px(8).py(2).text_size(11.5).text_color(t.dim).cursor_pointer().hover((s) => s.text_color(t.foreground)).tooltip("Show the whole text").on_click((_e, cx) => showAll(cx)).child(`\u22EF ${o.count} unchanged line${o.count === 1 ? "" : "s"}`);
     }
     const add = o.op === "add", del = o.op === "del";
-    return h_flex().items_start().gap(6).px(8).min_h(18).when(add, (el) => el.bg(`${green(t)}18`)).when(del, (el) => el.bg(`${red(t)}18`)).child(div().w(10).flex_none().text_color(add ? green(t) : del ? red(t) : t.dim).child(add ? "+" : del ? "\u2212" : " ")).child(div().flex_1().min_w(0).text_color(add || del ? t.foreground : t.muted).when(del, (el) => el.line_through()).child(o.text || " "));
+    return h_flex().items_start().gap(6).px(8).min_h(18).when(add, (el) => el.bg(`${green(t)}18`)).when(del, (el) => el.bg(`${red(t)}18`)).child(div2().w(10).flex_none().text_color(add ? green(t) : del ? red(t) : t.dim).child(add ? "+" : del ? "\u2212" : " ")).child(div2().flex_1().min_w(0).text_color(add || del ? t.foreground : t.muted).when(del, (el) => el.line_through()).child(o.text || " "));
   };
-  return v_flex().id(id).py(4).rounded(6).border_1().border_color(t.border).bg(t.background).text_size(12.3).children(shown.length ? shown.map(line) : [div().px(8).text_color(t.dim).child("No text on either side.")]);
+  return v_flex().id(id).py(4).rounded(6).border_1().border_color(t.border).bg(t.background).text_size(12.3).children(shown.length ? shown.map(line) : [div2().px(8).text_color(t.dim).child("No text on either side.")]);
 }
 function briefView(page, t) {
   const b = page.brief;
@@ -2089,12 +2122,12 @@ function briefView(page, t) {
   const newBugs = lists.bugs.filter((x) => x.unread).length;
   const unread = lists.changed.length + lists.sprint.length + newBugs;
   const keyW = keyColumnWidth([...lists.changed, ...lists.sprint, ...lists.bugs].map((x) => x.key));
-  const row2 = (kind, item, why, fresh) => h_flex().id(`jira-brief-${kind}-${item.key}`).h(30).px(16).gap(10).flex_none().items_center().cursor_pointer().bg(page.selected === item.key ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => page.select(item.key, cx)).child(div().w(keyW).flex_none().truncate().text_size(12).text_color(t.dim).child(item.key)).child(div().flex_1().min_w(0).truncate().text_size(12.8).text_color(t.foreground).child(item.summary || item.key)).when(fresh, (el) => el.child(div().flex_none().px(5).rounded(4).border_1().border_color(WARN).text_size(10.5).text_color(WARN).child("new"))).child(div().flex_none().max_w(220).truncate().text_size(11.5).text_color(t.muted).child(why)).child(div().w(34).flex_none().text_size(11.5).text_color(t.dim).child(ago(item.at, now)));
+  const row2 = (kind, item, why, fresh) => h_flex().id(`jira-brief-${kind}-${item.key}`).h(30).px(16).gap(10).flex_none().items_center().cursor_pointer().bg(page.selected === item.key ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => page.select(item.key, cx)).child(div2().w(keyW).flex_none().truncate().text_size(12).text_color(t.dim).child(item.key)).child(div2().flex_1().min_w(0).truncate().text_size(12.8).text_color(t.foreground).child(item.summary || item.key)).when(fresh, (el) => el.child(div2().flex_none().px(5).rounded(4).border_1().border_color(WARN).text_size(10.5).text_color(WARN).child("new"))).child(div2().flex_none().max_w(220).truncate().text_size(11.5).text_color(t.muted).child(why)).child(div2().w(34).flex_none().text_size(11.5).text_color(t.dim).child(ago(item.at, now)));
   const section = (title, count, rows, none) => [
-    h_flex().h(28).px(16).pt(6).gap(6).flex_none().items_center().child(div().text_size(11.5).font_medium().text_color(t.muted).child(title)).child(div().text_size(11.5).text_color(t.dim).child(count)),
-    ...rows.length ? rows : [div().px(16).pb(4).text_size(12).text_color(t.dim).child(none)]
+    h_flex().h(28).px(16).pt(6).gap(6).flex_none().items_center().child(div2().text_size(11.5).font_medium().text_color(t.muted).child(title)).child(div2().text_size(11.5).text_color(t.dim).child(count)),
+    ...rows.length ? rows : [div2().px(16).pb(4).text_size(12).text_color(t.dim).child(none)]
   ];
-  const sections = !b.at ? [div().px(16).py(8).text_size(12.5).text_color(t.dim).child("Loading\u2026")] : [
+  const sections = !b.at ? [div2().px(16).py(8).text_size(12.5).text_color(t.dim).child("Loading\u2026")] : [
     ...section(
       "Changed",
       String(lists.changed.length),
@@ -2114,8 +2147,8 @@ function briefView(page, t) {
       "No high-priority bugs."
     )
   ];
-  const head = h_flex().h(38).px(16).gap(8).flex_none().items_center().child(div().text_size(13).font_semibold().child("Brief")).child(div().text_size(11.5).text_color(t.dim).child(b.sinceMs ? `since ${shortDate2(b.sinceMs)}` : "")).child(div().flex_1()).child(page.button(t, "jira-brief-read-all", "Mark all read", (cx) => page.markAllRead(cx), { enabled: unread > 0 }));
-  const failed = b.problem ? div().px(16).pb(4).text_size(12).text_color(t.blocked).child(`${PART[b.problem.part] ?? "The brief"}: ${problemText(b.problem)}`) : null;
+  const head = h_flex().h(38).px(16).gap(8).flex_none().items_center().child(div2().text_size(13).font_semibold().child("Brief")).child(div2().text_size(11.5).text_color(t.dim).child(b.sinceMs ? `since ${shortDate2(b.sinceMs)}` : "")).child(div2().flex_1()).child(page.button(t, "jira-brief-read-all", "Mark all read", (cx) => page.markAllRead(cx), { enabled: unread > 0 }));
+  const failed = b.problem ? div2().px(16).pb(4).text_size(12).text_color(t.blocked).child(`${PART[b.problem.part] ?? "The brief"}: ${problemText(b.problem)}`) : null;
   const scroll = page.scroll("today/brief");
   const list3 = v_flex().id("jira-brief-list").flex_1().min_h(0).overflow_y_scrollbar().pb(10).when(Boolean(scroll), (el) => el.track_scroll(scroll)).when(Boolean(failed), (el) => el.child(failed)).children(sections);
   const counts = [lists.changed.length, ...alone ? [] : [lists.sprint.length], lists.bugs.length];
@@ -2127,13 +2160,13 @@ function changeView(page, t) {
   const d = page.detail;
   const ch = page.change?.key === d.key ? page.change : null;
   const rc = page.recent?.key === d.key ? page.recent : null;
-  const label3 = (text) => div().text_size(11.5).font_medium().text_color(t.muted).child(text);
-  const note = (text, color = t.dim) => div().text_size(12).text_color(color).child(text);
+  const label3 = (text) => div2().text_size(11.5).font_medium().text_color(t.muted).child(text);
+  const note = (text, color = t.dim) => div2().text_size(12).text_color(color).child(text);
   const what = (() => {
     if (!ch) return null;
     const read = !isUnread("changed", ch.item, page.marks());
     const check = checkWork(ch.item, { template: page.options.checkTask, subtasks: page.subtasks.byParent });
-    return v_flex().id("jira-change").gap(8).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(read ? t.border : t.accent).child(h_flex().gap(8).items_center().child(label3("What changed")).child(div().flex_1()).child(stats(t, ch.ops))).child(note(editsText(ch.item.edits), t.muted)).child(diffView(t, "jira-change-diff", ch.ops, ch.full, (cx) => {
+    return v_flex().id("jira-change").gap(8).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(read ? t.border : t.accent).child(h_flex().gap(8).items_center().child(label3("What changed")).child(div2().flex_1()).child(stats(t, ch.ops))).child(note(editsText(ch.item.edits), t.muted)).child(diffView(t, "jira-change-diff", ch.ops, ch.full, (cx) => {
       ch.full = true;
       cx.notify();
     })).child(h_flex().gap(8).flex_wrap().child(page.button(t, "jira-change-read", read ? "Read" : "Mark read", (cx) => page.markRead(cx), { enabled: !read })).child(page.button(t, "jira-change-open", "Open in browser", () => page.openUrl(d.url))).child(page.button(
@@ -2145,8 +2178,8 @@ function changeView(page, t) {
 ${check?.args.task ?? ""}` }
     )));
   })();
-  const toggle = h_flex().id("jira-recent").h(24).gap(6).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(rc ? "Hide the recent changes" : "The description's edits by others since the brief's start, as diffs").on_click((_e, cx) => page.toggleRecent(d.key, cx)).child(svg(`mods/workspace-chrome/chevron-${rc ? "down" : "right"}.svg`).size(12).text_color(t.dim)).child(label3("Recent changes")).when(Boolean(rc?.sinceMs), (el) => el.child(div().text_size(11).text_color(t.dim).child(`since ${shortDate2(rc.sinceMs)}`)));
-  const edits = !rc ? [] : rc.edits === "loading" ? [note("Asking Jira\u2026")] : !Array.isArray(rc.edits) ? [note(problemText(rc.edits.problem), t.blocked)] : !rc.edits.length ? [note("No description edits by others in that time.")] : rc.edits.map((e, i) => v_flex().gap(6).child(h_flex().gap(8).items_center().child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(`${e.author || "Someone"} \xB7 ${dateTime(e.at)}`)).child(stats(t, e.ops))).child(diffView(t, `jira-recent-diff-${i}`, e.ops, rc.full.has(i), (cx) => {
+  const toggle = h_flex().id("jira-recent").h(24).gap(6).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(rc ? "Hide the recent changes" : "The description's edits by others since the brief's start, as diffs").on_click((_e, cx) => page.toggleRecent(d.key, cx)).child(svg2(`mods/workspace-chrome/chevron-${rc ? "down" : "right"}.svg`).size(12).text_color(t.dim)).child(label3("Recent changes")).when(Boolean(rc?.sinceMs), (el) => el.child(div2().text_size(11).text_color(t.dim).child(`since ${shortDate2(rc.sinceMs)}`)));
+  const edits = !rc ? [] : rc.edits === "loading" ? [note("Asking Jira\u2026")] : !Array.isArray(rc.edits) ? [note(problemText(rc.edits.problem), t.blocked)] : !rc.edits.length ? [note("No description edits by others in that time.")] : rc.edits.map((e, i) => v_flex().gap(6).child(h_flex().gap(8).items_center().child(div2().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(`${e.author || "Someone"} \xB7 ${dateTime(e.at)}`)).child(stats(t, e.ops))).child(diffView(t, `jira-recent-diff-${i}`, e.ops, rc.full.has(i), (cx) => {
     rc.full.add(i);
     cx.notify();
   })));
@@ -2154,7 +2187,7 @@ ${check?.args.task ?? ""}` }
 }
 
 // src/mods/dock-jira/sprint-view.js
-import { div as div2, svg as svg2 } from "gpui-kit";
+import { div as div3, svg as svg3 } from "gpui-kit";
 import { h_flex as h_flex2, v_flex as v_flex2, Popover } from "gpui-base";
 var MENU_W = 280;
 var MENU_MAX_H = 360;
@@ -2165,20 +2198,20 @@ function sprintMenu(page, t) {
   const sprints = [...sp.all, ...sp.closed ?? []];
   const items2 = sprintSeries(menuSprint(sp.current, sprints), sprints, sp.mine);
   const older = sp.closedAt != null ? null : sp.closedProblem ? "Couldn't load older sprints" : "Loading older sprints\u2026";
-  const item = (s) => h_flex2().id(`jira-sprint-item-${s.id}`).h(30).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer().bg(s.id === sp.shown?.id ? t.selected : t.popover).hover((st) => st.bg(t.hover)).on_click((_e, cx) => page.showSprint(s.id, cx)).child(div2().flex_1().min_w(0).truncate().child(s.name)).child(div2().flex_none().text_size(11).text_color(t.dim).child(s.id === sp.current?.id ? "current" : s.state));
+  const item = (s) => h_flex2().id(`jira-sprint-item-${s.id}`).h(30).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer().bg(s.id === sp.shown?.id ? t.selected : t.popover).hover((st) => st.bg(t.hover)).on_click((_e, cx) => page.showSprint(s.id, cx)).child(div3().flex_1().min_w(0).truncate().child(s.name)).child(div3().flex_none().text_size(11).text_color(t.dim).child(s.id === sp.current?.id ? "current" : s.state));
   const textW = MENU_W - 2 - 8 - 16;
   const extra = older ? (items2.length ? 1 : 0) + textHeight(older, { width: textW, size: 12 }) + 12 : !items2.length ? textHeight(NO_SPRINTS, { width: textW, size: 12.5 }) + 16 : 0;
   const height = fitHeight({ rows: items2.length, rowH: 30, gap: 1, pad: 10, extra, max: MENU_MAX_H });
-  return Popover.new("jira-sprint-menu").open(page.sprintOpen).on_open_change((open, cx) => page.openSprintMenu(open, cx)).trigger(h_flex2().id("jira-sprint-trigger").h(28).px(10).gap(6).items_center().rounded(7).border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover)).text_size(12.5).child(div2().truncate().child(sp.shown ? sprintLabel(sp.shown, Date.now()) : "Sprints")).child(svg2("mods/workspace-chrome/chevron-down.svg").size(12).text_color(t.dim))).content(v_flex2().flex_none().w(MENU_W).h(height).min_h(0).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12.5).text_color(t.foreground).child(v_flex2().id("jira-sprint-list").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(items2.map(item)).when(Boolean(older), (el) => el.child(div2().px(8).py(6).text_size(12).text_color(t.dim).child(older))).when(!items2.length && !older, (el) => el.child(div2().p(8).text_color(t.dim).child(NO_SPRINTS)))));
+  return Popover.new("jira-sprint-menu").open(page.sprintOpen).on_open_change((open, cx) => page.openSprintMenu(open, cx)).trigger(h_flex2().id("jira-sprint-trigger").h(28).px(10).gap(6).items_center().rounded(7).border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover)).text_size(12.5).child(div3().truncate().child(sp.shown ? sprintLabel(sp.shown, Date.now()) : "Sprints")).child(svg3("mods/workspace-chrome/chevron-down.svg").size(12).text_color(t.dim))).content(v_flex2().flex_none().w(MENU_W).h(height).min_h(0).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12.5).text_color(t.foreground).child(v_flex2().id("jira-sprint-list").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(items2.map(item)).when(Boolean(older), (el) => el.child(div3().px(8).py(6).text_size(12).text_color(t.dim).child(older))).when(!items2.length && !older, (el) => el.child(div3().p(8).text_color(t.dim).child(NO_SPRINTS)))));
 }
 function sprintBoard(page, t) {
   const sp = page.sprint;
   const message = (text) => v_flex2().flex_1().items_center().justify_center().text_color(t.dim).child(text);
-  const problem = (p) => v_flex2().gap(6).child(div2().text_size(13).text_color(t.blocked).child(p.message)).child(div2().text_size(12).text_color(t.dim).child(p.hint ?? ""));
+  const problem = (p) => v_flex2().gap(6).child(div3().text_size(13).text_color(t.blocked).child(p.message)).child(div3().text_size(12).text_color(t.dim).child(p.hint ?? ""));
   if (!sp.cachedAt) return sp.problem ? v_flex2().flex_1().p(24).child(problem(sp.problem)) : message("Loading\u2026");
   const top = h_flex2().flex_none().h(44).px(16).gap(10).items_center().child(sprintMenu(page, t));
   const withMenu = (...children) => v_flex2().flex_1().min_w(0).min_h(0).child(top).children(children);
-  const failed = sp.problem ? div2().flex_none().px(16).pb(8).text_size(12).text_color(t.blocked).child(`${sp.problem.message} ${sp.problem.hint ?? ""}`.trim()) : null;
+  const failed = sp.problem ? div3().flex_none().px(16).pb(8).text_size(12).text_color(t.blocked).child(`${sp.problem.message} ${sp.problem.hint ?? ""}`.trim()) : null;
   if (!sp.shown) return withMenu(...failed ? [failed] : [], message(`No active sprint on ${sp.board?.name ?? `board ${sp.board?.id}`}.`));
   if (!sp.at) return withMenu(sp.problem ? v_flex2().p(24).child(problem(sp.problem)) : message("Loading\u2026"));
   const d = page.drag;
@@ -2197,21 +2230,21 @@ function sprintBoard(page, t) {
   const lanes = sprintRows(sp.rows);
   const cells = lanes.map((l) => laneCells(l, cols));
   const column = (el, c) => el.rounded(8).bg(d?.over === c.name ? t.selected : t.chrome).border_1().border_color(lit.has(c.name) ? t.accent : t.border).when(dim(c), (x) => x.opacity(0.4)).on_mouse_move(hover(c.name));
-  const heads = h_flex2().flex_none().px(12).gap(8).children(cols.map((c, ci) => column(h_flex2().id(`jira-sprint-col-${ci}`), c).flex_1().min_w(0).h(32).px(10).gap(6).items_center().child(div2().min_w(0).truncate().text_size(12).font_medium().text_color(lit.has(c.name) ? t.foreground : t.muted).child(c.name)).child(div2().flex_none().text_size(11.5).text_color(t.dim).child(String(cells.reduce((n, lane2) => n + lane2[ci].length, 0))))));
+  const heads = h_flex2().flex_none().px(12).gap(8).children(cols.map((c, ci) => column(h_flex2().id(`jira-sprint-col-${ci}`), c).flex_1().min_w(0).h(32).px(10).gap(6).items_center().child(div3().min_w(0).truncate().text_size(12).font_medium().text_color(lit.has(c.name) ? t.foreground : t.muted).child(c.name)).child(div3().flex_none().text_size(11.5).text_color(t.dim).child(String(cells.reduce((n, lane2) => n + lane2[ci].length, 0))))));
   const here = (lane2, c, key) => !d && page.dropColumn === c.name && lane2.rows.some((r) => r.key === key);
   const lane = (l, li) => {
     const key = laneKey(l);
     const folded = page.collapsed.has(key);
-    const head = h_flex2().id(`jira-lane-${li}`).h(30).px(4).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(folded ? "Show this story's issues" : "Fold this story").on_mouse_move(hover(null)).on_click((_e, cx) => page.toggleLane(key, cx)).child(svg2(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(12).text_color(t.dim)).when(Boolean(l.parent), (el) => el.child(div2().flex_none().text_size(12).text_color(t.dim).child(l.parent.key))).when(Boolean(l.parent?.status), (el) => el.child(div2().flex_none().px(6).py(1).rounded(5).bg(t.border).text_size(11).text_color(t.muted).child(l.parent.status))).child(div2().flex_1().min_w(0).truncate().text_size(12.8).font_medium().text_color(t.foreground).child(l.parent ? l.parent.summary || l.parent.key : "Other issues")).child(div2().flex_none().text_size(11.5).text_color(t.dim).child(String(l.rows.length)));
+    const head = h_flex2().id(`jira-lane-${li}`).h(30).px(4).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(folded ? "Show this story's issues" : "Fold this story").on_mouse_move(hover(null)).on_click((_e, cx) => page.toggleLane(key, cx)).child(svg3(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(12).text_color(t.dim)).when(Boolean(l.parent), (el) => el.child(div3().flex_none().text_size(12).text_color(t.dim).child(l.parent.key))).when(Boolean(l.parent?.status), (el) => el.child(div3().flex_none().px(6).py(1).rounded(5).bg(t.border).text_size(11).text_color(t.muted).child(l.parent.status))).child(div3().flex_1().min_w(0).truncate().text_size(12.8).font_medium().text_color(t.foreground).child(l.parent ? l.parent.summary || l.parent.key : "Other issues")).child(div3().flex_none().text_size(11.5).text_color(t.dim).child(String(l.rows.length)));
     if (folded) return v_flex2().flex_none().child(head);
-    return v_flex2().flex_none().gap(6).child(head).child(div2().flex().flex_row().gap(8).children(cols.map((c, ci) => column(v_flex2().id(`jira-sprint-cell-${li}-${ci}`), c).flex_1().min_w(0).min_h(44).p(6).gap(6).when(Boolean(page.dropChoice) && here(l, c, page.dropChoice?.row.key), (el) => el.child(page.choiceBox(t))).when(Boolean(page.dropNote) && here(l, c, page.dropNote?.key), (el) => el.child(page.noteBox(t))).children(cells[li][ci].map((r) => page.card(t, r))))));
+    return v_flex2().flex_none().gap(6).child(head).child(div3().flex().flex_row().gap(8).children(cols.map((c, ci) => column(v_flex2().id(`jira-sprint-cell-${li}-${ci}`), c).flex_1().min_w(0).min_h(44).p(6).gap(6).when(Boolean(page.dropChoice) && here(l, c, page.dropChoice?.row.key), (el) => el.child(page.choiceBox(t))).when(Boolean(page.dropNote) && here(l, c, page.dropNote?.key), (el) => el.child(page.noteBox(t))).children(cells[li][ci].map((r) => page.card(t, r))))));
   };
   const scroll = page.scroll("today/board");
-  return v_flex2().id("jira-sprint-wrap").relative().flex_1().min_w(0).min_h(0).on_mouse_move((e, cx) => page.pointerMoved(e, cx)).on_mouse_up("left", (_e, cx) => page.released(cx)).child(top).when(Boolean(failed), (el) => el.child(failed)).child(heads).child(v_flex2().id("jira-sprint-lanes").flex_1().min_h(0).overflow_y_scrollbar().px(12).pt(10).pb(16).gap(12).when(Boolean(scroll), (el) => el.track_scroll(scroll)).children(lanes.length ? lanes.map(lane) : [div2().p(12).text_size(12.5).text_color(t.dim).child(`None of your issues are in ${sp.shown.name}.`)])).when(Boolean(d), (el) => el.child(page.dragBar(t))).when(Boolean(d?.at), (el) => el.child(div2().absolute().left(d.at.x + 14).top(d.at.y + 14).w(240).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(t.accent).opacity(0.92).text_size(12.5).text_color(t.foreground).child(div2().text_size(11).text_color(t.dim).child(d.row.key)).child(div2().truncate().child(d.row.summary))));
+  return v_flex2().id("jira-sprint-wrap").relative().flex_1().min_w(0).min_h(0).on_mouse_move((e, cx) => page.pointerMoved(e, cx)).on_mouse_up("left", (_e, cx) => page.released(cx)).child(top).when(Boolean(failed), (el) => el.child(failed)).child(heads).child(v_flex2().id("jira-sprint-lanes").flex_1().min_h(0).overflow_y_scrollbar().px(12).pt(10).pb(16).gap(12).when(Boolean(scroll), (el) => el.track_scroll(scroll)).children(lanes.length ? lanes.map(lane) : [div3().p(12).text_size(12.5).text_color(t.dim).child(`None of your issues are in ${sp.shown.name}.`)])).when(Boolean(d), (el) => el.child(page.dragBar(t))).when(Boolean(d?.at), (el) => el.child(div3().absolute().left(d.at.x + 14).top(d.at.y + 14).w(240).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(t.accent).opacity(0.92).text_size(12.5).text_color(t.foreground).child(div3().text_size(11).text_color(t.dim).child(d.row.key)).child(div3().truncate().child(d.row.summary))));
 }
 
 // src/mods/dock-jira/start-picker.js
-import { div as div3, svg as svg3 } from "gpui-kit";
+import { div as div4, svg as svg4 } from "gpui-kit";
 import { h_flex as h_flex3, v_flex as v_flex3 } from "gpui-base";
 var SCRIM = "#00000059";
 var BOX_W = 540;
@@ -2222,8 +2255,8 @@ function startPicker(page, t) {
   const p = page.picker;
   const n = p.rows.length;
   const verb = p.action === "finish" ? "Finish" : "Start";
-  const entry = (i, icon, label3, path, spaces2) => h_flex3().id(`jira-pick-${i}`).h(34).px(10).gap(10).flex_none().items_center().rounded(6).cursor_pointer().bg(i === p.selected ? t.selected : t.popover).hover((s) => s.bg(t.hover)).on_click((_e, cx) => page.pickEntry(i, cx)).child(svg3(icon).size(14).flex_none().text_color(t.dim)).child(div3().flex_none().max_w(180).truncate().text_size(12.8).text_color(t.foreground).child(label3)).child(div3().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(path ?? "")).when(Boolean(spaces2), (el) => el.child(div3().flex_none().max_w(150).truncate().text_size(11).text_color(t.muted).child(spaces2)));
-  const rows = n ? p.rows.map((r, i) => entry(i, ICONS.folder, r.label, r.path, r.spaces.join(", "))) : [div3().px(10).py(8).text_size(12).text_color(t.dim).child(NO_SPACE)];
+  const entry = (i, icon, label3, path, spaces2) => h_flex3().id(`jira-pick-${i}`).h(34).px(10).gap(10).flex_none().items_center().rounded(6).cursor_pointer().bg(i === p.selected ? t.selected : t.popover).hover((s) => s.bg(t.hover)).on_click((_e, cx) => page.pickEntry(i, cx)).child(svg4(icon).size(14).flex_none().text_color(t.dim)).child(div4().flex_none().max_w(180).truncate().text_size(12.8).text_color(t.foreground).child(label3)).child(div4().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(path ?? "")).when(Boolean(spaces2), (el) => el.child(div4().flex_none().max_w(150).truncate().text_size(11).text_color(t.muted).child(spaces2)));
+  const rows = n ? p.rows.map((r, i) => entry(i, ICONS.folder, r.label, r.path, r.spaces.join(", "))) : [div4().px(10).py(8).text_size(12).text_color(t.dim).child(NO_SPACE)];
   const rowsHeight = fitHeight({
     rows: n,
     rowH: 34,
@@ -2231,10 +2264,10 @@ function startPicker(page, t) {
     max: ROWS_MAX_H,
     extra: n ? 0 : textHeight(NO_SPACE, { width: BOX_W - 12 - 20, size: 12 }) + 16
   });
-  const line = () => div3().h(1).mx(6).my(3).flex_none().bg(t.border);
+  const line = () => div4().h(1).mx(6).my(3).flex_none().bg(t.border);
   const tick = p.remember;
-  const remember2 = h_flex3().id("jira-pick-remember").gap(8).items_center().cursor_pointer().tooltip(`${p.issue.key}'s next Start and Finish open in the folder picked, without asking`).on_click((_e, cx) => page.toggleRemember(cx)).child(div3().size(14).flex_none().flex().items_center().justify_center().rounded(3).border_1().border_color(tick ? t.accent : t.border).bg(tick ? t.accent : t.background).when(tick, (el) => el.child(svg3("mods/workspace-chrome/check.svg").size(11).text_color(t.accent_foreground ?? t.background)))).child(div3().text_size(12).text_color(t.foreground).child("Remember for this ticket"));
-  const box2 = v_flex3().id("jira-start-picker").track_focus(page.pickerFocus).on_key_down((e, cx) => page.pickerKeyDown(e, cx)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).w(BOX_W).max_w_full().p(6).gap(1).rounded(10).bg(t.popover).border_1().border_color(t.border).text_color(t.foreground).child(h_flex3().h(34).px(10).gap(8).flex_none().items_center().child(div3().flex_1().min_w(0).truncate().text_size(13.5).font_semibold().child(`${verb} ${p.issue.key} in\u2026`)).child(div3().flex_none().text_size(11).text_color(t.dim).child("Esc"))).when(Boolean(p.reason), (el) => el.child(div3().px(10).pb(4).flex_none().truncate().text_size(11.5).text_color(t.dim).child(p.reason ?? ""))).child(v_flex3().flex_none().h(rowsHeight).min_h(0).child(v_flex3().id("jira-start-picker-rows").flex_1().min_h(0).overflow_y_scrollbar().gap(1).children(rows))).child(line()).child(entry(n, ICONS.here, "Here", p.here?.path ?? "where the focused terminal is")).child(entry(n + 1, ICONS.other, "Other folder\u2026", p.choosing ? "Choosing in the folder dialog\u2026" : "")).child(line()).child(h_flex3().h(32).px(10).gap(8).flex_none().items_center().child(remember2).child(div3().flex_1()).child(div3().flex_none().text_size(11).text_color(t.dim).child("\u2191 \u2193 to move \xB7 Enter to pick")));
+  const remember2 = h_flex3().id("jira-pick-remember").gap(8).items_center().cursor_pointer().tooltip(`${p.issue.key}'s next Start and Finish open in the folder picked, without asking`).on_click((_e, cx) => page.toggleRemember(cx)).child(div4().size(14).flex_none().flex().items_center().justify_center().rounded(3).border_1().border_color(tick ? t.accent : t.border).bg(tick ? t.accent : t.background).when(tick, (el) => el.child(svg4("mods/workspace-chrome/check.svg").size(11).text_color(t.accent_foreground ?? t.background)))).child(div4().text_size(12).text_color(t.foreground).child("Remember for this ticket"));
+  const box2 = v_flex3().id("jira-start-picker").track_focus(page.pickerFocus).on_key_down((e, cx) => page.pickerKeyDown(e, cx)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).w(BOX_W).max_w_full().p(6).gap(1).rounded(10).bg(t.popover).border_1().border_color(t.border).text_color(t.foreground).child(h_flex3().h(34).px(10).gap(8).flex_none().items_center().child(div4().flex_1().min_w(0).truncate().text_size(13.5).font_semibold().child(`${verb} ${p.issue.key} in\u2026`)).child(div4().flex_none().text_size(11).text_color(t.dim).child("Esc"))).when(Boolean(p.reason), (el) => el.child(div4().px(10).pb(4).flex_none().truncate().text_size(11.5).text_color(t.dim).child(p.reason ?? ""))).child(v_flex3().flex_none().h(rowsHeight).min_h(0).child(v_flex3().id("jira-start-picker-rows").flex_1().min_h(0).overflow_y_scrollbar().gap(1).children(rows))).child(line()).child(entry(n, ICONS.here, "Here", p.here?.path ?? "where the focused terminal is")).child(entry(n + 1, ICONS.other, "Other folder\u2026", p.choosing ? "Choosing in the folder dialog\u2026" : "")).child(line()).child(h_flex3().h(32).px(10).gap(8).flex_none().items_center().child(remember2).child(div4().flex_1()).child(div4().flex_none().text_size(11).text_color(t.dim).child("\u2191 \u2193 to move \xB7 Enter to pick")));
   return v_flex3().id("jira-start-picker-scrim").absolute().inset_0().items_center().pt(64).px(16).bg(SCRIM).on_mouse_down("left", (_e, cx) => {
     cx.stop_propagation();
     page.closePicker(cx);
@@ -2277,51 +2310,51 @@ function syncInputs(pool, draft, onEdit, make = (field2) => InputState.new({ pla
 var inputFor = (pool, key) => pool.get(key)?.state ?? null;
 
 // src/mods/dock-jira/settings-tab.js
-import { div as div7 } from "gpui-kit";
+import { div as div8 } from "gpui-kit";
 import { h_flex as h_flex7, v_flex as v_flex7, Editor, EditorState } from "gpui-base";
 
 // src/mods/dock-jira/settings-general.js
-import { div as div4 } from "gpui-kit";
+import { div as div5 } from "gpui-kit";
 import { h_flex as h_flex4, v_flex as v_flex4, Input } from "gpui-base";
 var WARN2 = "#d29922";
 var BOARD_HITS_MAX_H = 200;
 var BOARD_HITS_W = 640;
-var problemLines = (page, keys) => keys.flatMap((k) => page.problemsAt(k)).map((p) => div4().text_size(11.5).text_color(WARN2).child(p));
+var problemLines = (page, keys) => keys.flatMap((k) => page.problemsAt(k)).map((p) => div5().text_size(11.5).text_color(WARN2).child(p));
 var START_HINT = "What Claude gets first. {key} {summary} {url} {type} {status} {priority} {assignee} {description}; \\n for a new line. E.g. /init-ticket {key}";
-var box = (t, input, readOnly = false) => readOnly ? div4().h(34).px(10).flex().items_center().rounded(8).border_1().border_color(t.border).text_size(12.8).text_color(t.muted).child(input.value()) : Input.new(input).h(34).px(10).rounded(8).border_1().border_color(t.input ?? t.border).bg(t.background).text_size(12.8).text_color(t.foreground);
+var box = (t, input, readOnly = false) => readOnly ? div5().h(34).px(10).flex().items_center().rounded(8).border_1().border_color(t.border).text_size(12.8).text_color(t.muted).child(input.value()) : Input.new(input).h(34).px(10).rounded(8).border_1().border_color(t.input ?? t.border).bg(t.background).text_size(12.8).text_color(t.foreground);
 function field(page, t, label3, input, hint2, keys = [], readOnly = false) {
-  return v_flex4().gap(5).child(div4().text_size(11.5).text_color(t.dim).child(label3)).child(box(t, input, readOnly)).when(Boolean(hint2), (el) => el.child(div4().text_size(11).text_color(t.dim).child(hint2))).children(problemLines(page, keys));
+  return v_flex4().gap(5).child(div5().text_size(11.5).text_color(t.dim).child(label3)).child(box(t, input, readOnly)).when(Boolean(hint2), (el) => el.child(div5().text_size(11).text_color(t.dim).child(hint2))).children(problemLines(page, keys));
 }
 function poolField(page, t, key, label3, hint2, readOnly = false) {
   const input = inputFor(page.fieldInputs, key);
-  return input ? field(page, t, label3, input, hint2, [key], readOnly) : div4();
+  return input ? field(page, t, label3, input, hint2, [key], readOnly) : div5();
 }
 function connectionSection(page, t, { first = false, readOnly = false } = {}) {
   const transport = getAt(page.draft, ["transport"]) ?? "fetch";
   const choice2 = (value, label3) => h_flex4().id(`jira-transport-${value}`).h(26).px(10).items_center().rounded(6).text_size(12).when(!readOnly, (el) => el.cursor_pointer().on_click((_e, cx) => page.edit((d) => setAt(d, ["transport"], value), cx))).when(transport === value, (el) => el.bg(t.raised ?? t.selected).border_1().border_color(t.border).text_color(t.foreground)).when(transport !== value, (el) => el.text_color(t.muted).when(!readOnly, (e) => e.hover((st) => st.bg(t.hover)))).child(label3);
-  return v_flex4().gap(16).when(first, (el) => el.child(div4().text_size(12.5).text_color(t.muted).child("Your company's Jira Server / Data Center, with a personal access token (Jira \u2192 Profile \u2192 Personal Access Tokens). Your Jira MCP's JIRA_URL and JIRA_PERSONAL_TOKEN work here."))).child(poolField(page, t, "baseUrl", "Jira address", null, readOnly)).child(field(
+  return v_flex4().gap(16).when(first, (el) => el.child(div5().text_size(12.5).text_color(t.muted).child("Your company's Jira Server / Data Center, with a personal access token (Jira \u2192 Profile \u2192 Personal Access Tokens). Your Jira MCP's JIRA_URL and JIRA_PERSONAL_TOKEN work here."))).child(poolField(page, t, "baseUrl", "Jira address", null, readOnly)).child(field(
     page,
     t,
     page.jira?.token ? "Personal access token (saved; paste a new one to replace it)" : "Personal access token",
     page.tokenInput,
     `Kept only on this PC, in ${page.jira ? `herdr-dock/secrets/jira-${page.site}.token` : "a private file"}, readable by you alone.`
-  )).child(v_flex4().gap(5).child(div4().text_size(11.5).text_color(t.dim).child("Connection")).child(h_flex4().gap(4).p(2).rounded(8).bg(t.background).border_1().border_color(t.border).w_full().max_w(260).child(choice2("fetch", "Herdr (fetch)")).child(choice2("curl", "curl"))).child(div4().text_size(11).text_color(t.dim).child("Use curl if Jira's certificate isn't trusted by Herdr: curl uses this computer's certificates.")).children(problemLines(page, ["transport"]))).when(transport === "curl", (el) => el.child(poolField(page, t, "caFile", "Company CA file", "Only if curl doesn't trust Jira's certificate either.", readOnly))).when(Boolean(page.jira?.token), (el) => el.child(h_flex4().child(page.button(t, "jira-disconnect", "Disconnect", (cx) => page.disconnect(cx), { tip: "Forget the token on this PC" }))));
+  )).child(v_flex4().gap(5).child(div5().text_size(11.5).text_color(t.dim).child("Connection")).child(h_flex4().gap(4).p(2).rounded(8).bg(t.background).border_1().border_color(t.border).w_full().max_w(260).child(choice2("fetch", "Herdr (fetch)")).child(choice2("curl", "curl"))).child(div5().text_size(11).text_color(t.dim).child("Use curl if Jira's certificate isn't trusted by Herdr: curl uses this computer's certificates.")).children(problemLines(page, ["transport"]))).when(transport === "curl", (el) => el.child(poolField(page, t, "caFile", "Company CA file", "Only if curl doesn't trust Jira's certificate either.", readOnly))).when(Boolean(page.jira?.token), (el) => el.child(h_flex4().child(page.button(t, "jira-disconnect", "Disconnect", (cx) => page.disconnect(cx), { tip: "Forget the token on this PC" }))));
 }
 function preview(page, t) {
   const issue = page.detail ?? page.shown().rows[0];
-  if (!issue) return div4();
+  if (!issue) return div5();
   const typed = String(getAt(page.draft, ["startTask"]) ?? "");
   const template = startTemplate(page.options.actions, issue, typed);
   const text = previewTask(issue, template);
-  return v_flex4().gap(4).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(t.border).child(div4().text_size(11).text_color(t.dim).child(template === typed ? `Preview for ${issue.key}` : `Preview for ${issue.key}, from its action rule`)).children(text.split("\n").map((l) => div4().text_size(12).text_color(t.muted).child(l || " ")));
+  return v_flex4().gap(4).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(t.border).child(div5().text_size(11).text_color(t.dim).child(template === typed ? `Preview for ${issue.key}` : `Preview for ${issue.key}, from its action rule`)).children(text.split("\n").map((l) => div5().text_size(12).text_color(t.muted).child(l || " ")));
 }
 function boardField(page, t, readOnly) {
   const id = getAt(page.draft, ["board"]);
   const isIt = (b) => b != null && id != null && String(b.id) === String(id);
   const name = isIt(page.boardChoice) ? page.boardChoice.name : isIt(page.sprint?.board) ? page.sprint.board.name : null;
   const hits = page.boardHits;
-  const note = (text, color = t.dim) => div4().px(8).py(6).text_size(11.5).text_color(color).child(text);
-  const hit = (b) => h_flex4().id(`jira-board-hit-${b.id}`).h(28).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer().hover((st) => st.bg(t.hover)).on_click((_e, cx) => page.pickBoard(b, cx)).child(div4().flex_1().min_w(0).truncate().child(b.name ?? `Board ${b.id}`)).child(div4().flex_none().text_size(11).text_color(t.dim).child(`#${b.id}`));
+  const note = (text, color = t.dim) => div5().px(8).py(6).text_size(11.5).text_color(color).child(text);
+  const hit = (b) => h_flex4().id(`jira-board-hit-${b.id}`).h(28).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer().hover((st) => st.bg(t.hover)).on_click((_e, cx) => page.pickBoard(b, cx)).child(div5().flex_1().min_w(0).truncate().child(b.name ?? `Board ${b.id}`)).child(div5().flex_none().text_size(11).text_color(t.dim).child(`#${b.id}`));
   const said2 = hits === "loading" ? { text: "Searching\u2026" } : hits?.problem ? { text: `${hits.problem.message} ${hits.problem.hint ?? ""}`.trim(), color: t.blocked } : Array.isArray(hits) && !hits.length ? { text: "No scrum board has that in its name." } : null;
   const found = said2 ? [note(said2.text, said2.color)] : Array.isArray(hits) ? hits.map(hit) : [];
   const height = fitHeight({
@@ -2333,8 +2366,8 @@ function boardField(page, t, readOnly) {
     extra: said2 ? textHeight(said2.text, { width: BOARD_HITS_W - 2 - 8 - 16, size: 11.5 }) + 12 : 0
   });
   const label3 = id != null ? `Scrum board: ${name ?? `#${id}`}` : "Scrum board: none";
-  if (readOnly) return v_flex4().gap(5).child(div4().text_size(11.5).text_color(t.dim).child(label3)).children(problemLines(page, ["board"]));
-  return v_flex4().gap(5).child(field(page, t, label3, page.boardInput, null, ["board"])).when(found.length > 0, (el) => el.child(v_flex4().flex_none().h(height).min_h(0).rounded(8).border_1().border_color(t.border).bg(t.background).text_size(12.5).text_color(t.foreground).child(v_flex4().id("jira-board-hits").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(found)))).child(h_flex4().gap(8).items_center().child(div4().flex_1().text_size(11).text_color(t.dim).child("With a board, the Today tab shows its current sprint in its own columns under the brief. Type part of its name, then pick it.")).when(id != null, (el) => el.child(page.button(t, "jira-board-none", "No board", (cx) => {
+  if (readOnly) return v_flex4().gap(5).child(div5().text_size(11.5).text_color(t.dim).child(label3)).children(problemLines(page, ["board"]));
+  return v_flex4().gap(5).child(field(page, t, label3, page.boardInput, null, ["board"])).when(found.length > 0, (el) => el.child(v_flex4().flex_none().h(height).min_h(0).rounded(8).border_1().border_color(t.border).bg(t.background).text_size(12.5).text_color(t.foreground).child(v_flex4().id("jira-board-hits").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(found)))).child(h_flex4().gap(8).items_center().child(div5().flex_1().text_size(11).text_color(t.dim).child("With a board, the Today tab shows its current sprint in its own columns under the brief. Type part of its name, then pick it.")).when(id != null, (el) => el.child(page.button(t, "jira-board-none", "No board", (cx) => {
     page.boardChoice = null;
     page.edit((d) => setAt(d, ["board"], null), cx);
   }))));
@@ -2344,10 +2377,10 @@ function filtersField(page, t, readOnly) {
   const rows = Array.isArray(list3) ? list3 : [];
   const cell = (key) => {
     const input = inputFor(page.fieldInputs, key);
-    return input ? box(t, input, readOnly) : div4();
+    return input ? box(t, input, readOnly) : div5();
   };
   const row2 = (_f, i) => h_flex4().gap(8).items_start().child(v_flex4().w(160).flex_none().child(cell(`filters[${i}].name`))).child(v_flex4().flex_1().min_w(0).child(cell(`filters[${i}].jql`))).when(!readOnly, (el) => el.child(page.button(t, `jira-filter-remove-${i}`, "Remove", (cx) => page.edit((d) => removeAt(d, ["filters", i]), cx))));
-  return v_flex4().gap(5).child(div4().text_size(11.5).text_color(t.dim).child("Extra filters for All")).children(rows.map(row2)).when(!readOnly, (el) => el.child(h_flex4().child(page.button(t, "jira-filter-add", "Add filter", (cx) => page.edit((d) => insertAt(d, ["filters"], { name: "", jql: "" }), cx))))).child(div4().text_size(11).text_color(t.dim).child("Each one is a name and a JQL search, listed in the All tab's filter menu.")).children(problemLines(page, rows.flatMap((_f, i) => [`filters[${i}]`, `filters[${i}].name`, `filters[${i}].jql`])));
+  return v_flex4().gap(5).child(div5().text_size(11.5).text_color(t.dim).child("Extra filters for All")).children(rows.map(row2)).when(!readOnly, (el) => el.child(h_flex4().child(page.button(t, "jira-filter-add", "Add filter", (cx) => page.edit((d) => insertAt(d, ["filters"], { name: "", jql: "" }), cx))))).child(div5().text_size(11).text_color(t.dim).child("Each one is a name and a JQL search, listed in the All tab's filter menu.")).children(problemLines(page, rows.flatMap((_f, i) => [`filters[${i}]`, `filters[${i}].name`, `filters[${i}].jql`])));
 }
 var DRAWN = /^(baseUrl|caFile|transport|startTask|board|highPriorities|briefBugs|checkTask|filters(\[.*)?|views\[.*|actions\[.*|projects\[.*)$/;
 function generalSection(page, t, { readOnly = false } = {}) {
@@ -2356,9 +2389,9 @@ function generalSection(page, t, { readOnly = false } = {}) {
 }
 
 // src/mods/dock-jira/settings-rules.js
-import { div as div5 } from "gpui-kit";
+import { div as div6 } from "gpui-kit";
 import { h_flex as h_flex5, v_flex as v_flex5 } from "gpui-base";
-var label = (t, text) => div5().text_size(11.5).text_color(t.dim).child(text);
+var label = (t, text) => div6().text_size(11.5).text_color(t.dim).child(text);
 function subtaskField(page, t, i, readOnly) {
   const now = getAt(page.draft, ["actions", i, "subtask"]);
   const picked = now === true ? "yes" : now === false ? "no" : "any";
@@ -2375,23 +2408,23 @@ function ruleRow(page, t, i, count, readOnly) {
   const controls = h_flex5().gap(4).flex_none().child(page.shapeButton(t, `${id}-up`, "\u25B2", i > 0 ? move(i - 1) : () => {
   }, { enabled: i > 0, tip: "Move up" })).child(page.shapeButton(t, `${id}-down`, "\u25BC", i < count - 1 ? move(i + 1) : () => {
   }, { enabled: i < count - 1, tip: "Move down" })).child(page.shapeButton(t, `${id}-remove`, "\u2715", (cx) => page.edit((d) => removeAt(d, path), cx), { tip: "Remove" }));
-  return v_flex5().gap(10).p(12).rounded(8).border_1().border_color(t.border).child(h_flex5().gap(8).items_center().child(div5().flex_1().text_size(12.5).font_semibold().child(`Rule ${i + 1}`)).when(!readOnly && !jsonOpen, (el) => el.child(page.shapeButton(t, `${id}-json`, "Edit as JSON", (cx) => page.toggleJson(key, path, cx)))).when(!readOnly, (el) => el.child(controls))).children(problemLines(page, [key])).when(jsonOpen, (el) => el.child(v_flex5().gap(6).child(jsonBox(page.jsonEditors.get(key), t, { h: 200 })).when(Boolean(error), (e) => e.child(div5().text_size(11.5).text_color(t.blocked).child(error))).child(h_flex5().gap(8).child(page.button(t, `${id}-json-apply`, "Apply", (cx) => page.applyJson(key, path, cx), { primary: true })).child(page.button(t, `${id}-json-cancel`, "Cancel", (cx) => page.toggleJson(key, path, cx), { tip: "Close the box; the fields stay as they were" }))))).when(!jsonOpen, (el) => el.child(h_flex5().gap(8).items_start().child(v_flex5().w(140).flex_none().child(poolField(page, t, `${key}.project`, "Project", null, readOnly))).child(v_flex5().w(140).flex_none().child(poolField(page, t, `${key}.type`, "Type", null, readOnly))).child(v_flex5().flex_1().min_w(0).child(poolField(page, t, `${key}.parentType`, "Parent types", "comma-separated", readOnly)))).child(subtaskField(page, t, i, readOnly)).child(poolField(page, t, `${key}.start`, "Start message", START_HINT, readOnly)).child(poolField(page, t, `${key}.finish`, "Finish message", null, readOnly)));
+  return v_flex5().gap(10).p(12).rounded(8).border_1().border_color(t.border).child(h_flex5().gap(8).items_center().child(div6().flex_1().text_size(12.5).font_semibold().child(`Rule ${i + 1}`)).when(!readOnly && !jsonOpen, (el) => el.child(page.shapeButton(t, `${id}-json`, "Edit as JSON", (cx) => page.toggleJson(key, path, cx)))).when(!readOnly, (el) => el.child(controls))).children(problemLines(page, [key])).when(jsonOpen, (el) => el.child(v_flex5().gap(6).child(jsonBox(page.jsonEditors.get(key), t, { h: 200 })).when(Boolean(error), (e) => e.child(div6().text_size(11.5).text_color(t.blocked).child(error))).child(h_flex5().gap(8).child(page.button(t, `${id}-json-apply`, "Apply", (cx) => page.applyJson(key, path, cx), { primary: true })).child(page.button(t, `${id}-json-cancel`, "Cancel", (cx) => page.toggleJson(key, path, cx), { tip: "Close the box; the fields stay as they were" }))))).when(!jsonOpen, (el) => el.child(h_flex5().gap(8).items_start().child(v_flex5().w(140).flex_none().child(poolField(page, t, `${key}.project`, "Project", null, readOnly))).child(v_flex5().w(140).flex_none().child(poolField(page, t, `${key}.type`, "Type", null, readOnly))).child(v_flex5().flex_1().min_w(0).child(poolField(page, t, `${key}.parentType`, "Parent types", "comma-separated", readOnly)))).child(subtaskField(page, t, i, readOnly)).child(poolField(page, t, `${key}.start`, "Start message", START_HINT, readOnly)).child(poolField(page, t, `${key}.finish`, "Finish message", null, readOnly)));
 }
 function rulesSection(page, t, { readOnly = false } = {}) {
   const list3 = getAt(page.draft, ["actions"]);
   const rules = Array.isArray(list3) ? list3 : [];
-  return v_flex5().gap(12).child(div5().text_size(12.5).text_color(t.muted).child("The first rule that matches a ticket wins; a rule gives Start, Finish or both.")).children(rules.map((_r, i) => ruleRow(page, t, i, rules.length, readOnly))).when(!readOnly, (el) => el.child(h_flex5().child(page.shapeButton(t, "jira-set-rule-add", "+ Add rule", (cx) => page.edit((d) => insertAt(d, ["actions"], {}), cx)))));
+  return v_flex5().gap(12).child(div6().text_size(12.5).text_color(t.muted).child("The first rule that matches a ticket wins; a rule gives Start, Finish or both.")).children(rules.map((_r, i) => ruleRow(page, t, i, rules.length, readOnly))).when(!readOnly, (el) => el.child(h_flex5().child(page.shapeButton(t, "jira-set-rule-add", "+ Add rule", (cx) => page.edit((d) => insertAt(d, ["actions"], {}), cx)))));
 }
 function projectRow(page, t, i, readOnly) {
   const key = `projects[${i}]`;
-  return v_flex5().gap(4).child(h_flex5().gap(8).items_start().child(v_flex5().w(160).flex_none().child(poolField(page, t, `#projects[${i}].key`, "Project key", null, readOnly))).child(v_flex5().flex_1().min_w(0).child(poolField(page, t, `#projects[${i}].folder`, "Folder", null, readOnly))).when(!readOnly, (el) => el.child(div5().pt(20).child(page.shapeButton(t, `jira-set-project-${i}-remove`, "\u2715", (cx) => page.edit((d) => removeProject(d, i), cx), { tip: "Remove" }))))).children(problemLines(page, [key]));
+  return v_flex5().gap(4).child(h_flex5().gap(8).items_start().child(v_flex5().w(160).flex_none().child(poolField(page, t, `#projects[${i}].key`, "Project key", null, readOnly))).child(v_flex5().flex_1().min_w(0).child(poolField(page, t, `#projects[${i}].folder`, "Folder", null, readOnly))).when(!readOnly, (el) => el.child(div6().pt(20).child(page.shapeButton(t, `jira-set-project-${i}-remove`, "\u2715", (cx) => page.edit((d) => removeProject(d, i), cx), { tip: "Remove" }))))).children(problemLines(page, [key]));
 }
 function projectsSection(page, t, { readOnly = false } = {}) {
-  return v_flex5().gap(12).child(div5().text_size(12.5).text_color(t.muted).child("Start work opens tickets of this project in that folder; ~ works.")).children(page.draft.projects.map((_r, i) => projectRow(page, t, i, readOnly))).when(!readOnly, (el) => el.child(h_flex5().child(page.shapeButton(t, "jira-set-project-add", "+ Add project", (cx) => page.edit((d) => addProject(d), cx)))));
+  return v_flex5().gap(12).child(div6().text_size(12.5).text_color(t.muted).child("Start work opens tickets of this project in that folder; ~ works.")).children(page.draft.projects.map((_r, i) => projectRow(page, t, i, readOnly))).when(!readOnly, (el) => el.child(h_flex5().child(page.shapeButton(t, "jira-set-project-add", "+ Add project", (cx) => page.edit((d) => addProject(d), cx)))));
 }
 
 // src/mods/dock-jira/settings-views.js
-import { div as div6 } from "gpui-kit";
+import { div as div7 } from "gpui-kit";
 import { h_flex as h_flex6, v_flex as v_flex6 } from "gpui-base";
 var WARN3 = "#d29922";
 var BUILTINS = ["mine", "all"];
@@ -2439,8 +2472,8 @@ function toggleOpen(page, index, cx) {
   page.openView = openIndex(page) === index ? null : index;
   cx.notify();
 }
-var hint = (t, text) => div6().text_size(11).text_color(t.dim).child(text);
-var label2 = (t, text) => div6().text_size(11.5).text_color(t.dim).child(text);
+var hint = (t, text) => div7().text_size(11).text_color(t.dim).child(text);
+var label2 = (t, text) => div7().text_size(11.5).text_color(t.dim).child(text);
 var problemsUnder = (page, key) => page.problemKeys().some((k) => k === key || k.startsWith(`${key}.`));
 function rowControls(page, t, id, { up, down, remove }) {
   return h_flex6().gap(4).flex_none().child(page.shapeButton(t, `${id}-up`, "\u25B2", up ?? (() => {
@@ -2462,19 +2495,19 @@ function swatches(page, t, id, path, { withDefault = false, readOnly }) {
     const c = name ? colorOf(name) : null;
     const ink = c ? c.theme ? t[c.theme] ?? t.accent : c.hex : t.accent;
     const picked = name ? current === name : current === "";
-    return div6().id(`${id}-color-${name ?? "default"}`).size(18).flex_none().rounded_full().bg(ink).border_2().border_color(picked ? t.foreground : t.background).when(!readOnly, (el) => el.cursor_pointer().on_click((_e, cx) => page.edit((d) => setAt(d, [...path, "color"], name ?? ""), cx))).tooltip(name ?? "Default: the theme's accent");
+    return div7().id(`${id}-color-${name ?? "default"}`).size(18).flex_none().rounded_full().bg(ink).border_2().border_color(picked ? t.foreground : t.background).when(!readOnly, (el) => el.cursor_pointer().on_click((_e, cx) => page.edit((d) => setAt(d, [...path, "color"], name ?? ""), cx))).tooltip(name ?? "Default: the theme's accent");
   };
   return h_flex6().gap(6).items_center().flex_none().children([...withDefault ? [null] : [], ...COLOR_NAMES].map(swatch));
 }
 function jsonEditing(page, t, id, key, path) {
   const error = page.jsonErrors.get(key);
-  return v_flex6().gap(6).child(jsonBox(page.jsonEditors.get(key), t)).when(Boolean(error), (el) => el.child(div6().text_size(11.5).text_color(t.blocked).child(error))).child(h_flex6().gap(8).child(page.button(t, `${id}-json-apply`, "Apply", (cx) => page.applyJson(key, path, cx), { primary: true })).child(page.button(t, `${id}-json-cancel`, "Cancel", (cx) => page.toggleJson(key, path, cx), { tip: "Close the box; the fields stay as they were" })));
+  return v_flex6().gap(6).child(jsonBox(page.jsonEditors.get(key), t)).when(Boolean(error), (el) => el.child(div7().text_size(11.5).text_color(t.blocked).child(error))).child(h_flex6().gap(8).child(page.button(t, `${id}-json-apply`, "Apply", (cx) => page.applyJson(key, path, cx), { primary: true })).child(page.button(t, `${id}-json-cancel`, "Cancel", (cx) => page.toggleJson(key, path, cx), { tip: "Close the box; the fields stay as they were" })));
 }
 function jqlTest(page, t, i, readOnly) {
   const jql = String(getAt(page.draft, ["views", i, "jql"]) ?? "").trim();
   const r = jql ? page.jqlTests.get(jql) : void 0;
   const said2 = r === "testing" ? { text: "Testing\u2026", color: t.dim } : r?.problem ? { text: r.problem, color: t.blocked } : r ? { text: `${r.count} issue${r.count === 1 ? "" : "s"}`, color: t.foreground } : null;
-  return h_flex6().gap(8).items_center().child(page.button(t, `jira-set-view-${i}-test`, "Test", (cx) => page.testJql(i, cx), { enabled: !readOnly && jql !== "", tip: "Run this JQL against Jira and count what it finds" })).when(Boolean(said2), (el) => el.child(div6().flex_1().min_w(0).text_size(12).text_color(said2.color).child(said2.text)));
+  return h_flex6().gap(8).items_center().child(page.button(t, `jira-set-view-${i}-test`, "Test", (cx) => page.testJql(i, cx), { enabled: !readOnly && jql !== "", tip: "Run this JQL against Jira and count what it finds" })).when(Boolean(said2), (el) => el.child(div7().flex_1().min_w(0).text_size(12).text_color(said2.color).child(said2.text)));
 }
 function groupField(page, t, i, view, readOnly) {
   const g = effectiveGroup(view);
@@ -2534,7 +2567,7 @@ function severityField(page, t, i, readOnly) {
   }, cx);
   const levels = Array.isArray(sev.levels) ? sev.levels : [];
   const jsonOpen = page.jsonEditors.has(key);
-  return v_flex6().gap(10).p(12).rounded(8).border_1().border_color(t.border).child(h_flex6().gap(8).items_center().child(div6().flex_1().child(head)).when(!readOnly && !jsonOpen, (el) => el.child(page.shapeButton(t, `${id}-json`, "Edit as JSON", (cx) => page.toggleJson(key, path, cx)))).when(!readOnly, (el) => el.child(page.shapeButton(t, `${id}-remove`, "Remove severity", removeSeverity)))).child(about).children(problemLines(page, [key])).when(jsonOpen, (el) => el.child(jsonEditing(page, t, id, key, path))).when(!jsonOpen, (el) => el.child(poolField(page, t, `${key}.field`, "Field id", "The Jira field that rates a ticket, e.g. customfield_10000", readOnly)).child(poolField(page, t, `${key}.unrated`, "Unrated label", "For tickets at no level. Empty: No severity", readOnly)).child(label2(t, "Levels")).children(levels.map((_l, l) => levelRow(page, t, i, l, levels.length, readOnly))).when(!readOnly, (e) => e.child(h_flex6().child(page.shapeButton(
+  return v_flex6().gap(10).p(12).rounded(8).border_1().border_color(t.border).child(h_flex6().gap(8).items_center().child(div7().flex_1().child(head)).when(!readOnly && !jsonOpen, (el) => el.child(page.shapeButton(t, `${id}-json`, "Edit as JSON", (cx) => page.toggleJson(key, path, cx)))).when(!readOnly, (el) => el.child(page.shapeButton(t, `${id}-remove`, "Remove severity", removeSeverity)))).child(about).children(problemLines(page, [key])).when(jsonOpen, (el) => el.child(jsonEditing(page, t, id, key, path))).when(!jsonOpen, (el) => el.child(poolField(page, t, `${key}.field`, "Field id", "The Jira field that rates a ticket, e.g. customfield_10000", readOnly)).child(poolField(page, t, `${key}.unrated`, "Unrated label", "For tickets at no level. Empty: No severity", readOnly)).child(label2(t, "Levels")).children(levels.map((_l, l) => levelRow(page, t, i, l, levels.length, readOnly))).when(!readOnly, (e) => e.child(h_flex6().child(page.shapeButton(
     t,
     `${id}-level-add`,
     "+ Add level",
@@ -2550,7 +2583,7 @@ function viewEditor(page, t, i, { builtin, readOnly }) {
   return v_flex6().gap(14).p(12).rounded(8).border_1().border_color(t.border).bg(t.background).children(problemLines(page, [key])).when(jsonOpen, (el) => el.child(jsonEditing(page, t, id, key, path))).when(!jsonOpen, (el) => el.when(!readOnly, (e) => e.child(h_flex6().justify_end().child(page.shapeButton(t, `${id}-json`, "Edit as JSON", (cx) => page.toggleJson(key, path, cx))))).child(poolField(page, t, `${key}.name`, "Name", null, readOnly)).when(!builtin, (e) => e.child(poolField(page, t, `${key}.id`, "Id", "Changing it resets this tab's remembered list/board choice.", readOnly))).child(v_flex6().gap(6).child(poolField(page, t, `${key}.jql`, "JQL", null, readOnly)).child(jqlTest(page, t, i, readOnly))).child(groupField(page, t, i, view, readOnly)).child(buttonsField(page, t, i, readOnly)).child(severityField(page, t, i, readOnly)));
 }
 function row(page, t, { name, note, controls, open, problemKey, editor }) {
-  return v_flex6().gap(6).child(h_flex6().min_h(40).px(10).py(6).gap(8).items_center().rounded(8).border_1().border_color(open ? t.foreground : t.border).child(div6().flex_1().min_w(0).truncate().text_size(12.8).child(name)).when(Boolean(note), (el) => el.child(div6().flex_none().text_size(11).text_color(t.dim).child(note))).when(Boolean(controls), (el) => el.child(controls))).when(!open && Boolean(problemKey) && problemsUnder(page, problemKey), (el) => el.child(div6().px(10).text_size(11.5).text_color(WARN3).child("Has problems: open it to see them"))).when(open, (el) => el.child(editor()));
+  return v_flex6().gap(6).child(h_flex6().min_h(40).px(10).py(6).gap(8).items_center().rounded(8).border_1().border_color(open ? t.foreground : t.border).child(div7().flex_1().min_w(0).truncate().text_size(12.8).child(name)).when(Boolean(note), (el) => el.child(div7().flex_none().text_size(11).text_color(t.dim).child(note))).when(Boolean(controls), (el) => el.child(controls))).when(!open && Boolean(problemKey) && problemsUnder(page, problemKey), (el) => el.child(div7().px(10).text_size(11.5).text_color(WARN3).child("Has problems: open it to see them"))).when(open, (el) => el.child(editor()));
 }
 function viewsSection(page, t, { readOnly = false } = {}) {
   const d = page.draft;
@@ -2612,20 +2645,20 @@ function sectionOf(key) {
 var makeJsonState = (text) => EditorState.new({ language: "json", value: text });
 var jsonBox = (state, t, { h = 260 } = {}) => Editor.new(state).h(h).rounded(8).border_1().border_color(t.border).bg(t.background).text_size(12.5);
 function sectionBody(page, t, section, { first, readOnly }) {
-  if (!page.draft) return div7();
+  if (!page.draft) return div8();
   if (section === "connection") return connectionSection(page, t, { first, readOnly });
   if (section === "general") return generalSection(page, t, { readOnly });
   if (section === "tabs") return viewsSection(page, t, { readOnly });
   if (section === "rules") return rulesSection(page, t, { readOnly });
   if (section === "projects") return projectsSection(page, t, { readOnly });
-  return div7();
+  return div8();
 }
 function brokenBox(page, t) {
   const box2 = page.jsonEditors.get("#file");
-  return v_flex7().gap(6).child(div7().text_size(12.5).text_color(t.blocked).child(`The settings file isn't valid JSON: ${page.draft.broken.error}`)).child(div7().text_size(11.5).text_color(t.dim).child("Fix it here and Save. The other settings can't be changed until it's fixed; the token can.")).when(Boolean(box2), (el) => el.child(jsonBox(box2, t)));
+  return v_flex7().gap(6).child(div8().text_size(12.5).text_color(t.blocked).child(`The settings file isn't valid JSON: ${page.draft.broken.error}`)).child(div8().text_size(11.5).text_color(t.dim).child("Fix it here and Save. The other settings can't be changed until it's fixed; the token can.")).when(Boolean(box2), (el) => el.child(jsonBox(box2, t)));
 }
 function conflictBar(page, t) {
-  return h_flex7().id("jira-conflict").flex_none().px(16).py(8).gap(8).items_center().border_b(1).border_color(WARN4).child(div7().flex_1().min_w(0).text_size(12.5).text_color(WARN4).child("The settings file changed outside the form.")).child(page.button(t, "jira-conflict-load", "Load file", (cx) => page.revertDraft(cx), { tip: "Drop your unsaved changes and show the file" })).child(page.button(t, "jira-conflict-keep", "Keep editing", (cx) => {
+  return h_flex7().id("jira-conflict").flex_none().px(16).py(8).gap(8).items_center().border_b(1).border_color(WARN4).child(div8().flex_1().min_w(0).text_size(12.5).text_color(WARN4).child("The settings file changed outside the form.")).child(page.button(t, "jira-conflict-load", "Load file", (cx) => page.revertDraft(cx), { tip: "Drop your unsaved changes and show the file" })).child(page.button(t, "jira-conflict-keep", "Keep editing", (cx) => {
     page.conflict = false;
     cx.notify();
   }, { tip: "Saving over the changed file is refused until you load it" }));
@@ -2636,7 +2669,7 @@ function saveBar(page, t, first) {
   const saveable = Boolean(d) && (Boolean(d.broken) || canSave(d) || typed) && !page.formBusy;
   const label3 = first ? page.formBusy ? "Connecting\u2026" : "Connect" : page.formBusy ? "Saving\u2026" : "Save";
   const held = !first && !saveable && Boolean(d) && !d.broken && d.dirty && page.problemKeys().length > 0;
-  return h_flex7().flex_none().min_h(52).px(16).py(10).gap(8).items_center().border_t(1).border_color(t.border).child(page.shapeButton(t, "jira-save", label3, (cx) => page.saveDraft(cx), { primary: true, enabled: saveable })).when(!first, (el) => el.child(page.button(t, "jira-revert", "Revert", (cx) => page.revertDraft(cx), { enabled: Boolean(d?.dirty) && !page.formBusy }))).when(Boolean(page.formError), (el) => el.child(div7().flex_1().min_w(0).text_size(12.5).text_color(t.blocked).child(page.formError))).when(!page.formError && held, (el) => el.child(div7().flex_1().min_w(0).text_size(12.5).text_color(WARN4).child("Fix the problems marked in the sections first")));
+  return h_flex7().flex_none().min_h(52).px(16).py(10).gap(8).items_center().border_t(1).border_color(t.border).child(page.shapeButton(t, "jira-save", label3, (cx) => page.saveDraft(cx), { primary: true, enabled: saveable })).when(!first, (el) => el.child(page.button(t, "jira-revert", "Revert", (cx) => page.revertDraft(cx), { enabled: Boolean(d?.dirty) && !page.formBusy }))).when(Boolean(page.formError), (el) => el.child(div8().flex_1().min_w(0).text_size(12.5).text_color(t.blocked).child(page.formError))).when(!page.formError && held, (el) => el.child(div8().flex_1().min_w(0).text_size(12.5).text_color(WARN4).child("Fix the problems marked in the sections first")));
 }
 function settingsTab(page, t, { first = false } = {}) {
   const d = page.draft;
@@ -2646,15 +2679,15 @@ function settingsTab(page, t, { first = false } = {}) {
   const item = (s) => h_flex7().id(`jira-settings-section-${s.id}`).h(28).px(10).flex_none().items_center().rounded(7).text_size(12.5).cursor_pointer().when(s.id === section, (el) => el.bg(t.raised ?? t.selected).text_color(t.foreground)).when(s.id !== section, (el) => el.text_color(t.muted).hover((st) => st.bg(t.hover))).on_click((_e, cx) => {
     page.settingsSection = s.id;
     cx.notify();
-  }).child(s.label).when(marked.has(s.id), (el) => el.child(div7().ml(6).text_color(WARN4).child("\u2022")));
+  }).child(s.label).when(marked.has(s.id), (el) => el.child(div8().ml(6).text_color(WARN4).child("\u2022")));
   const elsewhere = first ? keys.filter((k) => k !== "" && sectionOf(k) !== "connection").flatMap((k) => page.problemsAt(k).map((p) => `${k}: ${p}`)) : [];
   const title = first ? "Connect Jira" : SECTIONS.find((s) => s.id === section)?.label ?? "";
-  const body = v_flex7().id("jira-settings").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().py(24).px(24).child(v_flex7().w_full().max_w(640).gap(16).child(div7().text_size(18).font_semibold().child(title)).when(Boolean(d?.broken), (el) => el.child(brokenBox(page, t))).children([...page.problemsAt(""), ...elsewhere].map((p) => div7().text_size(11.5).text_color(WARN4).child(p))).child(sectionBody(page, t, section, { first, readOnly: Boolean(d?.broken) })).child(page.fileNote(t)));
-  return v_flex7().flex_1().min_h(0).when(page.conflict, (el) => el.child(conflictBar(page, t))).child(div7().flex().flex_row().flex_1().min_h(0).when(!first, (el) => el.child(v_flex7().w(168).flex_none().p(12).gap(2).border_r(1).border_color(t.border).children(SECTIONS.map(item)))).child(body)).child(saveBar(page, t, first));
+  const body = v_flex7().id("jira-settings").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().py(24).px(24).child(v_flex7().w_full().max_w(640).gap(16).child(div8().text_size(18).font_semibold().child(title)).when(Boolean(d?.broken), (el) => el.child(brokenBox(page, t))).children([...page.problemsAt(""), ...elsewhere].map((p) => div8().text_size(11.5).text_color(WARN4).child(p))).child(sectionBody(page, t, section, { first, readOnly: Boolean(d?.broken) })).child(page.fileNote(t)));
+  return v_flex7().flex_1().min_h(0).when(page.conflict, (el) => el.child(conflictBar(page, t))).child(div8().flex().flex_row().flex_1().min_h(0).when(!first, (el) => el.child(v_flex7().w(168).flex_none().p(12).gap(2).border_r(1).border_color(t.border).children(SECTIONS.map(item)))).child(body)).child(saveBar(page, t, first));
 }
 
 // src/mods/dock-jira/tabs.js
-import { div as div8 } from "gpui-kit";
+import { div as div9 } from "gpui-kit";
 import { h_flex as h_flex8 } from "gpui-base";
 function tabBar(page, t) {
   const shown = page.settingsShown ? null : page.tab().id;
@@ -2663,10 +2696,10 @@ function tabBar(page, t) {
     const c = page.counts.get(x.id);
     const count = tabCountText(c);
     const tip = countTip(c);
-    return h_flex8().id(`jira-tab-${x.id}`).h(28).px(10).gap(6).flex_none().items_center().rounded(7).text_size(12.5).cursor_pointer().when(on, (el) => el.bg(t.raised ?? t.selected).text_color(t.foreground)).when(!on, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover))).when(Boolean(tip), (el) => el.tooltip(tip)).on_click((_e, cx) => page.showTab(x.id, cx)).child(div8().child(x.name)).when(count !== "", (el) => el.child(div8().text_size(11).text_color(countTone(c) === "plain" ? t.dim : t.blocked).child(count)));
+    return h_flex8().id(`jira-tab-${x.id}`).h(28).px(10).gap(6).flex_none().items_center().rounded(7).text_size(12.5).cursor_pointer().when(on, (el) => el.bg(t.raised ?? t.selected).text_color(t.foreground)).when(!on, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover))).when(Boolean(tip), (el) => el.tooltip(tip)).on_click((_e, cx) => page.showTab(x.id, cx)).child(div9().child(x.name)).when(count !== "", (el) => el.child(div9().text_size(11).text_color(countTone(c) === "plain" ? t.dim : t.blocked).child(count)));
   };
   const settings = h_flex8().id("jira-settings-tab").h(28).px(10).flex_none().items_center().rounded(7).text_size(12.5).cursor_pointer().when(page.settingsShown, (el) => el.bg(t.raised ?? t.selected).text_color(t.foreground)).when(!page.settingsShown, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover))).on_click((_e, cx) => page.openSettings(cx)).child(page.draft?.dirty ? "Settings \u2022" : "Settings");
-  return div8().id("jira-tabs").flex().flex_row().flex_none().h(40).px(12).gap(4).items_center().overflow_x_scrollbar().border_b(1).border_color(t.border).children(page.tabs().map(tab)).child(div8().flex_none().w(1).h(20).mx(4).bg(t.border)).child(settings);
+  return div9().id("jira-tabs").flex().flex_row().flex_none().h(40).px(12).gap(4).items_center().overflow_x_scrollbar().border_b(1).border_color(t.border).children(page.tabs().map(tab)).child(div9().flex_none().w(1).h(20).mx(4).bg(t.border)).child(settings);
 }
 
 // src/mods/dock-jira/main.js
@@ -2764,6 +2797,7 @@ var Jira = class extends View {
     this.actionBusy = null;
     this.actionMsg = null;
     this.press = null;
+    this.terms = /* @__PURE__ */ new Map();
     this.drag = null;
     this.dropChoice = null;
     this.dropNote = null;
@@ -4364,12 +4398,12 @@ ${s.caFile}`;
   // Settings' last line: where it saves, and that the file can be edited by hand too.
   fileNote(t) {
     const path = this.jira?.paths.settingsPath;
-    if (!path) return div9();
-    return div9().text_size(11).text_color(t.dim).child(`Saved to ${path}; editing that file by hand works too.`);
+    if (!path) return div10();
+    return div10().text_size(11).text_color(t.dim).child(`Saved to ${path}; editing that file by hand works too.`);
   }
   problemView(t) {
     const p = this.problem;
-    return v_flex8().size_full().items_center().justify_center().p(24).child(v_flex8().max_w(520).gap(10).items_center().child(div9().text_size(16).font_semibold().child(p.message.split(". ")[0].replace(/\.$/, "") + ".")).when(p.message.includes(". "), (el) => el.child(div9().text_size(12.5).text_color(t.muted).child(p.message.slice(p.message.indexOf(". ") + 2)))).child(div9().text_size(12.5).text_color(t.dim).child(p.hint ?? "")).child(h_flex9().gap(8).pt(8).child(this.button(t, "jira-retry", "Try again", (cx) => cx.spawn(async (cx2) => this.reload(cx2)), { primary: true })).when((p.kind === "tls" || p.kind === "offline") && this.jira?.settings.transport !== "curl", (el) => el.child(this.button(t, "jira-use-curl", "Switch to curl", (cx) => this.useCurl(cx)))).child(this.button(t, "jira-open-settings", p.kind === "auth" || p.kind === "forbidden" ? "Connect again" : "Settings", (cx) => this.openSettings(cx)))));
+    return v_flex8().size_full().items_center().justify_center().p(24).child(v_flex8().max_w(520).gap(10).items_center().child(div10().text_size(16).font_semibold().child(p.message.split(". ")[0].replace(/\.$/, "") + ".")).when(p.message.includes(". "), (el) => el.child(div10().text_size(12.5).text_color(t.muted).child(p.message.slice(p.message.indexOf(". ") + 2)))).child(div10().text_size(12.5).text_color(t.dim).child(p.hint ?? "")).child(h_flex9().gap(8).pt(8).child(this.button(t, "jira-retry", "Try again", (cx) => cx.spawn(async (cx2) => this.reload(cx2)), { primary: true })).when((p.kind === "tls" || p.kind === "offline") && this.jira?.settings.transport !== "curl", (el) => el.child(this.button(t, "jira-use-curl", "Switch to curl", (cx) => this.useCurl(cx)))).child(this.button(t, "jira-open-settings", p.kind === "auth" || p.kind === "forbidden" ? "Connect again" : "Settings", (cx) => this.openSettings(cx)))));
   }
   // Settings' header: the page's name and Jira's host, without a tab's search, buttons, count or List / Board. Close
   // while not connected (no tab row to leave by) once Jira is set up: back to the problem or the connecting screen.
@@ -4382,7 +4416,7 @@ ${s.caFile}`;
       }
     })();
     const close = !this.connected && Boolean(this.jira.settings.baseUrl && this.jira.token);
-    return h_flex9().flex_none().h(52).px(16).gap(10).items_center().border_b(1).border_color(t.border).child(div9().text_size(16).font_semibold().child("Jira")).child(div9().text_size(12).text_color(t.dim).max_w(180).truncate().child(host)).when(close, (el) => el.child(div9().flex_1()).child(this.button(t, "jira-settings-close", "Close", (cx) => {
+    return h_flex9().flex_none().h(52).px(16).gap(10).items_center().border_b(1).border_color(t.border).child(div10().text_size(16).font_semibold().child("Jira")).child(div10().text_size(12).text_color(t.dim).max_w(180).truncate().child(host)).when(close, (el) => el.child(div10().flex_1()).child(this.button(t, "jira-settings-close", "Close", (cx) => {
       this.settingsShown = false;
       this.formError = null;
       cx.notify();
@@ -4410,14 +4444,14 @@ ${s.caFile}`;
       this.selected = null;
       this.detail = null;
       cx.spawn(async (cx2) => this.refresh(cx2));
-    }).child(div9().flex_1().min_w(0).truncate().child(x.name)).child(div9().flex_none().text_size(11).text_color(t.dim).child(x.source === "favourite" ? "Jira" : x.source === "own" ? "mine" : ""));
+    }).child(div10().flex_1().min_w(0).truncate().child(x.name)).child(div10().flex_none().text_size(11).text_color(t.dim).child(x.source === "favourite" ? "Jira" : x.source === "own" ? "mine" : ""));
     const filterHeight = fitHeight({ rows: filters.length, rowH: 28, gap: 1, pad: 10, max: FILTER_MENU.maxH });
     const picker = tab.filters && Popover2.new("jira-filter").open(this.filterOpen).on_open_change((open, cx) => {
       this.filterOpen = open;
       cx.notify();
-    }).trigger(h_flex9().id("jira-filter-trigger").h(28).px(10).gap(6).items_center().rounded(7).border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover)).text_size(12.5).child(div9().max_w(220).truncate().child(f.name)).child(svg4("mods/workspace-chrome/chevron-down.svg").size(12).text_color(t.dim))).content(v_flex8().flex_none().w(FILTER_MENU.w).h(filterHeight).min_h(0).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12.5).text_color(t.foreground).child(v_flex8().id("jira-filter-list").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(filters.map(item))));
+    }).trigger(h_flex9().id("jira-filter-trigger").h(28).px(10).gap(6).items_center().rounded(7).border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover)).text_size(12.5).child(div10().max_w(220).truncate().child(f.name)).child(svg5("mods/workspace-chrome/chevron-down.svg").size(12).text_color(t.dim))).content(v_flex8().flex_none().w(FILTER_MENU.w).h(filterHeight).min_h(0).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12.5).text_color(t.foreground).child(v_flex8().id("jira-filter-list").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(filters.map(item))));
     const seg = (value, label3) => h_flex9().id(`jira-view-${value}`).h(24).px(9).items_center().rounded(5).text_size(12).cursor_pointer().on_click(() => setShared2(LAYOUT_KEY(tab.id), value)).when(view === value, (el) => el.bg(t.raised ?? t.selected).text_color(t.foreground)).when(view !== value, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover))).child(label3);
-    const icon = (id, path, tip, onClick) => div9().id(id).size(28).flex_none().flex().items_center().justify_center().rounded(7).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click((_e, cx) => onClick(cx)).child(svg4(path).size(14));
+    const icon = (id, path, tip, onClick) => div10().id(id).size(28).flex_none().flex().items_center().justify_center().rounded(7).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click((_e, cx) => onClick(cx)).child(svg5(path).size(14));
     const buttons = tab.buttons ?? [];
     const shown = buttons.slice(0, HEADER_BUTTONS);
     const more = buttons.slice(HEADER_BUTTONS);
@@ -4431,16 +4465,16 @@ ${s.caFile}`;
     }).trigger(h_flex9().id("jira-tab-buttons-more-trigger").h(28).px(10).items_center().rounded(7).border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover)).text_size(12.5).tooltip(`${more.length} more`).child("\u2026")).content(v_flex8().flex_none().gap(6).p(6).rounded(8).bg(t.popover).border_1().border_color(t.border).children(more.map((b, i) => tabBtn(b, `jira-tab-button-${HEADER_BUTTONS + i}`, () => {
       this.buttonsMoreOpen = false;
     }))));
-    return h_flex9().flex_none().h(52).px(16).gap(10).items_center().border_b(1).border_color(t.border).child(div9().text_size(16).font_semibold().child("Jira")).child(div9().text_size(12).text_color(t.dim).max_w(180).truncate().child(host)).when(Boolean(picker), (el) => el.child(picker)).when(!today, (el) => el.child(h_flex9().id("jira-search").w(240).h(28).px(8).items_center().rounded(7).border_1().border_color(t.border).bg(t.background).child(Input2.new(this.searchInput).flex_1().h_full().text_size(12.5).text_color(t.foreground)))).when(!today, (el) => el.children(shown.map((b, i) => tabBtn(b, `jira-tab-button-${i}`)))).when(!today && more.length > 0, (el) => el.child(moreMenu)).child(div9().flex_1()).child(div9().text_size(11.5).text_color(t.dim).child(list3.loading ? "loading\u2026" : list3.fetchedAt ? [countText(shownCount, total), `updated ${ago(list3.fetchedAt, Date.now())}`].filter(Boolean).join(" \xB7 ") : "")).when(!today, (el) => el.child(h_flex9().p(2).gap(2).rounded(7).border_1().border_color(t.border).child(seg("list", "List")).child(seg("board", "Board")))).child(icon("jira-refresh", "mods/dock-jira/refresh.svg", "Refresh", (cx) => cx.spawn(async (cx2) => this.reload(cx2)))).child(icon("jira-gear", "mods/workspace-chrome/settings.svg", "Jira settings", (cx) => this.openSettings(cx)));
+    return h_flex9().flex_none().h(52).px(16).gap(10).items_center().border_b(1).border_color(t.border).child(div10().text_size(16).font_semibold().child("Jira")).child(div10().text_size(12).text_color(t.dim).max_w(180).truncate().child(host)).when(Boolean(picker), (el) => el.child(picker)).when(!today, (el) => el.child(h_flex9().id("jira-search").w(240).h(28).px(8).items_center().rounded(7).border_1().border_color(t.border).bg(t.background).child(Input2.new(this.searchInput).flex_1().h_full().text_size(12.5).text_color(t.foreground)))).when(!today, (el) => el.children(shown.map((b, i) => tabBtn(b, `jira-tab-button-${i}`)))).when(!today && more.length > 0, (el) => el.child(moreMenu)).child(div10().flex_1()).child(div10().text_size(11.5).text_color(t.dim).child(list3.loading ? "loading\u2026" : list3.fetchedAt ? [countText(shownCount, total), `updated ${ago(list3.fetchedAt, Date.now())}`].filter(Boolean).join(" \xB7 ") : "")).when(!today, (el) => el.child(h_flex9().p(2).gap(2).rounded(7).border_1().border_color(t.border).child(seg("list", "List")).child(seg("board", "Board")))).child(icon("jira-refresh", "mods/dock-jira/refresh.svg", "Refresh", (cx) => cx.spawn(async (cx2) => this.reload(cx2)))).child(icon("jira-gear", "mods/workspace-chrome/settings.svg", "Jira settings", (cx) => this.openSettings(cx)));
   }
   typeMark(t, r) {
-    return div9().flex_none().size(8).rounded(2).bg(TYPE_COLOR(t, r.type)).tooltip(r.type ?? "issue");
+    return div10().flex_none().size(8).rounded(2).bg(TYPE_COLOR(t, r.type)).tooltip(r.type ?? "issue");
   }
   // A row's or a card's severity chip, in a tab with `severity`: its level's label on the level's colour (chipOf);
   // null for an unrated row.
   chip(t, r, severity) {
     const c = chipOf(r.severity, severity, t);
-    return c && div9().flex_none().h(16).px(5).flex().items_center().rounded(4).bg(c.bg).text_size(10.5).font_semibold().text_color(c.ink).child(c.label);
+    return c && div10().flex_none().h(16).px(5).flex().items_center().rounded(4).bg(c.bg).text_size(10.5).font_semibold().text_color(c.ink).child(c.label);
   }
   // `keyW`: the key column's width, one for the whole list (keyColumnWidth over the shown rows). `chips`: in a tab with
   // severity, { severity, width }: the row's chip before its key, in a column of that width for the whole list (empty
@@ -4449,11 +4483,36 @@ ${s.caFile}`;
     const on = this.selected === r.key;
     const hot = r.priority === "Highest" || r.priority === "High";
     const chip = chips && this.chip(t, r, chips.severity);
-    return h_flex9().id(`jira-row-${r.key}`).h(34).px(16).gap(10).flex_none().items_center().cursor_pointer().bg(on ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.select(r.key, cx)).child(this.typeMark(t, r)).when(Boolean(chips), (el) => el.child(h_flex9().w(chips.width).flex_none().overflow_hidden().items_center().children(chip ? [chip] : []))).child(div9().w(keyW).flex_none().truncate().text_size(12).text_color(t.dim).child(r.key)).child(div9().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(r.summary)).child(div9().w(70).flex_none().truncate().text_size(11.5).text_color(hot ? WARN5 : t.dim).child(r.priority ?? "")).child(div9().w(110).flex_none().truncate().text_size(11.5).text_color(r.assignee ? t.muted : t.dim).child(r.assignee ?? "Unassigned")).child(div9().w(34).flex_none().text_size(11.5).text_color(t.dim).child(ago(r.updatedMs, Date.now()))).child(div9().id(`jira-start-${r.key}`).size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover((st) => st.bg(t.raised ?? t.hover).text_color(t.foreground)).tooltip(`Start work on ${r.key}: a Claude tab with
+    return h_flex9().id(`jira-row-${r.key}`).h(34).px(16).gap(10).flex_none().items_center().cursor_pointer().bg(on ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.select(r.key, cx)).child(this.typeMark(t, r)).when(Boolean(chips), (el) => el.child(h_flex9().w(chips.width).flex_none().overflow_hidden().items_center().children(chip ? [chip] : []))).child(div10().w(keyW).flex_none().truncate().text_size(12).text_color(t.dim).child(r.key)).child(div10().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(r.summary)).child(div10().w(70).flex_none().truncate().text_size(11.5).text_color(hot ? WARN5 : t.dim).child(r.priority ?? "")).child(div10().w(110).flex_none().truncate().text_size(11.5).text_color(r.assignee ? t.muted : t.dim).child(r.assignee ?? "Unassigned")).child(div10().w(34).flex_none().text_size(11.5).text_color(t.dim).child(ago(r.updatedMs, Date.now()))).child(h_flex9().w(18).flex_none().items_center().justify_center().children([this.termMarker(t, r.key, "jira-row-term")].filter(Boolean))).child(div10().id(`jira-start-${r.key}`).size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover((st) => st.bg(t.raised ?? t.hover).text_color(t.foreground)).tooltip(`Start work on ${r.key}: a Claude tab with
 ${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.startTask))}`).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => {
       cx.stop_propagation();
       this.startWork(r, cx);
-    }).child(svg4("mods/dock-jira/play.svg").size(11)));
+    }).child(svg5("mods/dock-jira/play.svg").size(11)));
+  }
+  // A ticket's terminals on its row or card (`idPrefix`): the most urgent one's status; a click shows that terminal,
+  // and neither the click nor the press under it reaches the row or card (no select, no drag). Null: no terminal.
+  termMarker(t, key, idPrefix) {
+    const terms = this.terms.get(key);
+    if (!terms?.length) return null;
+    return div10().id(`${idPrefix}-${key}`).size(18).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().hover((s) => s.bg(t.raised ?? t.hover)).tooltip(terminalsTip(terms)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => {
+      cx.stop_propagation();
+      this.focusTerminal(terms[0].pane, cx);
+    }).child(agentStatus(t, terms[0], true));
+  }
+  // The detail pane's Terminals: one line per terminal (status, tab, space, status word), most urgent first; a click
+  // shows it.
+  terminalLines(t, terms) {
+    return v_flex8().gap(2).child(div10().text_size(11.5).text_color(t.dim).child("Terminals")).children(terms.map((x) => h_flex9().id(`jira-detail-term-${x.pane}`).h(26).px(6).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.focusTerminal(x.pane, cx)).child(h_flex9().w(16).flex_none().items_center().justify_center().child(agentStatus(t, x, true))).child(div10().flex_1().min_w(0).truncate().text_size(12.5).child(x.name)).child(div10().flex_none().max_w(120).truncate().text_size(11.5).text_color(t.dim).child(x.space ?? "")).child(div10().flex_none().text_size(11.5).text_color(x.status === "blocked" ? t.blocked : t.dim).child(statusWord(x.status)))));
+  }
+  // Shows a ticket's terminal, as the Spaces and Agents panels do; a pane gone since the draw is said in the detail pane.
+  focusTerminal(pane, cx) {
+    try {
+      showTerminal();
+      run("pane.focus", { pane });
+    } catch (e) {
+      this.actionMsg = { ok: false, message: `Couldn't show the terminal: ${e?.message ?? e}` };
+      cx.notify();
+    }
   }
   // `id`: the button's (the list's own, or the attention box's).
   more(t, id = "jira-more") {
@@ -4478,11 +4537,11 @@ ${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.star
     const chips = tab.severity ? { severity: tab.severity, width: chipWidth(tab.severity) } : null;
     const more = this.more(t);
     const group = (g) => [
-      h_flex9().h(30).px(16).pt(8).gap(6).flex_none().items_center().child(div9().text_size(11.5).font_medium().text_color(t.muted).child(g.title)).child(div9().text_size(11.5).text_color(t.dim).child(String(g.rows.length))),
+      h_flex9().h(30).px(16).pt(8).gap(6).flex_none().items_center().child(div10().text_size(11.5).font_medium().text_color(t.muted).child(g.title)).child(div10().text_size(11.5).text_color(t.dim).child(String(g.rows.length))),
       ...g.rows.map((r, i) => this.row(t, r, i, keyW, chips))
     ];
     const section = (sec) => [
-      ...sec.title ? [h_flex9().h(38).px(16).pt(14).gap(6).flex_none().items_center().child(div9().text_size(13).font_semibold().text_color(t.foreground).child(sec.title)).child(div9().text_size(12).text_color(t.dim).child(String(sec.parts.reduce((n, g) => n + g.rows.length, 0))))] : [],
+      ...sec.title ? [h_flex9().h(38).px(16).pt(14).gap(6).flex_none().items_center().child(div10().text_size(13).font_semibold().text_color(t.foreground).child(sec.title)).child(div10().text_size(12).text_color(t.dim).child(String(sec.parts.reduce((n, g) => n + g.rows.length, 0))))] : [],
       ...sec.parts.flatMap(group)
     ];
     const box2 = attention && this.attentionBox(t, tab, attention, group);
@@ -4501,16 +4560,16 @@ ${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.star
       left: s.total - s.rows.length,
       query: s.query
     });
-    const say = (l) => div9().text_size(12).text_color(l.kind === "rejected" ? WARN5 : t.dim).truncate().when(l.kind === "rejected", (el) => el.tooltip(l.text)).child(l.text);
+    const say = (l) => div10().text_size(12).text_color(l.kind === "rejected" ? WARN5 : t.dim).truncate().when(l.kind === "rejected", (el) => el.tooltip(l.text)).child(l.text);
     if (!attention.length && line?.kind !== "more") return line ? say(line).px(16).pt(12).pb(2).flex_none() : null;
     const size = (sec) => sec.parts.reduce((n, g) => n + g.rows.length, 0);
     const level = (sec) => [
-      h_flex9().h(30).px(16).pt(8).gap(6).flex_none().items_center().child(div9().text_size(12.5).font_semibold().text_color(t.foreground).child(sec.title)).child(div9().text_size(11.5).text_color(t.dim).child(String(size(sec)))),
+      h_flex9().h(30).px(16).pt(8).gap(6).flex_none().items_center().child(div10().text_size(12.5).font_semibold().text_color(t.foreground).child(sec.title)).child(div10().text_size(11.5).text_color(t.dim).child(String(size(sec)))),
       ...sec.parts.flatMap(group)
     ];
     const shown = attention.reduce((n, sec) => n + size(sec), 0);
     const more = line?.kind === "more" ? this.more(t, "jira-more-attention") : null;
-    return v_flex8().id("jira-attention").flex_none().mx(10).mt(12).mb(2).pb(6).rounded(10).overflow_hidden().border_1().border_color(tint(t.blocked, 0.55)).child(h_flex9().h(36).px(16).pt(6).gap(6).flex_none().items_center().child(div9().text_size(13).font_semibold().text_color(t.blocked).child("Needs attention now")).when(shown > 0, (el) => el.child(div9().text_size(12).text_color(t.dim).child(String(shown))))).children(attention.flatMap(level)).when(line?.kind === "more", (el) => el.child(h_flex9().flex_none().pl(16).items_center().child(div9().text_size(12).text_color(t.muted).child(line.text)).when(Boolean(more), (x) => x.child(more)))).when(line?.kind === "rejected", (el) => el.child(say(line).px(16).pt(8).pb(2).flex_none()));
+    return v_flex8().id("jira-attention").flex_none().mx(10).mt(12).mb(2).pb(6).rounded(10).overflow_hidden().border_1().border_color(tint(t.blocked, 0.55)).child(h_flex9().h(36).px(16).pt(6).gap(6).flex_none().items_center().child(div10().text_size(13).font_semibold().text_color(t.blocked).child("Needs attention now")).when(shown > 0, (el) => el.child(div10().text_size(12).text_color(t.dim).child(String(shown))))).children(attention.flatMap(level)).when(line?.kind === "more", (el) => el.child(h_flex9().flex_none().pl(16).items_center().child(div10().text_size(12).text_color(t.muted).child(line.text)).when(Boolean(more), (x) => x.child(more)))).when(line?.kind === "rejected", (el) => el.child(say(line).px(16).pt(8).pb(2).flex_none()));
   }
   // `severity`: the shown tab's, for the card's chip (null on Today's sprint board: no chips there).
   card(t, r, severity = null) {
@@ -4521,7 +4580,7 @@ ${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.star
       this.press = { row: r, from: e.position };
     }).on_click((_e, cx) => {
       if (!this.drag) this.select(r.key, cx);
-    }).child(div9().text_size(12.8).text_color(t.foreground).child(r.summary)).child(h_flex9().gap(6).items_center().child(this.typeMark(t, r)).when(Boolean(chip), (el) => el.child(chip)).child(div9().text_size(11.5).text_color(t.dim).child(r.key)).when(Boolean(r.priority), (el) => el.child(div9().text_size(11).text_color(r.priority === "Highest" || r.priority === "High" ? WARN5 : t.dim).child(r.priority))).child(div9().flex_1()).child(div9().text_size(11).text_color(t.dim).max_w(110).truncate().child(r.assignee ?? "Unassigned")));
+    }).child(div10().text_size(12.8).text_color(t.foreground).child(r.summary)).child(h_flex9().gap(6).items_center().child(this.typeMark(t, r)).when(Boolean(chip), (el) => el.child(chip)).child(div10().text_size(11.5).text_color(t.dim).child(r.key)).when(Boolean(r.priority), (el) => el.child(div10().text_size(11).text_color(r.priority === "Highest" || r.priority === "High" ? WARN5 : t.dim).child(r.priority))).child(div10().flex_1()).children([this.termMarker(t, r.key, "jira-card-term")].filter(Boolean)).child(div10().text_size(11).text_color(t.dim).max_w(110).truncate().child(r.assignee ?? "Unassigned")));
   }
   boardView(t) {
     const d = this.drag;
@@ -4543,63 +4602,63 @@ ${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.star
           this.drag.over = target ? c.status : null;
           cx.notify();
         }
-      }).child(h_flex9().h(36).px(12).gap(6).flex_none().items_center().child(div9().text_size(12).font_medium().text_color(target ? t.foreground : t.muted).child(c.status)).child(div9().text_size(11.5).text_color(t.dim).child(c.temporary ? "move here" : String(c.rows.length)))).child(v_flex8().id(`jira-col-${i}-cards`).flex_1().min_h(0).overflow_y_scrollbar().px(8).pb(8).gap(6).when(Boolean(cards), (el) => el.track_scroll(cards)).when(this.dropChoice?.status === c.status && !d, (el) => el.child(this.choiceBox(t))).when(this.dropNote?.status === c.status && !d, (el) => el.child(this.noteBox(t))).children(c.rows.map((r) => this.card(t, r, severity))));
+      }).child(h_flex9().h(36).px(12).gap(6).flex_none().items_center().child(div10().text_size(12).font_medium().text_color(target ? t.foreground : t.muted).child(c.status)).child(div10().text_size(11.5).text_color(t.dim).child(c.temporary ? "move here" : String(c.rows.length)))).child(v_flex8().id(`jira-col-${i}-cards`).flex_1().min_h(0).overflow_y_scrollbar().px(8).pb(8).gap(6).when(Boolean(cards), (el) => el.track_scroll(cards)).when(this.dropChoice?.status === c.status && !d, (el) => el.child(this.choiceBox(t))).when(this.dropNote?.status === c.status && !d, (el) => el.child(this.noteBox(t))).children(c.rows.map((r) => this.card(t, r, severity))));
     };
-    return v_flex8().id("jira-board-wrap").relative().flex_1().min_w(0).min_h(0).on_mouse_move((e, cx) => this.pointerMoved(e, cx)).on_mouse_up("left", (_e, cx) => this.released(cx)).child(div9().id(`jira-board-${tabId}`).flex().flex_row().flex_1().min_h(0).overflow_x_scrollbar().p(12).gap(12).when(Boolean(board), (el) => el.track_scroll(board)).children(cols.map(column))).when(Boolean(more), (el) => el.child(more)).when(Boolean(d), (el) => el.child(this.dragBar(t))).when(Boolean(d?.at), (el) => el.child(div9().absolute().left(d.at.x + 14).top(d.at.y + 14).w(240).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(t.accent).opacity(0.92).text_size(12.5).text_color(t.foreground).child(div9().text_size(11).text_color(t.dim).child(d.row.key)).child(div9().truncate().child(d.row.summary))));
+    return v_flex8().id("jira-board-wrap").relative().flex_1().min_w(0).min_h(0).on_mouse_move((e, cx) => this.pointerMoved(e, cx)).on_mouse_up("left", (_e, cx) => this.released(cx)).child(div10().id(`jira-board-${tabId}`).flex().flex_row().flex_1().min_h(0).overflow_x_scrollbar().p(12).gap(12).when(Boolean(board), (el) => el.track_scroll(board)).children(cols.map(column))).when(Boolean(more), (el) => el.child(more)).when(Boolean(d), (el) => el.child(this.dragBar(t))).when(Boolean(d?.at), (el) => el.child(div10().absolute().left(d.at.x + 14).top(d.at.y + 14).w(240).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(t.accent).opacity(0.92).text_size(12.5).text_color(t.foreground).child(div10().text_size(11).text_color(t.dim).child(d.row.key)).child(div10().truncate().child(d.row.summary))));
   }
   // In the column dropped on, when several moves lead there: which one (Resolve or Close into Done, say).
   choiceBox(t) {
     const c = this.dropChoice;
     if (c.step) {
       const { tr, field: field2 } = c.step;
-      return v_flex8().id("jira-drop-choice").flex_none().p(10).gap(8).rounded(8).bg(t.selected).border_1().border_color(t.accent).child(div9().text_size(12.5).text_color(t.foreground).child(`${tr.name} ${c.row.key}: pick a ${field2.name}`)).child(h_flex9().gap(6).flex_wrap().children(field2.options.map((o) => this.button(t, `jira-drop-opt-${o.id ?? o.name}`, o.name, (cx) => this.moveCard(c.row, tr, cx, stepFields(field2.key, o)), { primary: true }))).child(this.button(t, "jira-drop-cancel", "Cancel", (cx) => {
+      return v_flex8().id("jira-drop-choice").flex_none().p(10).gap(8).rounded(8).bg(t.selected).border_1().border_color(t.accent).child(div10().text_size(12.5).text_color(t.foreground).child(`${tr.name} ${c.row.key}: pick a ${field2.name}`)).child(h_flex9().gap(6).flex_wrap().children(field2.options.map((o) => this.button(t, `jira-drop-opt-${o.id ?? o.name}`, o.name, (cx) => this.moveCard(c.row, tr, cx, stepFields(field2.key, o)), { primary: true }))).child(this.button(t, "jira-drop-cancel", "Cancel", (cx) => {
         this.dropChoice = null;
         cx.notify();
       })));
     }
-    return v_flex8().id("jira-drop-choice").flex_none().p(10).gap(8).rounded(8).bg(t.selected).border_1().border_color(t.accent).child(div9().text_size(12.5).text_color(t.foreground).child(`Move ${c.row.key} here by:`)).child(h_flex9().gap(6).flex_wrap().children(c.transitions.map((tr) => this.button(t, `jira-drop-${tr.id}`, tr.name, (cx) => this.moveCard(c.row, tr, cx), { primary: true }))).child(this.button(t, "jira-drop-cancel", "Cancel", (cx) => {
+    return v_flex8().id("jira-drop-choice").flex_none().p(10).gap(8).rounded(8).bg(t.selected).border_1().border_color(t.accent).child(div10().text_size(12.5).text_color(t.foreground).child(`Move ${c.row.key} here by:`)).child(h_flex9().gap(6).flex_wrap().children(c.transitions.map((tr) => this.button(t, `jira-drop-${tr.id}`, tr.name, (cx) => this.moveCard(c.row, tr, cx), { primary: true }))).child(this.button(t, "jira-drop-cancel", "Cancel", (cx) => {
       this.dropChoice = null;
       cx.notify();
     })));
   }
   // In a dimmed column a card was dropped on: why nothing happened.
   noteBox(t) {
-    return h_flex9().id("jira-drop-note").flex_none().p(10).gap(8).items_start().rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(WARN5).child(div9().flex_1().text_size(12).text_color(t.muted).child(this.dropNote.text)).child(div9().id("jira-drop-note-x").size(20).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.dim).hover((st) => st.bg(t.hover)).on_click((_e, cx) => {
+    return h_flex9().id("jira-drop-note").flex_none().p(10).gap(8).items_start().rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(WARN5).child(div10().flex_1().text_size(12).text_color(t.muted).child(this.dropNote.text)).child(div10().id("jira-drop-note-x").size(20).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().text_color(t.dim).hover((st) => st.bg(t.hover)).on_click((_e, cx) => {
       this.dropNote = null;
       cx.notify();
-    }).child(svg4("mods/workspace-chrome/x.svg").size(11)));
+    }).child(svg5("mods/workspace-chrome/x.svg").size(11)));
   }
   // At the bottom of the board while dragging: what's happening.
   dragBar(t) {
     const bar = h_flex9().absolute().bottom(12).left(12).h(38).px(14).gap(8).items_center().rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12.5);
     const d = this.drag;
     const text = d.transitions === "loading" ? `Moving ${d.row.key}: asking Jira where it can go\u2026` : d.transitions.problem ? `Can't move ${d.row.key}: ${d.transitions.problem.message}` : d.targets.size ? `Drop ${d.row.key} on a highlighted column (release elsewhere to cancel)` : `${d.row.key} has no moves from ${d.row.status}.`;
-    return bar.child(div9().text_color(d.transitions?.problem ? t.blocked : t.muted).child(text));
+    return bar.child(div10().text_color(d.transitions?.problem ? t.blocked : t.muted).child(text));
   }
   detailView(t) {
     const d = this.detail;
-    const close = div9().id("jira-detail-close").size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Close").on_click((_e, cx) => {
+    const close = div10().id("jira-detail-close").size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Close").on_click((_e, cx) => {
       this.selected = null;
       this.detail = null;
       cx.notify();
-    }).child(svg4("mods/workspace-chrome/x.svg").size(13));
+    }).child(svg5("mods/workspace-chrome/x.svg").size(13));
     const pane = v_flex8().id("jira-detail").w(DETAIL_W).flex_none().min_h(0).border_l(1).border_color(t.border).bg(t.background);
-    const top = h_flex9().h(44).px(16).gap(8).flex_none().items_center().border_b(1).border_color(t.border).child(div9().text_size(12.5).text_color(t.dim).child(this.selected)).child(div9().flex_1()).child(close);
+    const top = h_flex9().h(44).px(16).gap(8).flex_none().items_center().border_b(1).border_color(t.border).child(div10().text_size(12.5).text_color(t.dim).child(this.selected)).child(div10().flex_1()).child(close);
     if (!d) {
-      return pane.child(top).child(div9().p(16).text_size(12.5).text_color(this.detailProblem ? t.blocked : t.dim).child(this.detailProblem ? `${this.detailProblem.message} ${this.detailProblem.hint}` : "Loading\u2026"));
+      return pane.child(top).child(div10().p(16).text_size(12.5).text_color(this.detailProblem ? t.blocked : t.dim).child(this.detailProblem ? `${this.detailProblem.message} ${this.detailProblem.hint}` : "Loading\u2026"));
     }
     const finish = finishWork(d, this.options.actions);
-    const lines = (text) => (text ? text.split("\n") : []).map((l) => l.trim() ? div9().child(l) : div9().h(8));
-    const meta = (label3, value) => h_flex9().gap(8).child(div9().w(70).flex_none().text_color(t.dim).child(label3)).child(div9().flex_1().min_w(0).truncate().child(value ?? "\u2014"));
-    return pane.child(top).child(v_flex8().id("jira-detail-body").flex_1().min_h(0).overflow_y_scrollbar().p(16).gap(14).child(div9().text_size(16).font_semibold().child(d.summary)).child(h_flex9().gap(8).items_center().flex_wrap().child(this.statusMenu(t, d)).when(canAssignToMe(d, this.me), (el) => el.child(this.button(
+    const lines = (text) => (text ? text.split("\n") : []).map((l) => l.trim() ? div10().child(l) : div10().h(8));
+    const meta = (label3, value) => h_flex9().gap(8).child(div10().w(70).flex_none().text_color(t.dim).child(label3)).child(div10().flex_1().min_w(0).truncate().child(value ?? "\u2014"));
+    return pane.child(top).child(v_flex8().id("jira-detail-body").flex_1().min_h(0).overflow_y_scrollbar().p(16).gap(14).child(div10().text_size(16).font_semibold().child(d.summary)).child(h_flex9().gap(8).items_center().flex_wrap().child(this.statusMenu(t, d)).when(canAssignToMe(d, this.me), (el) => el.child(this.button(
       t,
       "jira-assign",
       this.actionBusy === "assign" ? "Assigning\u2026" : "Assign to me",
       (cx) => this.assignMe(cx),
       { enabled: !this.actionBusy }
-    ))).child(div9().flex_1()).child(h_flex9().gap(1).items_center().child(this.button(t, "jira-start", "Start work", (cx) => this.startWork(d, cx), { primary: true, tip: `Opens a Claude tab with:
-${startWork(d, startTemplate(this.options.actions, d, this.jira?.settings.startTask))?.args.task ?? ""}` }).rounded_r(0)).child(h_flex9().id("jira-start-in").h(28).w(22).flex_none().items_center().justify_center().rounded_r(7).bg(t.solid).text_color(t.solid_foreground).cursor_pointer().hover((s) => s.opacity(0.9)).tooltip("Start in another folder\u2026").on_click((_e, cx) => this.startWork(d, cx, true)).child(svg4("mods/workspace-chrome/chevron-down.svg").size(12)))).when(Boolean(finish), (el) => el.child(this.button(t, "jira-finish", "Finish", (cx) => this.finishWork(d, cx), { tip: `Opens a Claude tab named ${d.key} finish with:
-${finish.args.task}` }))).child(this.button(t, "jira-open", "Open in browser", () => this.openUrl(d.url)))).when(this.pendingStep?.key === d.key, (el) => el.child(this.stepBox(t))).when(Boolean(this.actionMsg) || this.actionBusy === "transition", (el) => el.child(this.actionLine(t))).child(v_flex8().gap(4).text_size(12.5).child(meta("Type", d.type)).child(meta("Priority", d.priority)).child(meta("Assignee", d.assignee ?? "Unassigned")).child(meta("Reporter", d.reporter)).child(meta("Updated", d.updatedMs ? `${ago(d.updatedMs, Date.now())} ago` : null))).child(changeView(this, t)).child(v_flex8().gap(4).text_size(12.8).text_color(t.foreground).child(div9().text_size(11.5).font_medium().text_color(t.muted).child("Description")).children(d.description ? lines(d.description) : [div9().text_color(t.dim).child("No description.")])).when(d.links.length > 0, (el) => el.child(v_flex8().gap(4).text_size(12.5).child(div9().text_size(11.5).font_medium().text_color(t.muted).child("Links")).children(d.links.map((l, i) => h_flex9().id(`jira-link-${i}`).gap(6).cursor_pointer().hover((s) => s.text_color(t.accent)).on_click(() => this.openUrl(l.url)).child(div9().text_color(t.dim).child(l.label)).child(div9().child(l.key)))))).child(v_flex8().gap(10).child(div9().text_size(11.5).font_medium().text_color(t.muted).child(d.commentTotal > d.comments.length ? `Comments \xB7 last ${d.comments.length} of ${d.commentTotal}` : `Comments \xB7 ${d.commentTotal}`)).children(d.comments.map((c) => v_flex8().gap(3).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(t.border).text_size(12.5).child(h_flex9().gap(6).child(div9().font_medium().child(c.author)).child(div9().text_color(t.dim).child(c.createdMs ? ago(c.createdMs, Date.now()) : ""))).children(lines(c.bodyText)))).child(v_flex8().gap(6).child(div9().rounded(8).border_1().border_color(t.border).bg(t.surface ?? t.chrome).px(10).py(8).child(Input2.new(this.commentInput).w_full().h(22).text_size(12.5).text_color(t.foreground))).child(h_flex9().gap(8).items_center().child(div9().flex_1().text_size(11).text_color(t.dim).child("Enter sends")).child(this.button(
+    ))).child(div10().flex_1()).child(h_flex9().gap(1).items_center().child(this.button(t, "jira-start", "Start work", (cx) => this.startWork(d, cx), { primary: true, tip: `Opens a Claude tab with:
+${startWork(d, startTemplate(this.options.actions, d, this.jira?.settings.startTask))?.args.task ?? ""}` }).rounded_r(0)).child(h_flex9().id("jira-start-in").h(28).w(22).flex_none().items_center().justify_center().rounded_r(7).bg(t.solid).text_color(t.solid_foreground).cursor_pointer().hover((s) => s.opacity(0.9)).tooltip("Start in another folder\u2026").on_click((_e, cx) => this.startWork(d, cx, true)).child(svg5("mods/workspace-chrome/chevron-down.svg").size(12)))).when(Boolean(finish), (el) => el.child(this.button(t, "jira-finish", "Finish", (cx) => this.finishWork(d, cx), { tip: `Opens a Claude tab named ${d.key} finish with:
+${finish.args.task}` }))).child(this.button(t, "jira-open", "Open in browser", () => this.openUrl(d.url)))).when(Boolean(this.terms.get(d.key)?.length), (el) => el.child(this.terminalLines(t, this.terms.get(d.key)))).when(this.pendingStep?.key === d.key, (el) => el.child(this.stepBox(t))).when(Boolean(this.actionMsg) || this.actionBusy === "transition", (el) => el.child(this.actionLine(t))).child(v_flex8().gap(4).text_size(12.5).child(meta("Type", d.type)).child(meta("Priority", d.priority)).child(meta("Assignee", d.assignee ?? "Unassigned")).child(meta("Reporter", d.reporter)).child(meta("Updated", d.updatedMs ? `${ago(d.updatedMs, Date.now())} ago` : null))).child(changeView(this, t)).child(v_flex8().gap(4).text_size(12.8).text_color(t.foreground).child(div10().text_size(11.5).font_medium().text_color(t.muted).child("Description")).children(d.description ? lines(d.description) : [div10().text_color(t.dim).child("No description.")])).when(d.links.length > 0, (el) => el.child(v_flex8().gap(4).text_size(12.5).child(div10().text_size(11.5).font_medium().text_color(t.muted).child("Links")).children(d.links.map((l, i) => h_flex9().id(`jira-link-${i}`).gap(6).cursor_pointer().hover((s) => s.text_color(t.accent)).on_click(() => this.openUrl(l.url)).child(div10().text_color(t.dim).child(l.label)).child(div10().child(l.key)))))).child(v_flex8().gap(10).child(div10().text_size(11.5).font_medium().text_color(t.muted).child(d.commentTotal > d.comments.length ? `Comments \xB7 last ${d.comments.length} of ${d.commentTotal}` : `Comments \xB7 ${d.commentTotal}`)).children(d.comments.map((c) => v_flex8().gap(3).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(t.border).text_size(12.5).child(h_flex9().gap(6).child(div10().font_medium().child(c.author)).child(div10().text_color(t.dim).child(c.createdMs ? ago(c.createdMs, Date.now()) : ""))).children(lines(c.bodyText)))).child(v_flex8().gap(6).child(div10().rounded(8).border_1().border_color(t.border).bg(t.surface ?? t.chrome).px(10).py(8).child(Input2.new(this.commentInput).w_full().h(22).text_size(12.5).text_color(t.foreground))).child(h_flex9().gap(8).items_center().child(div10().flex_1().text_size(11).text_color(t.dim).child("Enter sends")).child(this.button(
       t,
       "jira-comment-send",
       this.actionBusy === "comment" ? "Sending\u2026" : "Send",
@@ -4609,10 +4668,10 @@ ${finish.args.task}` }))).child(this.button(t, "jira-open", "Open in browser", (
   }
   // The status pill: a menu of the moves Jira allows from here (asked when it opens; workflows differ per issue).
   statusMenu(t, d) {
-    const pill = h_flex9().id("jira-status").h(24).px(8).gap(5).items_center().rounded(6).text_size(11.5).cursor_pointer().bg(d.category === "done" ? t.done : d.category === "indeterminate" ? t.accent : t.border).text_color(d.category === "new" ? t.foreground : t.accent_foreground ?? t.background).hover((st) => st.opacity(0.85)).tooltip("Change status").child(d.status ?? "").child(svg4("mods/workspace-chrome/chevron-down.svg").size(11));
+    const pill = h_flex9().id("jira-status").h(24).px(8).gap(5).items_center().rounded(6).text_size(11.5).cursor_pointer().bg(d.category === "done" ? t.done : d.category === "indeterminate" ? t.accent : t.border).text_color(d.category === "new" ? t.foreground : t.accent_foreground ?? t.background).hover((st) => st.opacity(0.85)).tooltip("Change status").child(d.status ?? "").child(svg5("mods/workspace-chrome/chevron-down.svg").size(11));
     const list3 = this.transitions;
     const said2 = list3 === "loading" || list3 === null ? { text: "Asking Jira\u2026", color: t.dim } : list3.problem ? { text: `${list3.problem.message} ${list3.problem.hint}`, color: t.blocked } : !list3.length ? { text: "No moves from this status.", color: t.dim } : null;
-    const rows = said2 ? [div9().p(8).text_color(said2.color).child(said2.text)] : list3.map((tr) => h_flex9().id(`jira-tr-${tr.id}`).h(30).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer().hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.doTransition(tr, cx)).child(div9().flex_1().min_w(0).truncate().child(tr.name)).when(Boolean(tr.to?.name) && tr.to.name !== tr.name, (el) => el.child(div9().flex_none().text_size(11).text_color(t.dim).child(`\u2192 ${tr.to.name}`))));
+    const rows = said2 ? [div10().p(8).text_color(said2.color).child(said2.text)] : list3.map((tr) => h_flex9().id(`jira-tr-${tr.id}`).h(30).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer().hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.doTransition(tr, cx)).child(div10().flex_1().min_w(0).truncate().child(tr.name)).when(Boolean(tr.to?.name) && tr.to.name !== tr.name, (el) => el.child(div10().flex_none().text_size(11).text_color(t.dim).child(`\u2192 ${tr.to.name}`))));
     const height = fitHeight({
       rows: said2 ? 0 : list3.length,
       rowH: 30,
@@ -4626,7 +4685,7 @@ ${finish.args.task}` }))).child(this.button(t, "jira-open", "Open in browser", (
   // A move from the status menu waiting for its one required value (a Resolution): Jira's choices as buttons.
   stepBox(t) {
     const { tr, field: field2, url } = this.pendingStep;
-    return v_flex8().id("jira-step").p(10).gap(8).rounded(8).bg(t.selected).border_1().border_color(t.accent).child(div9().text_size(12.5).child(`${tr.name}: pick a ${field2.name}`)).child(h_flex9().gap(6).flex_wrap().children(field2.options.map((o) => this.button(t, `jira-step-opt-${o.id ?? o.name}`, o.name, (cx) => this.doTransition(tr, cx, url, stepFields(field2.key, o)), { primary: true }))).child(this.button(t, "jira-step-cancel", "Cancel", (cx) => {
+    return v_flex8().id("jira-step").p(10).gap(8).rounded(8).bg(t.selected).border_1().border_color(t.accent).child(div10().text_size(12.5).child(`${tr.name}: pick a ${field2.name}`)).child(h_flex9().gap(6).flex_wrap().children(field2.options.map((o) => this.button(t, `jira-step-opt-${o.id ?? o.name}`, o.name, (cx) => this.doTransition(tr, cx, url, stepFields(field2.key, o)), { primary: true }))).child(this.button(t, "jira-step-cancel", "Cancel", (cx) => {
       this.pendingStep = null;
       cx.notify();
     })));
@@ -4635,23 +4694,24 @@ ${finish.args.task}` }))).child(this.button(t, "jira-open", "Open in browser", (
   // Jira wants more for).
   actionLine(t) {
     const m = this.actionMsg;
-    if (!m) return div9().text_size(12).text_color(t.dim).child("Moving\u2026");
-    return h_flex9().gap(8).items_center().text_size(12).child(div9().flex_1().text_color(m.ok ? t.done : t.blocked).child(m.message)).when(Boolean(m.link), (el) => el.child(this.button(t, "jira-action-link", "Open in browser", () => this.openUrl(m.link))));
+    if (!m) return div10().text_size(12).text_color(t.dim).child("Moving\u2026");
+    return h_flex9().gap(8).items_center().text_size(12).child(div10().flex_1().text_color(m.ok ? t.done : t.blocked).child(m.message)).when(Boolean(m.link), (el) => el.child(this.button(t, "jira-action-link", "Open in browser", () => this.openUrl(m.link))));
   }
   render() {
     const t = theme();
+    this.terms = ticketTerminals(agents());
     const state = checking() || !this.jira ? "setup" : pageState({ settings: this.jira.settings, token: this.jira.token, editing: this.settingsShown, connected: this.connected, problem: this.problem, checking: this.checkingNow });
     const root = v_flex8().id("dock-jira").relative().size_full().min_h(0).bg(t.background).text_color(t.foreground).on_mouse_up("left", (_e, cx) => this.dragEnded(cx));
     if (state === "setup") return root.child(settingsTab(this, t, { first: true }));
     if (state === "settings") return root.child(this.settingsHeader(t)).when(this.connected, (el) => el.child(tabBar(this, t))).child(settingsTab(this, t));
     if (state === "problem") return root.child(this.problemView(t));
     if (state === "checking") {
-      return root.child(v_flex8().size_full().items_center().justify_center().gap(6).child(div9().text_size(14).child("Connecting to Jira\u2026")).child(div9().text_size(12).text_color(t.dim).child(this.jira.settings.baseUrl)));
+      return root.child(v_flex8().size_full().items_center().justify_center().gap(6).child(div10().text_size(14).child("Connecting to Jira\u2026")).child(div10().text_size(12).text_color(t.dim).child(this.jira.settings.baseUrl)));
     }
     const s = this.shown();
     const message = (text) => v_flex8().flex_1().items_center().justify_center().text_color(t.dim).child(text);
-    const body = this.tab().kind === "today" ? v_flex8().flex_1().min_w(0).min_h(0).child(briefView(this, t)).when(this.options.board != null, (el) => el.child(sprintBoard(this, t))) : s.listProblem ? v_flex8().flex_1().p(24).gap(6).child(div9().text_size(13).text_color(t.blocked).child(s.listProblem.message)).child(div9().text_size(12).text_color(t.dim).child(s.listProblem.hint)) : !s.fetchedAt ? message("Loading\u2026") : !s.rows.length && !s.loading ? message(s.query ? `Nothing matches "${s.query}".` : "No issues in this filter.") : this.layout() === "board" ? this.boardView(t) : this.listView(t);
-    return root.child(this.header(t)).child(tabBar(this, t)).child(div9().flex().flex_row().flex_1().min_h(0).child(body).when(Boolean(this.selected), (el) => el.child(this.detailView(t)))).when(Boolean(this.picker), (el) => el.child(startPicker(this, t)));
+    const body = this.tab().kind === "today" ? v_flex8().flex_1().min_w(0).min_h(0).child(briefView(this, t)).when(this.options.board != null, (el) => el.child(sprintBoard(this, t))) : s.listProblem ? v_flex8().flex_1().p(24).gap(6).child(div10().text_size(13).text_color(t.blocked).child(s.listProblem.message)).child(div10().text_size(12).text_color(t.dim).child(s.listProblem.hint)) : !s.fetchedAt ? message("Loading\u2026") : !s.rows.length && !s.loading ? message(s.query ? `Nothing matches "${s.query}".` : "No issues in this filter.") : this.layout() === "board" ? this.boardView(t) : this.listView(t);
+    return root.child(this.header(t)).child(tabBar(this, t)).child(div10().flex().flex_row().flex_1().min_h(0).child(body).when(Boolean(this.selected), (el) => el.child(this.detailView(t)))).when(Boolean(this.picker), (el) => el.child(startPicker(this, t)));
   }
 };
 export {
