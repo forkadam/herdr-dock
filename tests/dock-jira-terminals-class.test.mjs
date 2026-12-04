@@ -7,6 +7,7 @@ import { resetHost, handlers, texts, clearTexts } from "./fixtures/host-stubs.mj
 const herdr = await import("herdr");
 const { default: Jira } = await import("../src/mods/dock-jira/main.js");
 const { issueDetail } = await import("../src/shared/jira/model.js");
+const { PAGE_KEY } = await import("../src/shared/panel.js");
 
 const t = herdr.theme();
 const settingsPath = "C:/home/app/herdr-dock/jira-work.json";
@@ -66,25 +67,26 @@ test("the page reads the agents when it draws: a terminal opened later shows on 
   assert.ok(handlers()["jira-row-term-K-1:on_click"]);
 });
 
-test("a marker click shows the most urgent terminal and doesn't select the card or arm a drag", async () => {
+// The stub calls only the marker's own handlers, never the card's or row's under it, so what these prove is that the
+// marker stops its press and click from going on (the card's press arms a drag, its click and the row's select).
+test("a card's marker: shows the most urgent terminal; its press and click stop at the marker", async () => {
   const { p, cx } = await page();
   p.card(t, row("K-1"));
   handlers()["jira-card-term-K-1:on_mouse_down:left"]({ position: { x: 0, y: 0 } }, cx);
-  assert.equal(cx.stopped, 1);
+  assert.equal(cx.stopped, 1, "the press stops at the marker");
   handlers()["jira-card-term-K-1:on_click"]({}, cx);
-  assert.equal(cx.stopped, 2);
+  assert.equal(cx.stopped, 2, "the click stops at the marker");
   assert.deepEqual(herdr.data.runs.at(-1), ["pane.focus", { pane: "p9" }]);
-  assert.equal(p.selected, null);
-  assert.equal(p.press, null);
 });
 
-test("a row's marker click doesn't select the row", async () => {
+test("a row's marker: shows the terminal and the page; its click stops at the marker", async () => {
   const { p, cx } = await page();
+  herdr.data.shared.set(PAGE_KEY, "dock-jira");
   p.row(t, row("K-1"), 0, 80);
   handlers()["jira-row-term-K-1:on_click"]({}, cx);
   assert.equal(cx.stopped, 1);
   assert.deepEqual(herdr.data.runs.at(-1), ["pane.focus", { pane: "p9" }]);
-  assert.equal(p.selected, null);
+  assert.equal(herdr.data.shared.get(PAGE_KEY), null, "back to the terminal");
 });
 
 test("detail pane: a Terminals section lists each terminal, most urgent first; a line click shows it", async () => {
@@ -111,11 +113,14 @@ test("detail pane: no Terminals section for a ticket without one", async () => {
   assert.equal(texts().includes("Terminals"), false);
 });
 
-test("a pane that closed: showing it fails in words in the detail pane, not a throw", async () => {
+test("a pane that closed: the page stays, opens that ticket and says so under it, not a throw", async () => {
   const { p, cx } = await page();
+  herdr.data.shared.set(PAGE_KEY, "dock-jira");
   p.row(t, row("K-1"), 0, 80);
   herdr.data.runs = { push() { throw new Error("no pane p9"); } };
   handlers()["jira-row-term-K-1:on_click"]({}, cx);
+  assert.equal(herdr.data.shared.get(PAGE_KEY), "dock-jira", "the page isn't hidden for a terminal that can't be shown");
+  assert.equal(p.selected, "K-1");
   assert.equal(p.actionMsg.ok, false);
-  assert.match(p.actionMsg.message, /Couldn't show the terminal: no pane p9/);
+  assert.match(p.actionMsg.message, /Couldn't show K-1's terminal: no pane p9/);
 });

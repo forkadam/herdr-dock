@@ -1799,7 +1799,7 @@ export default class Jira extends View {
     return div().id(`${idPrefix}-${key}`).size(18).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
       .hover((s) => s.bg(t.raised ?? t.hover)).tooltip(terminalsTip(terms))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); this.focusTerminal(terms[0].pane, cx); })
+      .on_click((_e, cx) => { cx.stop_propagation(); this.focusTerminal(key, terms[0].pane, cx); })
       .child(agentStatus(t, terms[0], true));
   }
 
@@ -1810,22 +1810,25 @@ export default class Jira extends View {
       .child(div().text_size(11.5).text_color(t.dim).child("Terminals"))
       .children(terms.map((x) => h_flex().id(`jira-detail-term-${x.pane}`).h(26).px(6).gap(8).items_center().rounded(6).cursor_pointer()
         .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => this.focusTerminal(x.pane, cx))
+        .on_click((_e, cx) => this.focusTerminal(this.selected, x.pane, cx))
         .child(h_flex().w(16).flex_none().items_center().justify_center().child(agentStatus(t, x, true)))
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).child(x.name))
         .child(div().flex_none().max_w(120).truncate().text_size(11.5).text_color(t.dim).child(x.space ?? ""))
         .child(div().flex_none().text_size(11.5).text_color(x.status === "blocked" ? t.blocked : t.dim).child(statusWord(x.status)))));
   }
 
-  // Shows a ticket's terminal, as the Spaces and Agents panels do; a pane gone since the draw is said in the detail pane.
-  focusTerminal(pane, cx) {
+  // Shows ticket `key`'s terminal, as the Spaces and Agents panels do: the pane first, the terminal view only once
+  // that worked. A pane gone since the draw keeps the page, opens the ticket (a marker click doesn't) and says so there.
+  focusTerminal(key, pane, cx) {
     try {
-      showTerminal();
       run("pane.focus", { pane });
     } catch (e) {
-      this.actionMsg = { ok: false, message: `Couldn't show the terminal: ${e?.message ?? e}` };
+      if (key && key !== this.selected) this.select(key, cx);
+      this.actionMsg = { ok: false, message: `Couldn't show ${key}'s terminal: ${e?.message ?? e}` };
       cx.notify();
+      return;
     }
+    showTerminal();
   }
 
   // `id`: the button's (the list's own, or the attention box's).
