@@ -62,19 +62,23 @@ export function suggestFolder(issue, { remembered, projects, home } = {}) {
   return found ? normPath(found, home) : null;
 }
 
-// The space on this computer (machine == null) already working in `folder`: its own folder is it, or one of its
-// terminals (a pane, joined to the space through its tabs) is in it or below. The shown space wins; else the first in
-// order; none: null.
+// The space on this computer (machine == null) for `folder`: the one named after it (its last part, ignoring case),
+// so a picked repo opens in that repo's space even when another space shown works in the same folder; else one
+// already working in it (its own folder is it, or one of its terminals, a pane joined to the space through its tabs,
+// is in it or below). Among several, the shown space wins; else the first in order; none: null.
 export function spaceFor(folder, { spaces, panes, shownSpace, home } = {}) {
   const target = normPath(folder, home);
   if (!target) return null;
-  const matches = (Array.isArray(spaces) ? spaces : []).filter((space) => {
-    if (space.machine != null) return false;
+  const local = (Array.isArray(spaces) ? spaces : []).filter((space) => space.machine == null);
+  const pick = (list) => list.find((space) => space.id === shownSpace) ?? list[0] ?? null;
+  const name = leaf(target).toLowerCase();
+  const named = pick(local.filter((space) => String(space.name ?? "").toLowerCase() === name));
+  if (named) return named;
+  return pick(local.filter((space) => {
     if (normPath(space.folder, home) === target) return true;
     const tabs = new Set((space.tabs ?? []).map((t) => t.id));
     return (Array.isArray(panes) ? panes : []).some((p) => tabs.has(p.tab) && inside(normPath(p.cwd, home), target));
-  });
-  return matches.find((space) => space.id === shownSpace) ?? matches[0] ?? null;
+  }));
 }
 
 // A folder as the picker shows it: home as `~`, a folder below it as `~/…`, any other as it is (home unknown: as is).

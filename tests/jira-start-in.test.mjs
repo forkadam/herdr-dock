@@ -39,6 +39,27 @@ test("spaceFor: a live terminal in the repo counts; the shown space wins; other 
   assert.equal(spaceFor("/home/u/code/app", { spaces, panes, shownSpace: "s4", home }).id, "s1");
   assert.equal(spaceFor("/home/u/code/none", { spaces, panes, shownSpace: null, home }), null);
 });
+test("spaceFor: the space named after the repo wins over the shown one working in the same folder", () => {
+  // The user's case: account-center-mf (folder home, a terminal in the repo), AMP and organization (folder the repo);
+  // AMP shown. The picked repo opens in account-center-mf.
+  const repo = "/home/u/code/account-center-mf";
+  const ss = [
+    { id: "acc", name: "account-center-mf", folder: "/home/u", machine: null, tabs: [{ id: "a1" }] },
+    { id: "amp", name: "AMP", folder: repo, machine: null, tabs: [{ id: "m1" }] },
+    { id: "org", name: "organization", folder: repo, machine: null, tabs: [{ id: "o1" }] },
+  ];
+  const ps = [{ tab: "a1", cwd: repo }, { tab: "m1", cwd: repo }, { tab: "o1", cwd: repo }];
+  assert.equal(spaceFor(repo, { spaces: ss, panes: ps, shownSpace: "amp", home }).id, "acc");
+  // Named after the repo with no terminal in it yet: still the repo's space.
+  assert.equal(spaceFor(repo, { spaces: ss, panes: ps.slice(1), shownSpace: "amp", home }).id, "acc");
+  // No space named after it: the shown one working there, else the first.
+  const unnamed = ss.slice(1);
+  assert.equal(spaceFor(repo, { spaces: unnamed, panes: ps, shownSpace: "org", home }).id, "org");
+  assert.equal(spaceFor(repo, { spaces: unnamed, panes: ps, shownSpace: null, home }).id, "amp");
+  // A same-named space on another machine is never the answer.
+  const far = [{ ...ss[0], machine: "box" }, ...unnamed];
+  assert.equal(spaceFor(repo, { spaces: far, panes: ps, shownSpace: "amp", home }).id, "amp");
+});
 test("pickerRows: distinct folders, home left out, mapped first", () => {
   const rows = pickerRows({ spaces, panes, home, mapped: "/home/u/code/zed" });
   // Mapped first (added though no space is in it); the rest by label: app, code, src, tools. s4 is another machine.

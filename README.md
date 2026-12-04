@@ -427,7 +427,8 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
 
   A remembered or mapped folder that isn't a folder on this PC (any more) opens the picker instead: nothing is
   guessed. The tab opens in the space on this computer already working in that folder (the space's own folder is
-  it, or one of its terminals is in it or below it; the shown space first, else the first in the sidebar), and it
+  it, or one of its terminals is in it or below it; a space named after the folder first, then the shown space,
+  else the first in the sidebar), and it
   is always started in the folder itself, so it lands in the repo even when the space's own folder is your home. With
   no such space, a new space is made on the folder, named after it. Then the terminal shows, as before. To learn your
   home folder and which folders exist, each Start, Finish or picker runs `node` once; if that fails, every folder

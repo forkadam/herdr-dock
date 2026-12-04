@@ -1139,13 +1139,16 @@ function suggestFolder(issue, { remembered, projects, home } = {}) {
 function spaceFor(folder, { spaces: spaces2, panes: panes2, shownSpace, home } = {}) {
   const target = normPath(folder, home);
   if (!target) return null;
-  const matches2 = (Array.isArray(spaces2) ? spaces2 : []).filter((space) => {
-    if (space.machine != null) return false;
+  const local = (Array.isArray(spaces2) ? spaces2 : []).filter((space) => space.machine == null);
+  const pick = (list3) => list3.find((space) => space.id === shownSpace) ?? list3[0] ?? null;
+  const name = leaf(target).toLowerCase();
+  const named = pick(local.filter((space) => String(space.name ?? "").toLowerCase() === name));
+  if (named) return named;
+  return pick(local.filter((space) => {
     if (normPath(space.folder, home) === target) return true;
     const tabs = new Set((space.tabs ?? []).map((t) => t.id));
     return (Array.isArray(panes2) ? panes2 : []).some((p) => tabs.has(p.tab) && inside(normPath(p.cwd, home), target));
-  });
-  return matches2.find((space) => space.id === shownSpace) ?? matches2[0] ?? null;
+  }));
 }
 function tildePath(folder, home) {
   const h = normPath(home);

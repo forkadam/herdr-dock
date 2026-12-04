@@ -39,8 +39,10 @@ doesn't, and, when the user says so, remembering the answer for that ticket.
   `~/Dev/Workspace` — while its terminals are in the repo; `SpaceInfo.name` follows the first terminal's repo).
   - A space on this computer **matches** a folder when its `folder` is that folder, or one of its terminals' live
     folder (Herdr's `panes()` `cwd`, joined to the space through its tabs) is that folder or inside it. Paths are
-    compared after expanding `~` and dropping a trailing `/`. Several matches: the shown space first, else the first
-    in the sidebar. A worktree elsewhere (e.g. under `~/.herdr/worktrees/`) is a different folder and doesn't match.
+    compared after expanding `~` and dropping a trailing `/`. A space **named after the folder** (its last part, ignoring
+    case) wins over every other match, so a picked repo opens in that repo's space even when another space shown works
+    in the same folder (2026-12-04: Finish picked `account-center-mf` and opened in the shown AMP space). Several
+    matches otherwise: the shown space first, else the first in the sidebar. A worktree elsewhere (e.g. under `~/.herdr/worktrees/`) is a different folder and doesn't match.
   - **Opening there:** a new tab in the matching space, always given the folder explicitly (`tab.new { space, folder,
     … }`), so it starts in the repo even when the space's own folder is home. With no match, a new space is made on that
     folder (named after its last part) with the tab in it. Then the terminal comes to the front, as today.
