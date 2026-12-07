@@ -7,7 +7,7 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, Popover, ScrollHandle } from "gpui-base";
 import { agents, appHome, checking, exec, focused, nextCommand, panes, pickFolder, props, readTextFile, run, setShared, shared, spaces, theme, window, writeTextFile } from "herdr";
 import { pageShown, showTerminal } from "../_page.js";
-import { agentStatus } from "../_agent.js";
+import { agentIcon, agentStatus } from "../_agent.js";
 import { fitHeight, textHeight } from "../../shared/fit-height.js";
 import { createClient } from "../../shared/jira/client.js";
 import {
@@ -24,7 +24,7 @@ import { jiraOptions, normalizeBaseUrl, parseSettings, settingsReload, siteName 
 import { applyBlockJson, blockJson, canSave, draftProblems, draftReload, editField, fieldText, getAt, openDraft, setAt, toSettings } from "../../shared/jira/settings-draft.js";
 import { attentionLine, chipOf, chipWidth, colorOf, severityFields, severityRow, tint } from "../../shared/jira/severity.js";
 import { folderProbe, normPath, openCommand, parseFolderProbe, pickerChoices, pickerKey, pickerReason, probePaths, remember, spaceFor, startPlace } from "../../shared/jira/start-in.js";
-import { statusWord, terminalsTip, ticketTerminals } from "../../shared/jira/terminals.js";
+import { markerTone, statusWord, terminalsTip, ticketTerminals } from "../../shared/jira/terminals.js";
 import { closedNeeded, columnDrop, laneCells, pickSprint, shownSprint, sprintCacheDue, sprintColumns, sprintJql, sprintMineJql, sprintRows } from "../../shared/jira/sprint.js";
 import { clearToken, loadJira, saveRawSettings, saveSettings, saveToken, syncCurlConfig } from "../../shared/jira/store.js";
 import {
@@ -1783,7 +1783,7 @@ export default class Jira extends View {
       .child(div().w(110).flex_none().truncate().text_size(11.5).text_color(r.assignee ? t.muted : t.dim).child(r.assignee ?? "Unassigned"))
       .child(div().w(34).flex_none().text_size(11.5).text_color(t.dim).child(ago(r.updatedMs, Date.now())))
       // A fixed slot, so the columns line up whether or not the ticket has a terminal.
-      .child(h_flex().w(18).flex_none().items_center().justify_center().children([this.termMarker(t, r.key, "jira-row-term")].filter(Boolean)))
+      .child(h_flex().w(36).flex_none().items_center().justify_center().children([this.termMarker(t, r.key, "jira-row-term")].filter(Boolean)))
       .child(div().id(`jira-start-${r.key}`).size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
         .hover((st) => st.bg(t.raised ?? t.hover).text_color(t.foreground)).tooltip(`Start work on ${r.key}: a Claude tab with\n${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.startTask))}`)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -1791,16 +1791,21 @@ export default class Jira extends View {
         .child(svg("mods/dock-jira/play.svg").size(11)));
   }
 
-  // A ticket's terminals on its row or card (`idPrefix`): the most urgent one's status; a click shows that terminal,
-  // and neither the click nor the press under it reaches the row or card (no select, no drag). Null: no terminal.
+  // A ticket's terminals on its row or card (`idPrefix`): a chip tinted in the most urgent one's colour (markerTone)
+  // with its program's icon and, unless it is idle, its status; a click shows that terminal, and neither the click nor
+  // the press under it reaches the row or card (no select, no drag). Null: no terminal.
   termMarker(t, key, idPrefix) {
     const terms = this.terms.get(key);
     if (!terms?.length) return null;
-    return div().id(`${idPrefix}-${key}`).size(18).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer()
-      .hover((s) => s.bg(t.raised ?? t.hover)).tooltip(terminalsTip(terms))
+    const top = terms[0];
+    const color = t[markerTone(top.status)] ?? t.accent;
+    const pic = agentIcon(top.program, 11, color); // null for a program without one: then idle keeps its glyph
+    return h_flex().id(`${idPrefix}-${key}`).h(18).px(4).gap(3).flex_none().items_center().rounded(5).cursor_pointer()
+      .bg(color + "26").border_1().border_color(color + "55").text_color(color)
+      .hover((s) => s.bg(color + "40")).tooltip(terminalsTip(terms))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stop_propagation(); this.focusTerminal(key, terms[0].pane, cx); })
-      .child(agentStatus(t, terms[0], true));
+      .on_click((_e, cx) => { cx.stop_propagation(); this.focusTerminal(key, top.pane, cx); })
+      .children([pic, top.status === "idle" && pic ? null : agentStatus(t, top, true)].filter(Boolean));
   }
 
   // The detail pane's Terminals: one line per terminal (status, tab, space, status word), most urgent first; a click

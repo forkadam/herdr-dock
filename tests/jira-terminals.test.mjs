@@ -2,14 +2,15 @@
 // named after (Start work names the tab KEY, Finish "KEY finish").
 import test from "node:test";
 import assert from "node:assert/strict";
-import { statusWord, terminalsTip, ticketTerminals } from "../src/shared/jira/terminals.js";
+import { markerTone, statusWord, terminalsTip, ticketTerminals } from "../src/shared/jira/terminals.js";
 
-const a = (tab_name, status, pane = tab_name, space_name = "herdr-dock") => ({ tab_name, status, pane, space_name });
+const CLAUDE = { key: "claude", name: "Claude Code", icon: "icons/claude.svg", tint: true };
+const a = (tab_name, status, pane = tab_name, space_name = "herdr-dock") => ({ tab_name, status, pane, space_name, program: CLAUDE });
 
 test("ticketTerminals: Start's and Finish's tabs, most urgent first", () => {
   const m = ticketTerminals([a("TEM61510-123", "idle", "p1"), a("TEM61510-123 finish", "blocked", "p2")]);
   assert.deepEqual(m.get("TEM61510-123").map((x) => x.pane), ["p2", "p1"]);
-  assert.deepEqual(m.get("TEM61510-123")[0], { pane: "p2", name: "TEM61510-123 finish", space: "herdr-dock", status: "blocked" });
+  assert.deepEqual(m.get("TEM61510-123")[0], { pane: "p2", name: "TEM61510-123 finish", space: "herdr-dock", status: "blocked", program: CLAUDE });
 });
 
 test("ticketTerminals: no prefix collision, no lowercase, no bare number", () => {
@@ -36,4 +37,12 @@ test("statusWord / terminalsTip", () => {
   assert.equal(statusWord("working"), "Working");
   assert.equal(statusWord("idle"), "Idle");
   assert.equal(terminalsTip(ticketTerminals([a("K-1", "done")]).get("K-1")), "K-1 · herdr-dock · Done");
+});
+
+test("markerTone: each status its own theme colour; idle (and anything else) the accent, never the dim idle grey", () => {
+  assert.equal(markerTone("blocked"), "blocked");
+  assert.equal(markerTone("working"), "working");
+  assert.equal(markerTone("done"), "done");
+  assert.equal(markerTone("idle"), "accent");
+  assert.equal(markerTone(undefined), "accent");
 });

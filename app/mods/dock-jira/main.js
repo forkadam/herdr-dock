@@ -17,6 +17,10 @@ var pageShown = (myMod) => shared(PAGE_KEY) === myMod;
 
 // src/mods/_agent.js
 import { div, image, svg } from "gpui-kit";
+function agentIcon(p, size, color) {
+  if (!p?.icon) return null;
+  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
+}
 function agentStatus(t, a, compact = false) {
   const color = t[a.status] ?? t.dim;
   if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
@@ -1828,13 +1832,14 @@ function ticketTerminals(list3) {
     const key = KEY.exec(typeof a?.tab_name === "string" ? a.tab_name : "")?.[1];
     if (!key) continue;
     if (!byKey.has(key)) byKey.set(key, []);
-    byKey.get(key).push({ pane: a.pane, name: a.tab_name, space: a.space_name, status: a.status });
+    byKey.get(key).push({ pane: a.pane, name: a.tab_name, space: a.space_name, status: a.status, program: a.program ?? null });
   }
   for (const terms of byKey.values()) {
     terms.sort((x, y) => (URGENCY[y.status] ?? 0) - (URGENCY[x.status] ?? 0) || x.name.localeCompare(y.name));
   }
   return byKey;
 }
+var markerTone = (status) => status === "blocked" || status === "working" || status === "done" ? status : "accent";
 var statusWord = (status) => WORDS[status] ?? status;
 var terminalsTip = (terms) => terms.map((x) => `${x.name} \xB7 ${x.space} \xB7 ${statusWord(x.status)}`).join("\n");
 
@@ -4483,21 +4488,25 @@ ${s.caFile}`;
     const on = this.selected === r.key;
     const hot = r.priority === "Highest" || r.priority === "High";
     const chip = chips && this.chip(t, r, chips.severity);
-    return h_flex9().id(`jira-row-${r.key}`).h(34).px(16).gap(10).flex_none().items_center().cursor_pointer().bg(on ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.select(r.key, cx)).child(this.typeMark(t, r)).when(Boolean(chips), (el) => el.child(h_flex9().w(chips.width).flex_none().overflow_hidden().items_center().children(chip ? [chip] : []))).child(div10().w(keyW).flex_none().truncate().text_size(12).text_color(t.dim).child(r.key)).child(div10().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(r.summary)).child(div10().w(70).flex_none().truncate().text_size(11.5).text_color(hot ? WARN5 : t.dim).child(r.priority ?? "")).child(div10().w(110).flex_none().truncate().text_size(11.5).text_color(r.assignee ? t.muted : t.dim).child(r.assignee ?? "Unassigned")).child(div10().w(34).flex_none().text_size(11.5).text_color(t.dim).child(ago(r.updatedMs, Date.now()))).child(h_flex9().w(18).flex_none().items_center().justify_center().children([this.termMarker(t, r.key, "jira-row-term")].filter(Boolean))).child(div10().id(`jira-start-${r.key}`).size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover((st) => st.bg(t.raised ?? t.hover).text_color(t.foreground)).tooltip(`Start work on ${r.key}: a Claude tab with
+    return h_flex9().id(`jira-row-${r.key}`).h(34).px(16).gap(10).flex_none().items_center().cursor_pointer().bg(on ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.select(r.key, cx)).child(this.typeMark(t, r)).when(Boolean(chips), (el) => el.child(h_flex9().w(chips.width).flex_none().overflow_hidden().items_center().children(chip ? [chip] : []))).child(div10().w(keyW).flex_none().truncate().text_size(12).text_color(t.dim).child(r.key)).child(div10().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(r.summary)).child(div10().w(70).flex_none().truncate().text_size(11.5).text_color(hot ? WARN5 : t.dim).child(r.priority ?? "")).child(div10().w(110).flex_none().truncate().text_size(11.5).text_color(r.assignee ? t.muted : t.dim).child(r.assignee ?? "Unassigned")).child(div10().w(34).flex_none().text_size(11.5).text_color(t.dim).child(ago(r.updatedMs, Date.now()))).child(h_flex9().w(36).flex_none().items_center().justify_center().children([this.termMarker(t, r.key, "jira-row-term")].filter(Boolean))).child(div10().id(`jira-start-${r.key}`).size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover((st) => st.bg(t.raised ?? t.hover).text_color(t.foreground)).tooltip(`Start work on ${r.key}: a Claude tab with
 ${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.startTask))}`).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => {
       cx.stop_propagation();
       this.startWork(r, cx);
     }).child(svg5("mods/dock-jira/play.svg").size(11)));
   }
-  // A ticket's terminals on its row or card (`idPrefix`): the most urgent one's status; a click shows that terminal,
-  // and neither the click nor the press under it reaches the row or card (no select, no drag). Null: no terminal.
+  // A ticket's terminals on its row or card (`idPrefix`): a chip tinted in the most urgent one's colour (markerTone)
+  // with its program's icon and, unless it is idle, its status; a click shows that terminal, and neither the click nor
+  // the press under it reaches the row or card (no select, no drag). Null: no terminal.
   termMarker(t, key, idPrefix) {
     const terms = this.terms.get(key);
     if (!terms?.length) return null;
-    return div10().id(`${idPrefix}-${key}`).size(18).flex_none().flex().items_center().justify_center().rounded(5).cursor_pointer().hover((s) => s.bg(t.raised ?? t.hover)).tooltip(terminalsTip(terms)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => {
+    const top = terms[0];
+    const color = t[markerTone(top.status)] ?? t.accent;
+    const pic = agentIcon(top.program, 11, color);
+    return h_flex9().id(`${idPrefix}-${key}`).h(18).px(4).gap(3).flex_none().items_center().rounded(5).cursor_pointer().bg(color + "26").border_1().border_color(color + "55").text_color(color).hover((s) => s.bg(color + "40")).tooltip(terminalsTip(terms)).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => {
       cx.stop_propagation();
-      this.focusTerminal(key, terms[0].pane, cx);
-    }).child(agentStatus(t, terms[0], true));
+      this.focusTerminal(key, top.pane, cx);
+    }).children([pic, top.status === "idle" && pic ? null : agentStatus(t, top, true)].filter(Boolean));
   }
   // The detail pane's Terminals: one line per terminal (status, tab, space, status word), most urgent first; a click
   // shows it.

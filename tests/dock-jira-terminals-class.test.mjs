@@ -2,7 +2,7 @@
 // marker on its list row and board card and as lines in the detail pane; a click shows that terminal.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resetHost, handlers, texts, clearTexts } from "./fixtures/host-stubs.mjs";
+import { resetHost, handlers, texts, clearTexts, bgs } from "./fixtures/host-stubs.mjs";
 
 const herdr = await import("herdr");
 const { default: Jira } = await import("../src/mods/dock-jira/main.js");
@@ -123,4 +123,13 @@ test("a pane that closed: the page stays, opens that ticket and says so under it
   assert.equal(p.selected, "K-1");
   assert.equal(p.actionMsg.ok, false);
   assert.match(p.actionMsg.message, /Couldn't show K-1's terminal: no pane p9/);
+});
+
+// The theme stub names each token after itself, so a chip's tint reads "<token>26".
+test("the marker is a chip tinted by its status: idle in the accent, blocked in red", async () => {
+  const { p } = await page([{ tab_name: "K-1", status: "idle", pane: "p1", space_name: "s" }, { tab_name: "K-2 finish", status: "blocked", pane: "p2", space_name: "s" }]);
+  p.row(t, row("K-1"), 0, 80);
+  p.card(t, row("K-2"));
+  assert.equal(bgs()["jira-row-term-K-1"], "accent26");
+  assert.equal(bgs()["jira-card-term-K-2"], "blocked26");
 });

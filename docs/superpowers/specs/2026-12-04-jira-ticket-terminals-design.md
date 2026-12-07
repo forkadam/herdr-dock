@@ -51,7 +51,10 @@ rejected for crowding the board; option 3 (detail only) for hiding "needs you" u
 - Matching is by `tab_name` only (approach A), against Herdr's `agents()` — panes running an agent, so a tab whose
   Claude exited shows nothing.
 - The marker shows the most urgent status among the ticket's terminals (blocked > done > working > idle, the order
-  `src/shared/agent-rows.js:57` uses), drawn with the shared `agentStatus(t, a, true)` from `src/mods/_agent.js`.
+  `src/shared/agent-rows.js:57` uses).
+- 2026-12-07 revision (user picked "A" after the bare idle ring proved near-invisible): the marker is a chip with the
+  agent's program icon plus its status glyph (`agentStatus(t, a, true)`; none when idle), tinted in a theme colour by
+  status (`markerTone`): blocked, working and done their own token, idle the `accent` — never the theme's idle grey.
 
 ## My calls (correct any)
 
