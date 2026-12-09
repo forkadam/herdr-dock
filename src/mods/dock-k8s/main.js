@@ -739,15 +739,21 @@ export default class K8s extends View {
     this.loaded[kind] = true;
   }
 
-  // While hidden: the pods list only, for the Pages badge (the rows aren't touched).
+  // While hidden: the pods list only, for the Pages badge (the rows aren't touched). A failed check clears the badge
+  // rather than keep an old count.
   async badgeCheck(_cx) {
     const c = this.cluster();
     if (!c) return;
     const ns = this.namespace;
+    const target = this.target;
     const token = this.takeBusy();
     try {
       const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, podsCall(ns));
-      if (!r.ok || this.clusterId !== c.id || this.namespace !== ns) return;
+      if (this.clusterId !== c.id || this.target !== target || this.namespace !== ns) return;
+      if (!r.ok) {
+        setShared(BADGE_KEY, null);
+        return;
+      }
       setShared(BADGE_KEY, podBadge(parsePods(r.stdout)));
     } finally {
       this.releaseBusy(token);

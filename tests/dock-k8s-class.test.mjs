@@ -1110,3 +1110,20 @@ test("Edit that only renames, Save: the namespace shown stays", async () => {
   assert.equal(p.cluster().name, "dev-renamed");
   assert.equal(p.namespace, "other");
 });
+
+// F6: a failed hidden check doesn't keep the old count.
+test("a hidden check that fails clears the badge", async () => {
+  let fail = false;
+  const { p, advance } = await k8sPage((verb) => (verb === "pods" ? (fail ? UNAUTH : ok(pods(POD("api-1", CRASH)))) : null));
+  show();
+  p.tick(cx);
+  await cx.last;
+  assert.deepEqual(herdr.data.shared.get(BADGE), { count: 1, tone: "bad" });
+  hide();
+  fail = true;
+  advance(60000);
+  const from = mark();
+  p.tick(cx);
+  await drain(from);
+  assert.equal(herdr.data.shared.get(BADGE), null);
+});

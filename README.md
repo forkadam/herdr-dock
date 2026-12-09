@@ -582,7 +582,8 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
   refresh fails, the last rows stay, marked `stale · Ns ago`, with the error in one line under the header.
 - **The Pages badge**: the number of pods in the namespace that are not healthy, red if one is Failed or crash
   looping, amber otherwise; none when there are none. While the page is hidden it is kept current by one pods-only
-  call every 60 seconds, unless `checkHidden` is off (then the badge is cleared when you leave the page).
+  call every 60 seconds (a check that fails clears it), unless `checkHidden` is off (then the badge is cleared when
+  you leave the page).
 - **Add cluster** (Settings → Clusters → **Add cluster…**), in three steps:
   1. **Pick a context**: from **your kubeconfig** (the contexts `kubectl` reads by default: `~/.kube/config`, or the
      files `$KUBECONFIG` names), or **Choose file…** for another kubeconfig, or type its path and **Use**. On macOS the
