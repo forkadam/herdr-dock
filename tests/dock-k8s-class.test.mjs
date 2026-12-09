@@ -17,12 +17,12 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // exec answers: kubectl get-contexts (default kubeconfig: "dev\nstage\n"; with --kubeconfig: "ctx-a\n"), namespaces,
 // and node (the folder Save makes); every call is kept in `calls`.
-function kubeFake(calls, { namespaces = "default team-a", nsCode = 0, nsStderr = "" } = {}) {
+function kubeFake(calls, { namespaces = "default team-a", nsCode = 0, nsStderr = "", fileContexts = "ctx-a\r\n\r\n" } = {}) {
   return async (cmd, args, opts) => {
     calls.push({ cmd, args, opts });
     if (cmd === "node") return { code: 0, stdout: "", stderr: "" };
     if (same(args, CONTEXTS)) return { code: 0, stdout: "dev\nstage\n", stderr: "" };
-    if (same(args.slice(0, 4), CONTEXTS)) return { code: 0, stdout: "ctx-a\r\n\r\n", stderr: "" };
+    if (same(args.slice(0, 4), CONTEXTS)) return { code: 0, stdout: fileContexts, stderr: "" };
     if (args.includes("namespaces")) return { code: nsCode, stdout: nsCode === 0 ? namespaces : "", stderr: nsStderr };
     return { code: 1, stdout: "", stderr: "unexpected" };
   };
@@ -88,14 +88,88 @@ test("Add with no kubectl still offers Choose file (an empty list)", async () =>
 });
 
 test("Choose file runs get-contexts for that file", async () => {
-  const { p, calls } = await page();
+  const { p, calls } = await page({}, { fileContexts: "ctx-a\nctx-b\n" });
   await p.startAdd(cx);
   herdr.data.pickFiles = ["/k/a.yaml"];
   await p.chooseKubeconfig(cx);
   assert.ok(calls.some((c) => same(c.args, ["config", "get-contexts", "-o", "name", "--kubeconfig", "/k/a.yaml"])));
   assert.equal(p.addFlow.step, "context");
   assert.equal(p.addFlow.kubeconfig, "/k/a.yaml");
-  assert.deepEqual(p.addFlow.contexts, ["ctx-a"]);
+  assert.deepEqual(p.addFlow.contexts, ["ctx-a", "ctx-b"]);
+});
+
+test("a file with several contexts says to pick one, and each row has an arrow", async () => {
+  const { p } = await page({}, { fileContexts: "ctx-a\nctx-b\n" });
+  await p.startAdd(cx);
+  await p.useKubeconfig("/k/a.yaml", cx);
+  assert.equal(p.addFlow.step, "context");
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Pick the context to add"));
+  assert.ok(texts().includes("›"));
+});
+
+test("a file with one context opens its name and namespace at once", async () => {
+  const { p, calls } = await page();
+  await p.startAdd(cx);
+  herdr.data.pickFiles = ["/k/a.yaml"];
+  await p.chooseKubeconfig(cx);
+  assert.equal(p.addFlow.step, "details");
+  assert.equal(p.addFlow.context, "ctx-a");
+  assert.equal(p.addFlow.kubeconfig, "/k/a.yaml");
+  assert.deepEqual(p.addFlow.namespaces, ["default", "team-a"]);
+  assert.ok(calls.some((c) => c.args.includes("namespaces") && c.args.includes("ctx-a")));
+});
+
+test("picking a context shows its name and namespace before kubectl answers", async () => {
+  const { p } = await page();
+  let release;
+  const base = herdr.data.exec;
+  herdr.data.exec = (cmd, args, opts) => (args.includes("namespaces")
+    ? new Promise((r) => { release = () => r({ code: 0, stdout: "default team-a", stderr: "" }); })
+    : base(cmd, args, opts));
+  await p.startAdd(cx);
+  const pending = p.pickContext("", "dev", cx);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(p.addFlow.step, "details");
+  assert.equal(p.addFlow.name, "dev");
+  assert.deepEqual(p.addFlow.namespaces, []);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Asking the cluster for its namespaces…"));
+  assert.ok(texts().includes("Add cluster"));
+  release();
+  await pending;
+  assert.deepEqual(p.addFlow.namespaces, ["default", "team-a"]);
+});
+
+test("typing in the namespace box filters the list", async () => {
+  const { p } = await page({}, { namespaces: "default team-a gitlab" });
+  await p.startAdd(cx);
+  await p.pickContext("", "dev", cx);
+  p.setAddField("namespace", "git", cx);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("gitlab"));
+  assert.ok(!texts().includes("team-a"));
+  p.setAddField("namespace", "default", cx); // an exact name shows the whole list
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("team-a"));
+});
+
+test("Save with the Add box open saves nothing and says to add or cancel first", async () => {
+  const { p } = await page();
+  await p.startAdd(cx);
+  await p.pickContext("", "dev", cx);
+  await p.saveSettings(cx);
+  assert.equal(herdr.data.writes.filter((x) => x[0] === settingsPath).length, 0);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Add or cancel the cluster first"));
+  p.finishAdd(cx);
+  await p.saveSettings(cx);
+  assert.equal(herdr.data.writes.filter((x) => x[0] === settingsPath).length, 1);
 });
 
 test("a typed ~ path is expanded", async () => {

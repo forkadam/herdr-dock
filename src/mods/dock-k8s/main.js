@@ -63,6 +63,7 @@ export default class K8s extends View {
     this.addBusy = false; // a kubectl call of the Add flow is running
     this.editing = null; // the Add box edits a cluster: { id, kubeconfig, name, namespace } (null: it adds one)
     this.addSeq = 0; // the latest Add step; an older one that finishes later gives way
+    this.saveMessage = null; // why Save did nothing (the Add box is open), shown under Save
     this.clusterId = null; // the cluster shown
     this.target = null; // its kubeconfig and context when it was shown (targetOf): the same id with others is another cluster
     this.namespace = null; // the namespace shown
@@ -267,6 +268,13 @@ export default class K8s extends View {
 
   async saveSettings(cx) {
     if (this.saving) return;
+    this.saveMessage = null;
+    if (this.addFlow) {
+      // Saving now would write the list without the cluster in the box.
+      this.saveMessage = "Add or cancel the cluster first";
+      cx.notify();
+      return;
+    }
     const next = { ...this.settings, ...copy(pick(this.draft)) };
     const problem = checkK8sSettings(next) ?? (String(next.kubectl ?? "").trim() === "" ? "kubectl path can't be empty" : null);
     if (problem) {
@@ -387,6 +395,7 @@ export default class K8s extends View {
   cancelAdd(cx) {
     this.addSeq++;
     this.addFlow = null;
+    this.saveMessage = null;
     this.editing = null;
     this.addBusy = false;
     this.formMessage = null;
@@ -421,35 +430,35 @@ export default class K8s extends View {
       if (seq !== this.addSeq) return;
       if (!r.ok) this.formMessage = r.error;
       else if (r.contexts.length === 0) this.formMessage = `${p} has no contexts`;
+      else if (r.contexts.length === 1) await this.pickContext(p, r.contexts[0], cx); // nothing to pick from
       else this.addFlow = { step: "context", kubeconfig: p, contexts: r.contexts };
     } finally {
       if (seq === this.addSeq) this.addBusy = false;
     }
   }
 
-  // A context picked: its namespaces from the cluster (none when it may not list them, or doesn't answer: the
-  // namespace is typed then), "default" pre-filled, the name the context's (an Edit keeps the cluster's name and
-  // namespace). An Edit opened on this context already shows its details: only the list fills in.
+  // A context picked: its name and namespace step opens at once ("default" pre-filled, the name the context's; an
+  // Edit keeps the cluster's name and namespace), then the cluster's namespaces fill its list (none when it may not
+  // list them, or doesn't answer: the namespace is typed then). What was typed meanwhile stays.
   async pickContext(kubeconfig, context, cx) {
     const seq = ++this.addSeq;
     this.formMessage = null;
     this.addBusy = true;
+    const open = this.addFlow;
+    if (!(open?.step === "details" && open.kubeconfig === kubeconfig && open.context === context)) {
+      const name = this.editing?.name ?? context;
+      const namespace = this.editing?.namespace ?? "default";
+      this.addFlow = { step: "details", kubeconfig, context, name, namespace, namespaces: [] };
+      this.inputs.clusterName.set_value(name);
+      this.inputs.clusterNamespace.set_value(namespace);
+    }
     cx.notify();
     try {
       const r = await runKubectl(this.io(), this.callSettings(), { kubeconfig, context, namespace: "" }, namespacesCall());
       if (seq !== this.addSeq) return;
-      const namespaces = r.ok ? parseNamespaces(r.stdout) : [];
       if (!r.ok && r.error.kind !== "forbidden") this.formMessage = r.error.text;
       const f = this.addFlow;
-      if (f?.step === "details" && f.kubeconfig === kubeconfig && f.context === context) {
-        f.namespaces = namespaces; // what was typed meanwhile stays
-        return;
-      }
-      const name = this.editing?.name ?? context;
-      const namespace = this.editing?.namespace ?? "default";
-      this.addFlow = { step: "details", kubeconfig, context, name, namespace, namespaces };
-      this.inputs.clusterName.set_value(name);
-      this.inputs.clusterNamespace.set_value(namespace);
+      if (f?.step === "details" && f.kubeconfig === kubeconfig && f.context === context) f.namespaces = r.ok ? parseNamespaces(r.stdout) : [];
     } finally {
       if (seq === this.addSeq) this.addBusy = false;
     }
@@ -488,6 +497,7 @@ export default class K8s extends View {
       this.addFlow = null;
       this.editing = null;
       this.formMessage = null;
+      this.saveMessage = null;
       this.markDirty();
     }
     cx.notify();

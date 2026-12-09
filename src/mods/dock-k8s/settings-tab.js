@@ -9,7 +9,7 @@
 // finishAdd(), removeCluster(),
 // run(cx, f), button(t, id, label, onClick, options).
 import { div } from "gpui-kit";
-import { h_flex, v_flex, Input } from "gpui-base";
+import { h_flex, v_flex, Input, Scrollbar } from "gpui-base";
 
 const WARN = "#d29922";
 
@@ -38,19 +38,39 @@ function clusterRow(page, t, c) {
     .child(page.button(t, `k8s-cluster-remove-${c.id}`, "Remove", (cx) => page.removeCluster(c.id, cx)));
 }
 
-// A pickable row of the Add flow (a context or a namespace).
-function choice(t, id, label, on, onClick) {
-  return h_flex().id(id).px(10).py(6).items_center().rounded(7).cursor_pointer().border_1().text_size(12.5)
-    .border_color(on ? t.accent : t.border)
-    .when(on, (el) => el.bg(t.raised ?? t.selected))
+// A context to pick: a button row with an arrow, so it doesn't read as a filled-in field. flex_none: rows keep their
+// height, so a long list overflows (and scrolls) instead of squeezing.
+function contextRow(t, id, label, onClick) {
+  return h_flex().id(id).flex_none().px(10).py(7).gap(8).items_center().rounded(7).cursor_pointer().border_1().border_color(t.border)
+    .text_size(12.5).hover((s) => s.bg(t.hover))
+    .on_click((_e, cx) => onClick(cx))
+    .child(div().flex_1().min_w(0).truncate().child(label))
+    .child(div().flex_none().text_color(t.dim).child("›"));
+}
+
+const NS_ROW = 26; // a namespace line's height
+const NS_MAX = 200; // the namespace box's most height; more lines scroll
+
+// A namespace in the list: a compact line (not a box like the inputs), the chosen one marked.
+function namespaceRow(t, id, label, on, onClick) {
+  return h_flex().id(id).flex_none().h(NS_ROW).px(8).gap(6).items_center().rounded(5).cursor_pointer().text_size(12.5)
+    .when(on, (el) => el.bg(t.raised ?? t.selected).text_color(t.accent))
     .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
     .on_click((_e, cx) => onClick(cx))
-    .child(label);
+    .child(div().flex_1().min_w(0).truncate().child(label))
+    .when(on, (el) => el.child(div().flex_none().child("✓")));
 }
 
 function contextList(page, t, kubeconfig, contexts) {
   return v_flex().gap(6).children(contexts.map((name, i) =>
-    choice(t, `k8s-add-ctx-${i}`, name, false, (cx) => page.run(cx, (cx) => page.pickContext(kubeconfig, name, cx)))));
+    contextRow(t, `k8s-add-ctx-${i}`, name, (cx) => page.run(cx, (cx) => page.pickContext(kubeconfig, name, cx)))));
+}
+
+// The namespaces shown under the box: those containing what is typed, or all when it is empty or an exact name.
+function shownNamespaces(f) {
+  const q = String(f.namespace ?? "").trim();
+  if (q === "" || f.namespaces.includes(q)) return f.namespaces;
+  return f.namespaces.filter((ns) => ns.includes(q));
 }
 
 function sourceStep(page, t, f) {
@@ -69,12 +89,13 @@ function sourceStep(page, t, f) {
 }
 
 function contextStep(page, t, f) {
-  return labelled(t, "Context", `In ${f.kubeconfig}`, contextList(page, t, f.kubeconfig, f.contexts));
+  return labelled(t, "Pick the context to add", `In ${f.kubeconfig}`, contextList(page, t, f.kubeconfig, f.contexts));
 }
 
 function detailsStep(page, t, f) {
   const editing = Boolean(page.editing);
-  const nsHint = f.namespaces.length > 0 ? "Pick one or type it."
+  const shown = shownNamespaces(f);
+  const nsHint = f.namespaces.length > 0 ? `${f.namespaces.length} namespaces: pick one, or type to filter.`
     : page.addBusy ? "Asking the cluster for its namespaces…" : "Type it (this context can't list namespaces).";
   return v_flex().gap(10)
     .child(h_flex().gap(8).items_center()
@@ -83,8 +104,14 @@ function detailsStep(page, t, f) {
     .child(labelled(t, "Name", "How the cluster is shown in the page's header.", input(t, page.inputs.clusterName)))
     .child(labelled(t, "Default namespace", nsHint, v_flex().gap(6)
       .child(input(t, page.inputs.clusterNamespace))
-      .when(f.namespaces.length > 0, (el) => el.child(v_flex().id("k8s-add-namespaces").max_h(200).overflow_y_scrollbar().gap(4)
-        .children(f.namespaces.map((ns, i) => choice(t, `k8s-add-ns-${i}`, ns, f.namespace === ns, (cx) => page.setAddNamespace(ns, cx))))))))
+      .when(f.namespaces.length > 0 && shown.length === 0, (el) => el.child(div().text_size(11.5).text_color(t.dim).child("No namespace matches; it is added as typed.")))
+      // A box of a set height with the list absolutely inside it, scrolling (as dock-changes' list): a scroll area
+      // sized by max_h alone gets no height in Herdr and doesn't scroll.
+      .when(shown.length > 0, (el) => el.child(div().relative().flex_none().h(Math.min(NS_MAX, shown.length * (NS_ROW + 1) + 8))
+        .rounded(8).border_1().border_color(t.border)
+        .child(v_flex().id("k8s-add-namespaces").absolute().inset_0().overflow_y_scroll().p(4).gap(1)
+          .children(shown.map((ns) => namespaceRow(t, `k8s-add-ns-${ns}`, ns, f.namespace === ns, (cx) => page.setAddNamespace(ns, cx)))))
+        .child(Scrollbar.vertical("k8s-add-namespaces").absolute().inset_0())))))
     .child(h_flex().child(page.button(t, "k8s-add-finish", editing ? "Done" : "Add cluster", (cx) => page.finishAdd(cx), { primary: true })));
 }
 
@@ -122,7 +149,7 @@ export function settingsTab(page, t) {
   return v_flex().flex_1().min_w(0).min_h(0)
     .when(page.conflict, (el) => el.child(conflictBar(page, t)))
     .child(v_flex().id("k8s-settings").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().py(24).px(24)
-      .child(v_flex().w_full().max_w(640).gap(18)
+      .child(v_flex().flex_none().w_full().max_w(640).gap(18) // flex_none: taller than the tab, it scrolls
         .child(div().text_size(18).font_semibold().child(first ? "Set up Kubernetes" : "Settings"))
         .when(Boolean(page.problem), (el) => el.child(div().text_size(11.5).text_color(WARN).child(page.problem)))
         .child(clustersSection(page, t))
@@ -134,5 +161,6 @@ export function settingsTab(page, t) {
           .child(page.button(t, "k8s-save", page.saving ? "Saving…" : "Save", (cx) => page.run(cx, (cx) => page.saveSettings(cx)), { primary: true, enabled: !page.saving }))
           .child(page.button(t, "k8s-revert", "Revert", (cx) => page.run(cx, (cx) => page.revertDraft(cx)), { enabled: page.draft.dirty && !page.saving }))
           .child(page.button(t, "k8s-open-json", "Open k8s.json", (cx) => page.openSettingsFile(cx))))
+        .when(Boolean(page.saveMessage), (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(page.saveMessage)))
         .when(Boolean(page.formMessage) && !page.addFlow, (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(page.formMessage)))));
 }
