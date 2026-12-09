@@ -83,11 +83,16 @@ function checkK8sSettings(settings) {
   }
   return null;
 }
+var numberOr = (v, d) => typeof v === "number" && Number.isFinite(v) ? v : d;
+var refreshSecondsOf = (s) => Math.max(3, numberOr(s?.refreshSeconds, K8S_DEFAULTS.refreshSeconds));
+var timeoutSecondsOf = (s) => Math.min(120, Math.max(1, numberOr(s?.timeoutSeconds, K8S_DEFAULTS.timeoutSeconds)));
 function newClusterId(clusters) {
-  const used = new Set((clusters ?? []).map((c) => c.id));
-  let n2 = 1;
-  while (used.has(`c${n2}`)) n2++;
-  return `c${n2}`;
+  let max = 0;
+  for (const c of clusters ?? []) {
+    const m = /^c(\d+)$/.exec(String(c?.id ?? ""));
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return `c${max + 1}`;
 }
 
 // src/shared/notes/listing.js
@@ -229,16 +234,17 @@ function classifyError(failure, c) {
   return { kind: "other", text: first || `kubectl exit ${failure?.code}` };
 }
 async function runKubectl(io, settings, cluster, rest) {
+  const timeoutS = timeoutSecondsOf(settings);
   const c = {
     kubectl: settings.kubectl,
     context: cluster.context,
     namespace: cluster.namespace,
     kubeconfig: cluster.kubeconfig,
-    timeoutS: settings.timeoutSeconds
+    timeoutS
   };
   let r;
   try {
-    r = await io.exec(settings.kubectl, kubectlArgs(cluster, rest, settings.timeoutSeconds), { timeout: (settings.timeoutSeconds + 5) * 1e3 });
+    r = await io.exec(settings.kubectl, kubectlArgs(cluster, rest, timeoutS), { timeout: (timeoutS + 5) * 1e3 });
   } catch (e) {
     return { ok: false, error: classifyError(e instanceof Error ? e : new Error(String(e)), c) };
   }
@@ -400,6 +406,23 @@ var isRecentWarning = (e, nowMs) => e.type === "Warning" && nowMs - e.lastSeen <
 var warningsLastHour = (events, nowMs) => events.filter((e) => isRecentWarning(e, nowMs)).length;
 
 // src/shared/k8s/detail.js
+function containerModel(c, statuses, kind) {
+  const s = statuses.get(c.name);
+  const st = s && s.state || {};
+  const key = ["running", "waiting", "terminated"].find((k) => st[k]);
+  const term = s && s.lastState && s.lastState.terminated;
+  return {
+    name: c.name,
+    kind,
+    image: c.image || "",
+    state: key || "unknown",
+    reason: key && st[key].reason || "",
+    ready: !!(s && s.ready),
+    restarts: s && s.restartCount || 0,
+    lastTermination: term ? { reason: term.reason || "", exitCode: term.exitCode } : null
+  };
+}
+var byName = (list2) => new Map((list2 || []).map((s) => [s.name, s]));
 function podDetail(jsonText) {
   let p;
   try {
@@ -412,22 +435,12 @@ function podDetail(jsonText) {
   const spec = p.spec || {};
   const status = p.status || {};
   const o = Array.isArray(meta.ownerReferences) ? meta.ownerReferences[0] : null;
-  const statuses = new Map((status.containerStatuses || []).map((s) => [s.name, s]));
-  const containers = (spec.containers || []).map((c) => {
-    const s = statuses.get(c.name);
-    const st = s && s.state || {};
-    const key = ["running", "waiting", "terminated"].find((k) => st[k]);
-    const term = s && s.lastState && s.lastState.terminated;
-    return {
-      name: c.name,
-      image: c.image || "",
-      state: key || "unknown",
-      reason: key && st[key].reason || "",
-      ready: !!(s && s.ready),
-      restarts: s && s.restartCount || 0,
-      lastTermination: term ? { reason: term.reason || "", exitCode: term.exitCode } : null
-    };
-  });
+  const initStatuses = byName(status.initContainerStatuses);
+  const statuses = byName(status.containerStatuses);
+  const containers = [
+    ...(spec.initContainers || []).map((c) => containerModel(c, initStatuses, c.restartPolicy === "Always" ? "sidecar" : "init")),
+    ...(spec.containers || []).map((c) => containerModel(c, statuses, "main"))
+  ];
   return {
     name: meta.name || "",
     namespace: meta.namespace || "",
@@ -481,7 +494,7 @@ function conflictBar(page, t) {
 }
 function clusterRow(page, t, c) {
   const where = `${c.context} \xB7 ${c.namespace} \xB7 ${c.kubeconfig || "default kubeconfig"}`;
-  return h_flex().id(`k8s-cluster-${c.id}`).px(10).py(6).gap(8).items_center().rounded(7).border_1().border_color(t.border).child(div2().flex_none().text_size(12.5).font_semibold().child(c.name)).child(div2().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(where)).child(page.button(t, `k8s-cluster-remove-${c.id}`, "Remove", (cx) => page.removeCluster(c.id, cx)));
+  return h_flex().id(`k8s-cluster-${c.id}`).px(10).py(6).gap(8).items_center().rounded(7).border_1().border_color(t.border).child(div2().flex_none().text_size(12.5).font_semibold().child(c.name)).child(div2().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(where)).child(page.button(t, `k8s-cluster-edit-${c.id}`, "Edit", (cx) => page.run(cx, (cx2) => page.startEdit(c.id, cx2)))).child(page.button(t, `k8s-cluster-remove-${c.id}`, "Remove", (cx) => page.removeCluster(c.id, cx)));
 }
 function choice(t, id, label, on, onClick) {
   return h_flex().id(id).px(10).py(6).items_center().rounded(7).cursor_pointer().border_1().text_size(12.5).border_color(on ? t.accent : t.border).when(on, (el) => el.bg(t.raised ?? t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover))).on_click((_e, cx) => onClick(cx)).child(label);
@@ -495,19 +508,21 @@ function sourceStep(page, t, f) {
     t,
     "From your kubeconfig",
     "The contexts kubectl reads by default (~/.kube/config and $KUBECONFIG).",
-    f.contexts.length > 0 ? contextList(page, t, "", f.contexts) : div2().text_size(12).text_color(t.dim).child(busy ? "Asking kubectl\u2026" : "kubectl listed no contexts")
+    f.contexts.length > 0 ? contextList(page, t, "", f.contexts) : busy ? div2().text_size(12).text_color(t.dim).child("Asking kubectl\u2026") : f.error ? div2().text_size(12).whitespace_normal().text_color(t.blocked).child(f.error) : div2().text_size(12).text_color(t.dim).child("kubectl listed no contexts")
   )).child(labelled(t, "Or another kubeconfig file", "Choose one, or type its path (macOS's file dialog hides ~/.kube until Cmd+Shift+. is pressed).", v_flex2().gap(6).child(h_flex().gap(8).items_center().child(page.button(t, "k8s-add-file", "Choose file\u2026", (cx) => page.run(cx, (cx2) => page.chooseKubeconfig(cx2)), { enabled: !busy })).child(div2().flex_1().min_w(0).child(input(t, page.inputs.kubeconfigPath))).child(page.button(t, "k8s-add-use", "Use", (cx) => page.run(cx, (cx2) => page.useKubeconfig(page.inputs.kubeconfigPath.value(), cx2)), { enabled: !busy })))));
 }
 function contextStep(page, t, f) {
   return labelled(t, "Context", `In ${f.kubeconfig}`, contextList(page, t, f.kubeconfig, f.contexts));
 }
 function detailsStep(page, t, f) {
-  return v_flex2().gap(10).child(div2().text_size(11.5).text_color(t.dim).child(`Context ${f.context} \xB7 ${f.kubeconfig || "default kubeconfig"}`)).child(labelled(t, "Name", "How the cluster is shown in the page's header.", input(t, page.inputs.clusterName))).child(labelled(t, "Default namespace", f.namespaces.length > 0 ? "Pick one or type it." : "Type it (this context can't list namespaces).", v_flex2().gap(6).child(input(t, page.inputs.clusterNamespace)).when(f.namespaces.length > 0, (el) => el.child(v_flex2().id("k8s-add-namespaces").max_h(200).overflow_y_scrollbar().gap(4).children(f.namespaces.map((ns, i) => choice(t, `k8s-add-ns-${i}`, ns, f.namespace === ns, (cx) => page.setAddNamespace(ns, cx)))))))).child(h_flex().child(page.button(t, "k8s-add-finish", "Add cluster", (cx) => page.finishAdd(cx), { primary: true })));
+  const editing = Boolean(page.editing);
+  const nsHint = f.namespaces.length > 0 ? "Pick one or type it." : page.addBusy ? "Asking the cluster for its namespaces\u2026" : "Type it (this context can't list namespaces).";
+  return v_flex2().gap(10).child(h_flex().gap(8).items_center().child(div2().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(`Context ${f.context} \xB7 ${f.kubeconfig || "default kubeconfig"}`)).when(editing, (el) => el.child(page.button(t, "k8s-add-change", "Change context\u2026", (cx) => page.run(cx, (cx2) => page.changeContext(cx2)))))).child(labelled(t, "Name", "How the cluster is shown in the page's header.", input(t, page.inputs.clusterName))).child(labelled(t, "Default namespace", nsHint, v_flex2().gap(6).child(input(t, page.inputs.clusterNamespace)).when(f.namespaces.length > 0, (el) => el.child(v_flex2().id("k8s-add-namespaces").max_h(200).overflow_y_scrollbar().gap(4).children(f.namespaces.map((ns, i) => choice(t, `k8s-add-ns-${i}`, ns, f.namespace === ns, (cx) => page.setAddNamespace(ns, cx)))))))).child(h_flex().child(page.button(t, "k8s-add-finish", editing ? "Done" : "Add cluster", (cx) => page.finishAdd(cx), { primary: true })));
 }
 function addBox(page, t) {
   const f = page.addFlow;
   const step = f.step === "source" ? sourceStep(page, t, f) : f.step === "context" ? contextStep(page, t, f) : detailsStep(page, t, f);
-  return v_flex2().id("k8s-add-box").gap(10).p(12).rounded(8).border_1().border_color(t.border).child(h_flex().items_center().gap(8).child(div2().flex_1().text_size(12.5).font_semibold().child("Add cluster")).child(page.button(t, "k8s-add-cancel", "Cancel", (cx) => page.cancelAdd(cx)))).child(step).when(Boolean(page.formMessage), (el) => el.child(div2().text_size(12.5).text_color(t.blocked).child(page.formMessage)));
+  return v_flex2().id("k8s-add-box").gap(10).p(12).rounded(8).border_1().border_color(t.border).child(h_flex().items_center().gap(8).child(div2().flex_1().text_size(12.5).font_semibold().child(page.editing ? "Edit cluster" : "Add cluster")).child(page.button(t, "k8s-add-cancel", "Cancel", (cx) => page.cancelAdd(cx)))).child(step).when(Boolean(page.formMessage), (el) => el.child(div2().text_size(12.5).text_color(t.blocked).child(page.formMessage)));
 }
 function clustersSection(page, t) {
   const clusters = page.draft.clusters;
@@ -716,7 +731,7 @@ function switchMenu(page, t) {
   const cluster = page.menu === "cluster";
   const rows = cluster ? clusterEntries(page, t) : nsEntries(page, t);
   const typed = !cluster && page.nsTyped;
-  const box = v_flex4().id("k8s-menu").absolute().top(HEADER_H - 4).left(cluster ? SIDEBAR_W + 12 : SIDEBAR_W + 160).w(MENU_W).p(6).gap(4).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_lg().text_color(t.foreground).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).when(typed, (el) => el.child(div4().px(4).text_size(11.5).text_color(t.dim).child("This cluster won't list its namespaces: type one")).child(Input2.new(page.inputs.namespace).h(30).px(8).rounded(6).border_1().border_color(t.input ?? t.border).text_size(12.5))).child(v_flex4().flex_none().h(fitHeight({ rows: rows.length, rowH: ROW_H, gap: 1, max: MENU_MAX_H })).min_h(0).child(v_flex4().id("k8s-menu-rows").flex_1().min_h(0).overflow_y_scrollbar().gap(1).children(rows)));
+  const box = v_flex4().id("k8s-menu").absolute().top(HEADER_H - 4).left(cluster ? SIDEBAR_W + 12 : SIDEBAR_W + 160).w(MENU_W).p(6).gap(4).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_lg().text_color(t.foreground).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).when(!cluster && page.nsFailed, (el) => el.child(div4().px(4).text_size(11.5).text_color(t.dim).child("Couldn't list this cluster's namespaces; \u27F3 asks again"))).when(typed, (el) => el.child(div4().px(4).text_size(11.5).text_color(t.dim).child("This cluster won't list its namespaces: type one")).child(Input2.new(page.inputs.namespace).h(30).px(8).rounded(6).border_1().border_color(t.input ?? t.border).text_size(12.5))).child(v_flex4().flex_none().h(fitHeight({ rows: rows.length, rowH: ROW_H, gap: 1, max: MENU_MAX_H })).min_h(0).child(v_flex4().id("k8s-menu-rows").flex_1().min_h(0).overflow_y_scrollbar().gap(1).children(rows)));
   return div4().id("k8s-menu-scrim").absolute().inset_0().bg(SCRIM).on_mouse_down("left", (_e, cx) => {
     cx.stop_propagation();
     page.toggleMenu(null, cx);
@@ -774,7 +789,7 @@ function conditions(m, t) {
 }
 function container(c, t, i) {
   const warn = c.ready ? null : WARN2;
-  return v_flex6().id(`k8s-detail-container-${i}`).flex_none().gap(2).pt(6).child(div6().flex_none().text_size(12.5).font_semibold().text_color(warn ?? t.foreground).child(c.name)).child(field(t, "Image", c.image)).child(field(t, "State", c.state, warn)).when(Boolean(c.reason), (el) => el.child(field(t, "Reason", c.reason, warn))).child(field(t, "Ready", c.ready ? "yes" : "no", warn)).child(field(t, "Restarts", String(c.restarts), c.restarts > 0 ? WARN2 : null)).when(c.lastTermination !== null, (el) => el.child(field(t, "Last termination", c.lastTermination.reason || "unknown", WARN2)).child(field(t, "Exit code", String(c.lastTermination.exitCode ?? ""), WARN2)));
+  return v_flex6().id(`k8s-detail-container-${i}`).flex_none().gap(2).pt(6).child(h_flex5().flex_none().gap(8).items_center().child(div6().min_w(0).truncate().text_size(12.5).font_semibold().text_color(warn ?? t.foreground).child(c.name)).when(c.kind === "init" || c.kind === "sidecar", (el) => el.child(div6().flex_none().text_size(11).text_color(t.dim).child(c.kind)))).child(field(t, "Image", c.image)).child(field(t, "State", c.state, warn)).when(Boolean(c.reason), (el) => el.child(field(t, "Reason", c.reason, warn))).child(field(t, "Ready", c.ready ? "yes" : "no", warn)).child(field(t, "Restarts", String(c.restarts), c.restarts > 0 ? WARN2 : null)).when(c.lastTermination !== null, (el) => el.child(field(t, "Last termination", c.lastTermination.reason || "unknown", WARN2)).child(field(t, "Exit code", String(c.lastTermination.exitCode ?? ""), WARN2)));
 }
 function event(e, t, i, now) {
   const warn = e.type === "Warning";
@@ -825,8 +840,10 @@ var K8s = class extends View {
     this.saving = false;
     this.addFlow = null;
     this.addBusy = false;
+    this.editing = null;
     this.addSeq = 0;
     this.clusterId = null;
+    this.target = null;
     this.namespace = null;
     this.rows = emptyRows();
     this.loaded = noneLoaded();
@@ -840,6 +857,7 @@ var K8s = class extends View {
     this.podFilter = null;
     this.namespaces = [];
     this.nsTyped = false;
+    this.nsFailed = false;
     this.nsSeq = 0;
     this.nsFor = null;
     this.menu = null;
@@ -922,17 +940,37 @@ var K8s = class extends View {
     this.followClusters();
     this.resetDraft();
   }
-  // The shown cluster stays when it is still there; else the one this PC showed last (with the namespace last shown
-  // in it), else the first one (its default namespace).
+  // The shown cluster stays while it is still there with the kubeconfig and context it was shown with; else the one
+  // this PC showed last (with the namespace last shown in it), else the first one (its default namespace). An id whose
+  // kubeconfig or context changed (an Edit, a hand edit, or a removed cluster's id given to a new one) is another
+  // cluster: it starts on its default namespace and the one remembered for it goes. So do the namespaces remembered
+  // for clusters no longer in the file (not when the file couldn't be read: those are the defaults).
   followClusters() {
     const clusters = this.settings.clusters;
-    if (clusters.some((c2) => c2.id === this.clusterId)) return;
     const saved = readView();
-    const c = clusters.find((x) => x.id === saved.cluster) ?? clusters[0];
+    const ns = { ...saved.ns };
+    if (!this.problem) {
+      for (const id of Object.keys(ns)) if (!clusters.some((c2) => c2.id === id)) delete ns[id];
+    }
+    const cur = clusters.find((c2) => c2.id === this.clusterId) ?? null;
+    const same2 = cur !== null && targetOf(cur) === this.target;
+    if (cur && !same2) delete ns[cur.id];
+    if (Object.keys(ns).length !== Object.keys(saved.ns).length) writeView({ cluster: saved.cluster, ns });
+    if (same2) return;
+    const c = cur ?? clusters.find((x) => x.id === saved.cluster) ?? clusters[0] ?? null;
+    this.showCluster(c, c ? ns[c.id] || c.namespace : null);
+  }
+  // Cluster c (null: none) in namespace `ns`: the old view goes, and its namespace list (asked again by the tick).
+  showCluster(c, ns) {
     this.clusterId = c?.id ?? null;
-    this.namespace = c ? saved.ns[c.id] || c.namespace : null;
-    this.clearView();
+    this.target = c ? targetOf(c) : null;
+    this.namespace = c ? ns : null;
     this.namespaces = c ? [c.namespace] : [];
+    this.nsTyped = false;
+    this.nsFailed = false;
+    this.nsFor = null;
+    this.nsSeq++;
+    this.clearView();
   }
   // The draft and its inputs from the loaded settings.
   resetDraft() {
@@ -975,6 +1013,7 @@ var K8s = class extends View {
   async revertDraft(cx) {
     this.formMessage = null;
     this.addFlow = null;
+    this.editing = null;
     this.applyLoaded(await loadK8sSettings(this.io()));
     this.resetDraft();
     cx.notify();
@@ -1021,6 +1060,7 @@ var K8s = class extends View {
     });
   }
   removeCluster(id, cx) {
+    if (this.editing?.id === id) this.cancelAdd(cx);
     this.draft.clusters = this.draft.clusters.filter((c) => c.id !== id);
     this.markDirty();
     this.formMessage = null;
@@ -1036,29 +1076,54 @@ var K8s = class extends View {
   // { ok: false, error }.
   async listContexts(kubeconfig) {
     const s = this.callSettings();
-    const c = { kubectl: s.kubectl, context: "", namespace: "", kubeconfig, timeoutS: s.timeoutSeconds };
+    const timeoutS = timeoutSecondsOf(s);
+    const c = { kubectl: s.kubectl, context: "", namespace: "", kubeconfig, timeoutS };
     let r;
     try {
-      r = await exec(s.kubectl, contextsArgs(kubeconfig), { timeout: (s.timeoutSeconds + 5) * 1e3 });
+      r = await exec(s.kubectl, contextsArgs(kubeconfig), { timeout: (timeoutS + 5) * 1e3 });
     } catch (e) {
       return { ok: false, error: classifyError(e instanceof Error ? e : new Error(String(e)), c).text };
     }
     if (!r || r.code !== 0) return { ok: false, error: r ? classifyError(r, c).text : "kubectl gave no result" };
     return { ok: true, contexts: contextLines(r.stdout) };
   }
-  // Add: the box opens at once, then kubectl's default contexts fill it (none when kubectl fails, so Choose file and a
-  // typed path still work).
+  // Add: the box opens at once, then kubectl's default contexts fill it (none when kubectl fails, with why in their
+  // place, so Choose file and a typed path still work).
   async startAdd(cx) {
+    this.editing = null;
+    await this.openSource(cx);
+  }
+  // Edit: the Add box opens on cluster `id`'s details, prefilled (its namespaces are asked for meanwhile); finishing
+  // it replaces that cluster in the draft (same place, same id), and Save writes it, as for Add.
+  async startEdit(id, cx) {
+    const c = this.draft.clusters.find((x) => x.id === id);
+    if (!c) return;
+    const kubeconfig = c.kubeconfig || "";
+    this.editing = { id, kubeconfig, name: c.name, namespace: c.namespace };
+    this.addFlow = { step: "details", kubeconfig, context: c.context, name: c.name, namespace: c.namespace, namespaces: [] };
+    this.inputs.clusterName.set_value(c.name);
+    this.inputs.clusterNamespace.set_value(c.namespace);
+    await this.pickContext(kubeconfig, c.context, cx);
+  }
+  // Edit's Change context…: back to the first step, keeping the name and namespace typed so far.
+  async changeContext(cx) {
+    const f = this.addFlow;
+    if (!this.editing || f?.step !== "details") return;
+    this.editing.name = f.name;
+    this.editing.namespace = f.namespace;
+    await this.openSource(cx);
+  }
+  async openSource(cx) {
     const seq = ++this.addSeq;
-    this.addFlow = { step: "source", contexts: [] };
+    this.addFlow = { step: "source", contexts: [], error: null };
     this.formMessage = null;
-    this.inputs.kubeconfigPath.set_value("");
+    this.inputs.kubeconfigPath.set_value(this.editing?.kubeconfig ?? "");
     this.addBusy = true;
     cx.notify();
     try {
       const r = await this.listContexts("");
       if (seq !== this.addSeq) return;
-      this.addFlow = { step: "source", contexts: r.ok ? r.contexts : [] };
+      this.addFlow = { step: "source", contexts: r.ok ? r.contexts : [], error: r.ok ? null : r.error };
     } finally {
       if (seq === this.addSeq) this.addBusy = false;
     }
@@ -1066,6 +1131,7 @@ var K8s = class extends View {
   cancelAdd(cx) {
     this.addSeq++;
     this.addFlow = null;
+    this.editing = null;
     this.addBusy = false;
     this.formMessage = null;
     cx.notify();
@@ -1105,7 +1171,8 @@ var K8s = class extends View {
     }
   }
   // A context picked: its namespaces from the cluster (none when it may not list them, or doesn't answer: the
-  // namespace is typed then), "default" pre-filled, the name the context's.
+  // namespace is typed then), "default" pre-filled, the name the context's (an Edit keeps the cluster's name and
+  // namespace). An Edit opened on this context already shows its details: only the list fills in.
   async pickContext(kubeconfig, context, cx) {
     const seq = ++this.addSeq;
     this.formMessage = null;
@@ -1116,9 +1183,16 @@ var K8s = class extends View {
       if (seq !== this.addSeq) return;
       const namespaces = r.ok ? parseNamespaces(r.stdout) : [];
       if (!r.ok && r.error.kind !== "forbidden") this.formMessage = r.error.text;
-      this.addFlow = { step: "details", kubeconfig, context, name: context, namespace: "default", namespaces };
-      this.inputs.clusterName.set_value(context);
-      this.inputs.clusterNamespace.set_value("default");
+      const f = this.addFlow;
+      if (f?.step === "details" && f.kubeconfig === kubeconfig && f.context === context) {
+        f.namespaces = namespaces;
+        return;
+      }
+      const name = this.editing?.name ?? context;
+      const namespace = this.editing?.namespace ?? "default";
+      this.addFlow = { step: "details", kubeconfig, context, name, namespace, namespaces };
+      this.inputs.clusterName.set_value(name);
+      this.inputs.clusterNamespace.set_value(namespace);
     } finally {
       if (seq === this.addSeq) this.addBusy = false;
     }
@@ -1134,19 +1208,23 @@ var K8s = class extends View {
     if (this.inputs.clusterNamespace.value() !== ns) this.inputs.clusterNamespace.set_value(ns);
     cx.notify();
   }
-  // The cluster goes into the draft (Save writes it).
+  // The cluster goes into the draft (Save writes it): added at the end, or, for an Edit, in the edited one's place
+  // with its id (and any other keys it has).
   finishAdd(cx) {
     const f = this.addFlow;
     if (f?.step !== "details") return;
+    const editId = this.editing?.id ?? null;
     const name = String(f.name ?? "").trim();
     const namespace = String(f.namespace ?? "").trim();
     if (name === "") this.formMessage = "Give the cluster a name";
     else if (namespace === "") this.formMessage = "Give a default namespace";
-    else if (this.draft.clusters.some((c) => c.name === name)) this.formMessage = `A cluster is already named ${name}`;
+    else if (this.draft.clusters.some((c) => c.name === name && c.id !== editId)) this.formMessage = `A cluster is already named ${name}`;
     else {
-      this.draft.clusters = [...this.draft.clusters, { id: newClusterId(this.draft.clusters), name, kubeconfig: f.kubeconfig, context: f.context, namespace }];
+      const entry2 = { name, kubeconfig: f.kubeconfig, context: f.context, namespace };
+      this.draft.clusters = editId !== null ? this.draft.clusters.map((c) => c.id === editId ? { ...c, ...entry2 } : c) : [...this.draft.clusters, { id: newClusterId(this.draft.clusters), ...entry2 }];
       this.addSeq++;
       this.addFlow = null;
+      this.editing = null;
       this.formMessage = null;
       this.markDirty();
     }
@@ -1162,6 +1240,7 @@ var K8s = class extends View {
   // The rows, errors, detail and Pages badge of the view shown go (another cluster or namespace): the badge never
   // counts a view that is no longer shown. Called only from handlers and tasks (setShared is a host call).
   clearView() {
+    this.view = null;
     this.rows = emptyRows();
     this.loaded = noneLoaded();
     this.prevRestarts = /* @__PURE__ */ new Map();
@@ -1175,12 +1254,8 @@ var K8s = class extends View {
     this.menu = null;
     if (!c) return cx.notify();
     const saved = readView();
-    this.clusterId = c.id;
-    this.namespace = saved.ns[c.id] || c.namespace;
-    this.namespaces = [c.namespace];
-    this.nsTyped = false;
+    this.showCluster(c, saved.ns[c.id] || c.namespace);
     writeView({ cluster: c.id, ns: { ...saved.ns, [c.id]: this.namespace } });
-    this.clearView();
     this.refreshNow(cx);
     cx.spawn(async (cx2) => this.loadNamespaces(cx2));
     cx.notify();
@@ -1196,8 +1271,10 @@ var K8s = class extends View {
     this.refreshNow(cx);
     cx.notify();
   }
-  // The namespace switch's list: the cluster's default first, then the others by name. When the cluster won't list
-  // them (Forbidden, or no answer) one is typed instead.
+  // The namespace switch's list: the cluster's default first, then the others by name. When the cluster may not list
+  // them (Forbidden) one is typed instead. Any other failure (no answer, signed out) keeps the list, with the default
+  // and the namespace shown, marked failed: ⟳ and the next refresh that goes through ask again. It never touches
+  // the table or its error.
   async loadNamespaces(cx) {
     const c = this.cluster();
     if (!c) return;
@@ -1205,10 +1282,18 @@ var K8s = class extends View {
     this.nsFor = c.id;
     const r = await runKubectl(this.io(), this.settings, c, namespacesCall());
     if (seq !== this.nsSeq || this.clusterId !== c.id) return;
-    const listed = r.ok ? parseNamespaces(r.stdout) : [];
-    this.nsTyped = !r.ok;
+    const forbidden = !r.ok && r.error.kind === "forbidden";
+    this.nsTyped = forbidden;
+    this.nsFailed = !r.ok && !forbidden;
+    const listed = r.ok ? parseNamespaces(r.stdout) : this.namespace ? [this.namespace] : [];
     this.namespaces = [c.namespace, ...listed.filter((n2) => n2 !== c.namespace)];
     cx?.notify();
+  }
+  // A namespace list that failed (not Forbidden) is asked again, once at a time (the mark is set again if it fails).
+  retryNamespaces(cx) {
+    if (!this.nsFailed || !this.cluster()) return;
+    this.nsFailed = false;
+    cx.spawn(async (cx2) => this.loadNamespaces(cx2));
   }
   setSearch(text, cx) {
     this.search = String(text ?? "");
@@ -1319,7 +1404,7 @@ var K8s = class extends View {
       now,
       lastFullAt: this.lastFullAt,
       lastBadgeAt: this.lastBadgeAt,
-      refreshMs: this.settings.refreshSeconds * 1e3,
+      refreshMs: refreshSecondsOf(this.settings) * 1e3,
       checkHidden: this.settings.checkHidden !== false,
       busy: this.busy
     });
@@ -1333,11 +1418,13 @@ var K8s = class extends View {
     } else if (action === "clear") setShared2(BADGE_KEY, null);
     if (shown) cx.notify();
   }
-  // A refresh now (a switch, or ⟳): it takes over from one running, whose reply is then dropped.
+  // A refresh now (a switch, or ⟳): it takes over from one running, whose reply is then dropped. A namespace list
+  // that failed is asked again too.
   refreshNow(cx) {
     if (!this.cluster() || this.tab === "settings") return;
     this.lastFullAt = this.now();
     cx.spawn(async (cx2) => this.refresh(cx2));
+    this.retryNamespaces(cx);
   }
   takeBusy() {
     this.busy = true;
@@ -1376,7 +1463,10 @@ var K8s = class extends View {
         this.applyRows(kind, list2);
       }
       this.error = error;
-      if (!error) this.loadedAt = this.now();
+      if (!error) {
+        this.loadedAt = this.now();
+        this.retryNamespaces(cx);
+      }
     } finally {
       this.releaseBusy(token);
       cx.notify();
@@ -1391,15 +1481,21 @@ var K8s = class extends View {
     } else this.rows[kind] = list2;
     this.loaded[kind] = true;
   }
-  // While hidden: the pods list only, for the Pages badge (the rows aren't touched).
+  // While hidden: the pods list only, for the Pages badge (the rows aren't touched). A failed check clears the badge
+  // rather than keep an old count.
   async badgeCheck(_cx) {
     const c = this.cluster();
     if (!c) return;
     const ns = this.namespace;
+    const target = this.target;
     const token = this.takeBusy();
     try {
       const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, podsCall(ns));
-      if (!r.ok || this.clusterId !== c.id || this.namespace !== ns) return;
+      if (this.clusterId !== c.id || this.target !== target || this.namespace !== ns) return;
+      if (!r.ok) {
+        setShared2(BADGE_KEY, null);
+        return;
+      }
       setShared2(BADGE_KEY, podBadge(parsePods(r.stdout)));
     } finally {
       this.releaseBusy(token);
@@ -1430,6 +1526,8 @@ var K8s = class extends View {
     return div7().id("dock-k8s").relative().flex().flex_row().size_full().min_h(0).bg(t.background).text_color(t.foreground).child(sidebar(this, t)).child(this.main(t)).when(this.menu !== null && this.tab !== "settings" && this.cluster() !== null, (el) => el.child(switchMenu(this, t)));
   }
 };
+var targetOf = (c) => `${c.kubeconfig || ""}
+${c.context}`;
 function pick(o) {
   return Object.fromEntries(FIELDS.map((k) => [k, o[k]]));
 }
