@@ -986,3 +986,24 @@ test("a Forbidden namespace list gives the typed input and isn't asked again eve
   assert.equal(nsCalls(log), 0);
   assert.equal(p.nsTyped, true);
 });
+
+// F4: Add says why kubectl's contexts couldn't be listed.
+test("Add when kubectl can't start says kubectl wasn't found, not that it listed no contexts", async () => {
+  const { p } = await page();
+  herdr.data.exec = async () => { throw new Error("spawn kubectl ENOENT"); };
+  await p.startAdd(cx);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("kubectl not found at kubectl (Settings → kubectl path)"), texts().join(" | "));
+  assert.ok(!texts().includes("kubectl listed no contexts"));
+  assert.ok(Object.keys(handlers()).includes("k8s-add-file:on_click"));
+});
+
+test("Add when kubectl lists no contexts still says so", async () => {
+  const { p } = await page();
+  herdr.data.exec = async () => ({ code: 0, stdout: "\n", stderr: "" });
+  await p.startAdd(cx);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("kubectl listed no contexts"), texts().join(" | "));
+});

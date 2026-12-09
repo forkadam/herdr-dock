@@ -55,7 +55,9 @@ function sourceStep(page, t, f) {
   return v_flex().gap(10)
     .child(labelled(t, "From your kubeconfig", "The contexts kubectl reads by default (~/.kube/config and $KUBECONFIG).",
       f.contexts.length > 0 ? contextList(page, t, "", f.contexts)
-        : div().text_size(12).text_color(t.dim).child(busy ? "Asking kubectl…" : "kubectl listed no contexts")))
+        : busy ? div().text_size(12).text_color(t.dim).child("Asking kubectl…")
+          : f.error ? div().text_size(12).whitespace_normal().text_color(t.blocked).child(f.error)
+            : div().text_size(12).text_color(t.dim).child("kubectl listed no contexts")))
     .child(labelled(t, "Or another kubeconfig file", "Choose one, or type its path (macOS's file dialog hides ~/.kube until Cmd+Shift+. is pressed).", v_flex().gap(6)
       .child(h_flex().gap(8).items_center()
         .child(page.button(t, "k8s-add-file", "Choose file…", (cx) => page.run(cx, (cx) => page.chooseKubeconfig(cx)), { enabled: !busy }))

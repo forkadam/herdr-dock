@@ -586,7 +586,8 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
 - **Add cluster** (Settings → Clusters → **Add cluster…**), in three steps:
   1. **Pick a context**: from **your kubeconfig** (the contexts `kubectl` reads by default: `~/.kube/config`, or the
      files `$KUBECONFIG` names), or **Choose file…** for another kubeconfig, or type its path and **Use**. On macOS the
-     file dialog hides `~/.kube` until Cmd+Shift+. is pressed.
+     file dialog hides `~/.kube` until Cmd+Shift+. is pressed. When `kubectl` can't list them (not found at the
+     kubectl path, say), why shows in their place.
   2. In a chosen file, pick one of its contexts.
   3. Give the cluster a **name** (unique) and a **default namespace** (picked from the cluster's list, or typed when
      the context can't list namespaces), then **Add cluster**. **Save** writes it to `k8s.json`.

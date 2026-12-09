@@ -57,7 +57,7 @@ export default class K8s extends View {
     this.conflict = false; // k8s.json changed on disk while the draft had unsaved edits
     this.formMessage = null; // under Save / Revert (or in the Add box while it is open): why something was refused
     this.saving = false;
-    // null | { step: "source", contexts } | { step: "context", kubeconfig, contexts }
+    // null | { step: "source", contexts, error } | { step: "context", kubeconfig, contexts }
     //      | { step: "details", kubeconfig, context, name, namespace, namespaces }
     this.addFlow = null;
     this.addBusy = false; // a kubectl call of the Add flow is running
@@ -324,11 +324,11 @@ export default class K8s extends View {
     return { ok: true, contexts: contextLines(r.stdout) };
   }
 
-  // Add: the box opens at once, then kubectl's default contexts fill it (none when kubectl fails, so Choose file and a
-  // typed path still work).
+  // Add: the box opens at once, then kubectl's default contexts fill it (none when kubectl fails, with why in their
+  // place, so Choose file and a typed path still work).
   async startAdd(cx) {
     const seq = ++this.addSeq;
-    this.addFlow = { step: "source", contexts: [] };
+    this.addFlow = { step: "source", contexts: [], error: null };
     this.formMessage = null;
     this.inputs.kubeconfigPath.set_value("");
     this.addBusy = true;
@@ -336,7 +336,7 @@ export default class K8s extends View {
     try {
       const r = await this.listContexts("");
       if (seq !== this.addSeq) return;
-      this.addFlow = { step: "source", contexts: r.ok ? r.contexts : [] };
+      this.addFlow = { step: "source", contexts: r.ok ? r.contexts : [], error: r.ok ? null : r.error };
     } finally {
       if (seq === this.addSeq) this.addBusy = false;
     }
