@@ -4,8 +4,9 @@
 // Output formats; Tasks 3-4 pin the real templates.
 export const PODS_TEMPLATE =
   String.raw`{range .items[*]}{.metadata.name}{"\t"}{.status.phase}{"\t"}{.status.reason}{"\t"}{.metadata.deletionTimestamp}{"\t"}{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\t"}{.spec.nodeName}{"\t"}{.metadata.creationTimestamp}{"\t"}{range .status.initContainerStatuses[*]}{.ready}|{.restartCount}|{.state.waiting.reason}|{.state.terminated.reason}|{.state.terminated.exitCode}|{.state.terminated.signal}|{.state.running.startedAt},{end}{"\t"}{range .status.containerStatuses[*]}{.ready}|{.restartCount}|{.state.waiting.reason}|{.state.terminated.reason}|{.state.terminated.exitCode}|{.state.terminated.signal}|{.state.running.startedAt},{end}{"\t"}{.spec.containers[*].name}{"\t"}{range .spec.initContainers[*]}{.restartPolicy},{end}{"\n"}{end}`;
-export const DEPLOYMENTS_TEMPLATE = "";
-export const NAMESPACES_TEMPLATE = "";
+export const DEPLOYMENTS_TEMPLATE =
+  String.raw`{range .items[*]}{.metadata.name}{"\t"}{.spec.replicas}{"\t"}{.status.readyReplicas}{"\t"}{.status.updatedReplicas}{"\t"}{.status.availableReplicas}{"\t"}{.metadata.creationTimestamp}{"\n"}{end}`;
+export const NAMESPACES_TEMPLATE = "{.items[*].metadata.name}";
 
 export function kubectlArgs(cluster, rest, timeoutS) {
   return [
