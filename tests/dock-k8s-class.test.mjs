@@ -307,3 +307,324 @@ test("dock-k8s can only be placed in pages", () => {
   ok.regions.pages.features.push({ mod: "dock-k8s" });
   assert.equal(parseConfig(JSON.stringify(ok)).ok, true);
 });
+
+// ---- Task 7: header, tables, Overview, the refresh loop and the badge ----
+
+const BADGE = "dock.page.badge.dock-k8s";
+const FLAGS = "--kubeconfig /k/a.yaml --context dev --request-timeout=15s";
+const T0 = Date.parse("2026-06-01T12:00:00Z");
+const RUN = "true|0|||||2026-01-01T00:00:01Z,";
+const CRASH = "false|14|CrashLoopBackOff||||,";
+// One pod line as the pods jsonpath prints it (eleven tab-separated fields).
+const POD = (name, cs = RUN) => [name, "Running", "", "", "ReplicaSet/web-66b", "node-a", "2026-01-01T00:00:00Z", "", cs, "app", ""].join("\t");
+const pods = (...lines) => lines.join("\n") + "\n";
+const EVENTS = (...items) => JSON.stringify({ items });
+const ok = (stdout) => ({ code: 0, stdout, stderr: "" });
+const settle = () => new Promise((r) => setImmediate(r));
+const show = () => herdr.data.shared.set("dock.page.active", "dock-k8s");
+const hide = () => herdr.data.shared.delete("dock.page.active");
+// What a call asks for: "pods", "events", "deployments", "namespaces"; and its namespace.
+const verbOf = (args) => args[args.indexOf("get") + 1];
+const nsOf = (args) => (args.includes("-n") ? args[args.indexOf("-n") + 1] : null);
+
+// A page with one saved cluster (namespace "team"), its namespaces loaded, the clock at T0. `answer(verb, ns, args)`
+// gives each kubectl call's result (or a promise of it); `log` keeps every call's args joined by spaces.
+async function k8sPage(answer = () => null, extra = {}) {
+  resetHost();
+  localStorage.clear();
+  herdr.data.files.set(settingsPath, JSON.stringify({ v: 1, clusters: [{ id: "c1", name: "dev", kubeconfig: "/k/a.yaml", context: "dev", namespace: "team" }], ...extra }));
+  const log = [];
+  herdr.data.exec = async (cmd, args) => {
+    log.push(args.join(" "));
+    const verb = verbOf(args);
+    const a = await answer(verb, nsOf(args), args);
+    if (a) return a;
+    if (verb === "pods") return ok(pods(POD("web-1")));
+    if (verb === "events") return ok(EVENTS());
+    if (verb === "namespaces") return ok("default other team");
+    return ok("");
+  };
+  const p = new K8s(); p.init({}, cx);
+  await p.load();
+  herdr.data.checking = false;
+  await p.loadNamespaces(cx);
+  let clock = T0;
+  p.now = () => clock;
+  const advance = (ms) => { clock += ms; };
+  return { p, log, advance };
+}
+const kubeCalls = (log) => log.filter((l) => !l.includes(" get namespaces "));
+
+test("shown: one tick refreshes pods then events for the default namespace", async () => {
+  const { p, log } = await k8sPage();
+  assert.equal(p.namespace, "team");
+  p.tab = "pods";
+  show();
+  log.length = 0;
+  p.tick(cx);
+  await cx.last;
+  assert.equal(log.length, 2);
+  assert.ok(log[0].startsWith(`${FLAGS} get pods -n team -o jsonpath=`), log[0]);
+  assert.equal(log[1], `${FLAGS} get events -n team -o json`);
+  assert.deepEqual(p.rows.pods.map((x) => x.name), ["web-1"]);
+  assert.equal(p.loadedAt, T0);
+  assert.equal(p.error, null);
+  assert.equal(p.busy, false);
+  assert.equal(p.view, "c1|team|pods");
+});
+
+test("Overview's refresh is pods, deployments, events", async () => {
+  const { p, log } = await k8sPage();
+  assert.equal(p.tab, "overview");
+  show();
+  log.length = 0;
+  p.tick(cx);
+  await cx.last;
+  assert.deepEqual(log.map((l) => l.split(" ")[6]), ["pods", "deployments", "events"]);
+});
+
+test("hidden: no refresh, and the 60 s check runs pods only", async () => {
+  const { p, log, advance } = await k8sPage((verb) => (verb === "pods" ? ok(pods(POD("api-1", CRASH))) : null));
+  log.length = 0;
+  p.tick(cx);
+  await settle();
+  assert.equal(log.length, 1);
+  assert.ok(log[0].includes(" get pods -n team "));
+  assert.deepEqual(herdr.data.shared.get(BADGE), { count: 1, tone: "bad" });
+  advance(30000);
+  p.tick(cx);
+  await settle();
+  assert.equal(log.length, 1); // not yet
+  advance(30000);
+  p.tick(cx);
+  await settle();
+  assert.equal(log.length, 2);
+  assert.ok(log.every((l) => l.includes(" get pods ")));
+  assert.deepEqual(p.rows.pods, []); // the check feeds the badge only
+});
+
+test("hidden with check off clears the badge", async () => {
+  const { p, log, advance } = await k8sPage((verb) => (verb === "pods" ? ok(pods(POD("api-1", CRASH))) : null), { checkHidden: false });
+  show();
+  p.tick(cx);
+  await cx.last;
+  assert.deepEqual(herdr.data.shared.get(BADGE), { count: 1, tone: "bad" });
+  hide();
+  log.length = 0;
+  advance(1000);
+  p.tick(cx);
+  await settle();
+  assert.equal(herdr.data.shared.get(BADGE), null);
+  advance(120000);
+  p.tick(cx);
+  await settle();
+  assert.equal(log.length, 0);
+});
+
+test("a tick during a refresh is skipped", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { p, log, advance } = await k8sPage((verb) => (verb === "pods" ? gate.then(() => null) : null));
+  p.tab = "pods";
+  show();
+  log.length = 0;
+  p.tick(cx);
+  const first = cx.last;
+  await settle();
+  assert.equal(p.busy, true);
+  advance(11000); // a refresh is due again
+  p.tick(cx);
+  await settle();
+  assert.equal(log.filter((l) => l.includes(" get pods ")).length, 1);
+  release();
+  await first;
+  assert.equal(p.busy, false);
+  advance(11000);
+  p.tick(cx);
+  await cx.last;
+  assert.equal(log.filter((l) => l.includes(" get pods ")).length, 2);
+});
+
+test("a reply for the old namespace is dropped", async () => {
+  const held = [];
+  const { p } = await k8sPage((verb, ns) => (verb === "pods" ? new Promise((r) => held.push({ ns, r })) : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  const old = cx.last;
+  await settle();
+  assert.equal(held.length, 1);
+  p.selectNamespace("other", cx);
+  const next = cx.last;
+  await settle();
+  assert.equal(held.length, 2);
+  assert.equal(held[1].ns, "other");
+  held[0].r(ok(pods(POD("team-pod"))));
+  await old;
+  assert.equal(p.namespace, "other");
+  assert.deepEqual(p.rows.pods, []);
+  assert.equal(p.busy, true); // the refresh for "other" is still running
+  held[1].r(ok(pods(POD("other-pod"))));
+  await next;
+  assert.deepEqual(p.rows.pods.map((x) => x.name), ["other-pod"]);
+  assert.equal(p.busy, false);
+  assert.equal(p.view, "c1|other|pods");
+});
+
+test("a superseded refresh with nothing after it lets the next tick run", async () => {
+  const held = [];
+  const { p, log, advance } = await k8sPage((verb) => (verb === "pods" ? new Promise((r) => held.push(r)) : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  const old = cx.last;
+  await settle();
+  p.showTab("settings", cx); // Settings refreshes nothing
+  held[0](ok(pods(POD("web-1"))));
+  await old;
+  assert.deepEqual(p.rows.pods, []);
+  assert.equal(p.busy, false);
+  p.tab = "pods";
+  advance(11000);
+  log.length = 0;
+  p.tick(cx);
+  await settle();
+  assert.equal(log.filter((l) => l.includes(" get pods ")).length, 1);
+});
+
+test("an error keeps the last rows and shows the message", async () => {
+  let fail = false;
+  const { p, advance } = await k8sPage((verb) => (fail && verb === "pods" ? { code: 1, stdout: "", stderr: "error: You must be logged in to the server (Unauthorized)" } : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  await cx.last;
+  const before = p.rows.pods;
+  assert.equal(before.length, 1);
+  fail = true;
+  advance(11000);
+  p.tick(cx);
+  await cx.last;
+  assert.equal(p.rows.pods, before);
+  assert.equal(p.error.kind, "unauthorized");
+  assert.equal(p.loadedAt, T0);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().some((s) => /sign in/.test(s)), texts().join(" | "));
+  assert.ok(texts().includes("stale · 11s ago"));
+  assert.ok(texts().includes("web-1"));
+});
+
+test("events that aren't JSON keep the rows and say so", async () => {
+  const { p } = await k8sPage((verb) => (verb === "events" ? ok("oops") : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  await cx.last;
+  assert.deepEqual(p.error, { kind: "other", text: "events: not JSON" });
+  assert.equal(p.busy, false);
+});
+
+test("an empty namespace says so", async () => {
+  const { p } = await k8sPage((verb) => (verb === "pods" ? ok("") : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  await cx.last;
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("No pods in team"), texts().join(" | "));
+  assert.equal(herdr.data.shared.get(BADGE), null);
+});
+
+test("the header counts the pods, the last hour's warnings and the age", async () => {
+  const recent = { type: "Warning", reason: "BackOff", involvedObject: { kind: "Pod", name: "api-1" }, message: "Back-off restarting", lastTimestamp: new Date(T0 - 60000).toISOString() };
+  const old = { ...recent, lastTimestamp: new Date(T0 - 2 * 3600000).toISOString() };
+  const { p, advance } = await k8sPage((verb) => (verb === "pods" ? ok(pods(POD("api-1", CRASH), POD("web-1"))) : verb === "events" ? ok(EVENTS(recent, old)) : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  await cx.last;
+  advance(4000);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("2 pods"), texts().join(" | "));
+  assert.ok(texts().includes("▲1"));
+  assert.ok(texts().includes("4s ago"));
+  assert.ok(Object.keys(handlers()).includes("k8s-refresh:on_click"));
+  assert.ok(texts().includes("api-1"));
+});
+
+test("search filters by name", async () => {
+  const { p } = await k8sPage((verb) => (verb === "pods" ? ok(pods(POD("api-1"), POD("web-1"))) : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  await cx.last;
+  p.setSearch("API", cx);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("api-1"));
+  assert.ok(!texts().includes("web-1"));
+  assert.ok(texts().includes("1 pods"));
+});
+
+test("overview count click opens Pods filtered", async () => {
+  const { p } = await k8sPage((verb) => (verb === "pods" ? ok(pods(POD("api-1", CRASH), POD("web-1"))) : null));
+  show();
+  p.tick(cx);
+  await cx.last;
+  clearTexts();
+  p.render(cx);
+  assert.ok(Object.keys(handlers()).includes("k8s-overview-crashLooping:on_click"));
+  for (const key of ["Running", "Pending", "Failed", "Succeeded", "notReady"]) assert.ok(Object.keys(handlers()).includes(`k8s-overview-${key}:on_click`), key);
+  handlers()["k8s-overview-crashLooping:on_click"]({}, cx);
+  assert.equal(p.tab, "pods");
+  assert.equal(p.podFilter, "crashLooping");
+  await cx.last;
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("api-1"));
+  assert.ok(!texts().includes("web-1"));
+});
+
+test("the namespace switch lists the cluster's namespaces, its default first", async () => {
+  const { p } = await k8sPage();
+  assert.deepEqual(p.namespaces, ["team", "default", "other"]);
+  p.render(cx);
+  handlers()["k8s-ns:on_click"]({}, cx);
+  p.render(cx);
+  assert.ok(Object.keys(handlers()).includes("k8s-ns-2:on_click"));
+  handlers()["k8s-ns-2:on_click"]({}, cx);
+  assert.equal(p.namespace, "other");
+});
+
+test("a cluster that may not list namespaces takes a typed one", async () => {
+  const { p } = await k8sPage((verb) => (verb === "namespaces" ? { code: 1, stdout: "", stderr: 'Error from server (Forbidden): namespaces is forbidden: User "u" cannot list' } : null));
+  assert.equal(p.nsTyped, true);
+  assert.deepEqual(p.namespaces, ["team"]);
+  p.inputs.namespace.set_value("typed-ns");
+  p.inputs.namespace._on.submit({}, cx);
+  assert.equal(p.namespace, "typed-ns");
+});
+
+test("the chosen namespace is remembered", async () => {
+  const { p } = await k8sPage();
+  p.selectNamespace("other", cx);
+  await cx.last;
+  assert.deepEqual(JSON.parse(localStorage.getItem("dock-k8s.view")), { cluster: "c1", ns: { c1: "other" } });
+  const again = new K8s(); again.init({}, cx);
+  await again.load();
+  assert.equal(again.clusterId, "c1");
+  assert.equal(again.namespace, "other");
+});
+
+test("badge: a crash looping pod gives tone bad", async () => {
+  const { p } = await k8sPage((verb) => (verb === "pods" ? ok(pods(POD("api-1", CRASH), POD("web-1"))) : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  await cx.last;
+  assert.deepEqual(herdr.data.shared.get(BADGE), { count: 1, tone: "bad" });
+  assert.equal(p.rows.pods[0].name, "api-1"); // problems first
+});

@@ -1,0 +1,107 @@
+// The Kubernetes page's lists: Pods (name, ready, status, restarts, owner kind, node, age), Deployments (name,
+// ready/desired, up-to-date, available, age) and Events (type, reason, object, message, count, last seen). Problem rows
+// come first (the parsers sort them) and draw in the warning colour, a failed or crash looping pod in the error colour.
+// Search filters by name (an event by its object), Overview's count by its filter. An empty list says why.
+// `page` is the K8s view: rows, loaded, prevRestarts, search, podFilter, namespace, busy, now(), clearPodFilter(cx).
+import { div } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+import { isBad, isProblem } from "../../shared/k8s/pods.js";
+import { deploymentProblem } from "../../shared/k8s/deployments.js";
+import { podFilter } from "../../shared/k8s/overview.js";
+import { age } from "../../shared/k8s/age.js";
+
+export const WARN = "#d29922";
+export const bad = (t) => t.blocked ?? "#e5484d"; // the Pages badge's "bad" colour
+export const FILTER_NAMES = { Running: "Running", Pending: "Pending", Failed: "Failed", Succeeded: "Succeeded", notReady: "Not ready", crashLooping: "Crash looping" };
+
+const has = (page, text) => text.toLowerCase().includes(page.search.trim().toLowerCase());
+export const agoOf = (ms, now) => (ms ? age(new Date(ms).toISOString(), now) : "");
+
+// The rows each list shows (search and Overview's filter applied).
+export const shownPods = (page) => page.rows.pods.filter((p) => has(page, p.name) && (page.podFilter ? podFilter(page.podFilter)(p) : true));
+export const shownDeployments = (page) => page.rows.deployments.filter((d) => has(page, d.name));
+export const shownEvents = (page) => page.rows.events.filter((e) => has(page, e.object));
+
+// Column `w` px wide, or the rest (`flex`); the cell's text truncates.
+const cell = (col, text, color) => div().flex_none().min_w(0).truncate()
+  .when(Boolean(col.flex), (el) => el.flex_1())
+  .when(!col.flex, (el) => el.w(col.w))
+  .when(Boolean(col.right), (el) => el.text_right())
+  .when(Boolean(color), (el) => el.text_color(color))
+  .child(text);
+
+function titles(t, cols) {
+  return h_flex().h(28).px(12).gap(10).flex_none().items_center().border_b(1).border_color(t.border).text_size(11).text_color(t.dim)
+    .children(cols.map((c) => cell(c, c.title)));
+}
+
+function row(t, id, cols, values, color) {
+  return h_flex().id(id).h(28).px(12).gap(10).flex_none().items_center().border_b(1).border_color(t.border).text_size(12.5)
+    .text_color(color ?? t.foreground).hover((s) => s.bg(t.hover))
+    .children(cols.map((c, i) => cell(c, values[i])));
+}
+
+// Why a list is empty: not loaded yet, nothing in the namespace, or nothing matching.
+function emptyLine(page, t, kind, loaded, total) {
+  const text = !loaded ? (page.busy ? "Loading…" : "") : total === 0 ? `No ${kind} in ${page.namespace}` : `No ${kind} match`;
+  return div().id(`k8s-${kind}-empty`).px(16).py(12).text_size(12.5).text_color(t.dim).child(text);
+}
+
+function list(page, t, kind, cols, rows, loaded, total, above) {
+  return v_flex().id(`k8s-${kind}`).flex_1().min_w(0).min_h(0)
+    .when(Boolean(above), (el) => el.child(above))
+    .child(titles(t, cols))
+    .child(v_flex().flex_1().min_h(0)
+      .child(v_flex().id(`k8s-${kind}-rows`).flex_1().min_h(0).overflow_y_scrollbar()
+        .when(rows.length === 0, (el) => el.child(emptyLine(page, t, kind, loaded, total)))
+        .children(rows)));
+}
+
+const POD_COLS = [
+  { title: "NAME", flex: true }, { title: "READY", w: 52 }, { title: "STATUS", w: 150 }, { title: "RESTARTS", w: 64, right: true },
+  { title: "OWNER", w: 96 }, { title: "NODE", w: 140 }, { title: "AGE", w: 56, right: true },
+];
+
+function filterBar(page, t) {
+  if (!page.podFilter) return null;
+  return h_flex().id("k8s-filter").h(32).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
+    .child(div().text_size(12).text_color(t.dim).child("Filtered:"))
+    .child(h_flex().id("k8s-filter-clear").h(22).px(8).gap(6).items_center().rounded(6).bg(t.selected).cursor_pointer().text_size(12)
+      .tooltip("Show every pod").on_click((_e, cx) => page.clearPodFilter(cx))
+      .child(FILTER_NAMES[page.podFilter] ?? page.podFilter)
+      .child(div().text_color(t.dim).child("×")));
+}
+
+export function podsTable(page, t) {
+  const now = page.now();
+  const rows = shownPods(page).map((p) => {
+    const color = isBad(p.status) ? bad(t) : isProblem(p, page.prevRestarts.get(p.name)) ? WARN : null;
+    return row(t, `k8s-pod-${p.name}`, POD_COLS,
+      [p.name, `${p.ready}/${p.total}`, p.status, String(p.restarts), p.owner?.kind ?? "", p.node, age(p.created, now)], color);
+  });
+  return list(page, t, "pods", POD_COLS, rows, page.loaded.pods, page.rows.pods.length, filterBar(page, t));
+}
+
+const DEPLOY_COLS = [
+  { title: "NAME", flex: true }, { title: "READY", w: 64, right: true }, { title: "UP-TO-DATE", w: 80, right: true },
+  { title: "AVAILABLE", w: 76, right: true }, { title: "AGE", w: 56, right: true },
+];
+
+export function deploymentsTable(page, t) {
+  const now = page.now();
+  const rows = shownDeployments(page).map((d) => row(t, `k8s-deploy-${d.name}`, DEPLOY_COLS,
+    [d.name, `${d.ready}/${d.desired}`, String(d.updated), String(d.available), age(d.created, now)], deploymentProblem(d) ? WARN : null));
+  return list(page, t, "deployments", DEPLOY_COLS, rows, page.loaded.deployments, page.rows.deployments.length);
+}
+
+const EVENT_COLS = [
+  { title: "TYPE", w: 64 }, { title: "REASON", w: 130 }, { title: "OBJECT", w: 200 }, { title: "MESSAGE", flex: true },
+  { title: "COUNT", w: 52, right: true }, { title: "LAST SEEN", w: 72, right: true },
+];
+
+export function eventsTable(page, t) {
+  const now = page.now();
+  const rows = shownEvents(page).map((e, i) => row(t, `k8s-event-${i}`, EVENT_COLS,
+    [e.type, e.reason, e.object, e.message.replace(/\s+/g, " "), String(e.count), agoOf(e.lastSeen, now)], e.type === "Warning" ? WARN : null));
+  return list(page, t, "events", EVENT_COLS, rows, page.loaded.events, page.rows.events.length);
+}
