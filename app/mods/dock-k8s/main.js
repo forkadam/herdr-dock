@@ -480,7 +480,7 @@ function sidebar(page, t) {
 
 // src/mods/dock-k8s/settings-tab.js
 import { div as div2 } from "gpui-kit";
-import { h_flex, v_flex as v_flex2, Input } from "gpui-base";
+import { h_flex, v_flex as v_flex2, Input, Scrollbar } from "gpui-base";
 var WARN = "#d29922";
 var input = (t, state) => Input.new(state).h(34).px(10).rounded(8).border_1().border_color(t.input ?? t.border).bg(t.background).text_size(12.8).text_color(t.foreground);
 function labelled(t, label, hint, body) {
@@ -496,11 +496,21 @@ function clusterRow(page, t, c) {
   const where = `${c.context} \xB7 ${c.namespace} \xB7 ${c.kubeconfig || "default kubeconfig"}`;
   return h_flex().id(`k8s-cluster-${c.id}`).px(10).py(6).gap(8).items_center().rounded(7).border_1().border_color(t.border).child(div2().flex_none().text_size(12.5).font_semibold().child(c.name)).child(div2().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(where)).child(page.button(t, `k8s-cluster-edit-${c.id}`, "Edit", (cx) => page.run(cx, (cx2) => page.startEdit(c.id, cx2)))).child(page.button(t, `k8s-cluster-remove-${c.id}`, "Remove", (cx) => page.removeCluster(c.id, cx)));
 }
-function choice(t, id, label, on, onClick) {
-  return h_flex().id(id).px(10).py(6).items_center().rounded(7).cursor_pointer().border_1().text_size(12.5).border_color(on ? t.accent : t.border).when(on, (el) => el.bg(t.raised ?? t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover))).on_click((_e, cx) => onClick(cx)).child(label);
+function contextRow(t, id, label, onClick) {
+  return h_flex().id(id).flex_none().px(10).py(7).gap(8).items_center().rounded(7).cursor_pointer().border_1().border_color(t.border).text_size(12.5).hover((s) => s.bg(t.hover)).on_click((_e, cx) => onClick(cx)).child(div2().flex_1().min_w(0).truncate().child(label)).child(div2().flex_none().text_color(t.dim).child("\u203A"));
+}
+var NS_ROW = 26;
+var NS_MAX = 200;
+function namespaceRow(t, id, label, on, onClick) {
+  return h_flex().id(id).flex_none().h(NS_ROW).px(8).gap(6).items_center().rounded(5).cursor_pointer().text_size(12.5).when(on, (el) => el.bg(t.raised ?? t.selected).text_color(t.accent)).when(!on, (el) => el.hover((s) => s.bg(t.hover))).on_click((_e, cx) => onClick(cx)).child(div2().flex_1().min_w(0).truncate().child(label)).when(on, (el) => el.child(div2().flex_none().child("\u2713")));
 }
 function contextList(page, t, kubeconfig, contexts) {
-  return v_flex2().gap(6).children(contexts.map((name, i) => choice(t, `k8s-add-ctx-${i}`, name, false, (cx) => page.run(cx, (cx2) => page.pickContext(kubeconfig, name, cx2)))));
+  return v_flex2().gap(6).children(contexts.map((name, i) => contextRow(t, `k8s-add-ctx-${i}`, name, (cx) => page.run(cx, (cx2) => page.pickContext(kubeconfig, name, cx2)))));
+}
+function shownNamespaces(f) {
+  const q = String(f.namespace ?? "").trim();
+  if (q === "" || f.namespaces.includes(q)) return f.namespaces;
+  return f.namespaces.filter((ns) => ns.includes(q));
 }
 function sourceStep(page, t, f) {
   const busy = page.addBusy;
@@ -512,12 +522,13 @@ function sourceStep(page, t, f) {
   )).child(labelled(t, "Or another kubeconfig file", "Choose one, or type its path (macOS's file dialog hides ~/.kube until Cmd+Shift+. is pressed).", v_flex2().gap(6).child(h_flex().gap(8).items_center().child(page.button(t, "k8s-add-file", "Choose file\u2026", (cx) => page.run(cx, (cx2) => page.chooseKubeconfig(cx2)), { enabled: !busy })).child(div2().flex_1().min_w(0).child(input(t, page.inputs.kubeconfigPath))).child(page.button(t, "k8s-add-use", "Use", (cx) => page.run(cx, (cx2) => page.useKubeconfig(page.inputs.kubeconfigPath.value(), cx2)), { enabled: !busy })))));
 }
 function contextStep(page, t, f) {
-  return labelled(t, "Context", `In ${f.kubeconfig}`, contextList(page, t, f.kubeconfig, f.contexts));
+  return labelled(t, "Pick the context to add", `In ${f.kubeconfig}`, contextList(page, t, f.kubeconfig, f.contexts));
 }
 function detailsStep(page, t, f) {
   const editing = Boolean(page.editing);
-  const nsHint = f.namespaces.length > 0 ? "Pick one or type it." : page.addBusy ? "Asking the cluster for its namespaces\u2026" : "Type it (this context can't list namespaces).";
-  return v_flex2().gap(10).child(h_flex().gap(8).items_center().child(div2().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(`Context ${f.context} \xB7 ${f.kubeconfig || "default kubeconfig"}`)).when(editing, (el) => el.child(page.button(t, "k8s-add-change", "Change context\u2026", (cx) => page.run(cx, (cx2) => page.changeContext(cx2)))))).child(labelled(t, "Name", "How the cluster is shown in the page's header.", input(t, page.inputs.clusterName))).child(labelled(t, "Default namespace", nsHint, v_flex2().gap(6).child(input(t, page.inputs.clusterNamespace)).when(f.namespaces.length > 0, (el) => el.child(v_flex2().id("k8s-add-namespaces").max_h(200).overflow_y_scrollbar().gap(4).children(f.namespaces.map((ns, i) => choice(t, `k8s-add-ns-${i}`, ns, f.namespace === ns, (cx) => page.setAddNamespace(ns, cx)))))))).child(h_flex().child(page.button(t, "k8s-add-finish", editing ? "Done" : "Add cluster", (cx) => page.finishAdd(cx), { primary: true })));
+  const shown = shownNamespaces(f);
+  const nsHint = f.namespaces.length > 0 ? `${f.namespaces.length} namespaces: pick one, or type to filter.` : page.addBusy ? "Asking the cluster for its namespaces\u2026" : "Type it (this context can't list namespaces).";
+  return v_flex2().gap(10).child(h_flex().gap(8).items_center().child(div2().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(`Context ${f.context} \xB7 ${f.kubeconfig || "default kubeconfig"}`)).when(editing, (el) => el.child(page.button(t, "k8s-add-change", "Change context\u2026", (cx) => page.run(cx, (cx2) => page.changeContext(cx2)))))).child(labelled(t, "Name", "How the cluster is shown in the page's header.", input(t, page.inputs.clusterName))).child(labelled(t, "Default namespace", nsHint, v_flex2().gap(6).child(input(t, page.inputs.clusterNamespace)).when(f.namespaces.length > 0 && shown.length === 0, (el) => el.child(div2().text_size(11.5).text_color(t.dim).child("No namespace matches; it is added as typed."))).when(shown.length > 0, (el) => el.child(div2().relative().flex_none().h(Math.min(NS_MAX, shown.length * (NS_ROW + 1) + 8)).rounded(8).border_1().border_color(t.border).child(v_flex2().id("k8s-add-namespaces").absolute().inset_0().overflow_y_scroll().p(4).gap(1).children(shown.map((ns) => namespaceRow(t, `k8s-add-ns-${ns}`, ns, f.namespace === ns, (cx) => page.setAddNamespace(ns, cx))))).child(Scrollbar.vertical("k8s-add-namespaces").absolute().inset_0()))))).child(h_flex().child(page.button(t, "k8s-add-finish", editing ? "Done" : "Add cluster", (cx) => page.finishAdd(cx), { primary: true })));
 }
 function addBox(page, t) {
   const f = page.addFlow;
@@ -534,7 +545,7 @@ function toggle(page, t) {
 }
 function settingsTab(page, t) {
   const first = (page.settings?.clusters ?? []).length === 0;
-  return v_flex2().flex_1().min_w(0).min_h(0).when(page.conflict, (el) => el.child(conflictBar(page, t))).child(v_flex2().id("k8s-settings").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().py(24).px(24).child(v_flex2().w_full().max_w(640).gap(18).child(div2().text_size(18).font_semibold().child(first ? "Set up Kubernetes" : "Settings")).when(Boolean(page.problem), (el) => el.child(div2().text_size(11.5).text_color(WARN).child(page.problem))).child(clustersSection(page, t)).child(labelled(t, "Refresh every (s)", "While the page is shown; at least 3.", input(t, page.inputs.refreshSeconds))).child(labelled(t, "Check while hidden", "Keeps the Pages bar badge current.", toggle(page, t))).child(labelled(t, "kubectl timeout (s)", "Per call.", input(t, page.inputs.timeoutSeconds))).child(labelled(t, "kubectl path", "kubectl from PATH, or a full path.", input(t, page.inputs.kubectl))).child(h_flex().gap(8).items_center().child(page.button(t, "k8s-save", page.saving ? "Saving\u2026" : "Save", (cx) => page.run(cx, (cx2) => page.saveSettings(cx2)), { primary: true, enabled: !page.saving })).child(page.button(t, "k8s-revert", "Revert", (cx) => page.run(cx, (cx2) => page.revertDraft(cx2)), { enabled: page.draft.dirty && !page.saving })).child(page.button(t, "k8s-open-json", "Open k8s.json", (cx) => page.openSettingsFile(cx)))).when(Boolean(page.formMessage) && !page.addFlow, (el) => el.child(div2().text_size(12.5).text_color(t.blocked).child(page.formMessage)))));
+  return v_flex2().flex_1().min_w(0).min_h(0).when(page.conflict, (el) => el.child(conflictBar(page, t))).child(v_flex2().id("k8s-settings").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().py(24).px(24).child(v_flex2().flex_none().w_full().max_w(640).gap(18).child(div2().text_size(18).font_semibold().child(first ? "Set up Kubernetes" : "Settings")).when(Boolean(page.problem), (el) => el.child(div2().text_size(11.5).text_color(WARN).child(page.problem))).child(clustersSection(page, t)).child(labelled(t, "Refresh every (s)", "While the page is shown; at least 3.", input(t, page.inputs.refreshSeconds))).child(labelled(t, "Check while hidden", "Keeps the Pages bar badge current.", toggle(page, t))).child(labelled(t, "kubectl timeout (s)", "Per call.", input(t, page.inputs.timeoutSeconds))).child(labelled(t, "kubectl path", "kubectl from PATH, or a full path.", input(t, page.inputs.kubectl))).child(h_flex().gap(8).items_center().child(page.button(t, "k8s-save", page.saving ? "Saving\u2026" : "Save", (cx) => page.run(cx, (cx2) => page.saveSettings(cx2)), { primary: true, enabled: !page.saving })).child(page.button(t, "k8s-revert", "Revert", (cx) => page.run(cx, (cx2) => page.revertDraft(cx2)), { enabled: page.draft.dirty && !page.saving })).child(page.button(t, "k8s-open-json", "Open k8s.json", (cx) => page.openSettingsFile(cx)))).when(Boolean(page.saveMessage), (el) => el.child(div2().text_size(12.5).text_color(t.blocked).child(page.saveMessage))).when(Boolean(page.formMessage) && !page.addFlow, (el) => el.child(div2().text_size(12.5).text_color(t.blocked).child(page.formMessage)))));
 }
 
 // src/mods/dock-k8s/header.js
@@ -842,6 +853,7 @@ var K8s = class extends View {
     this.addBusy = false;
     this.editing = null;
     this.addSeq = 0;
+    this.saveMessage = null;
     this.clusterId = null;
     this.target = null;
     this.namespace = null;
@@ -1028,6 +1040,12 @@ var K8s = class extends View {
   }
   async saveSettings(cx) {
     if (this.saving) return;
+    this.saveMessage = null;
+    if (this.addFlow) {
+      this.saveMessage = "Add or cancel the cluster first";
+      cx.notify();
+      return;
+    }
     const next = { ...this.settings, ...copy(pick(this.draft)) };
     const problem = checkK8sSettings(next) ?? (String(next.kubectl ?? "").trim() === "" ? "kubectl path can't be empty" : null);
     if (problem) {
@@ -1140,6 +1158,7 @@ var K8s = class extends View {
   cancelAdd(cx) {
     this.addSeq++;
     this.addFlow = null;
+    this.saveMessage = null;
     this.editing = null;
     this.addBusy = false;
     this.formMessage = null;
@@ -1174,34 +1193,34 @@ var K8s = class extends View {
       if (seq !== this.addSeq) return;
       if (!r.ok) this.formMessage = r.error;
       else if (r.contexts.length === 0) this.formMessage = `${p} has no contexts`;
+      else if (r.contexts.length === 1) await this.pickContext(p, r.contexts[0], cx);
       else this.addFlow = { step: "context", kubeconfig: p, contexts: r.contexts };
     } finally {
       if (seq === this.addSeq) this.addBusy = false;
     }
   }
-  // A context picked: its namespaces from the cluster (none when it may not list them, or doesn't answer: the
-  // namespace is typed then), "default" pre-filled, the name the context's (an Edit keeps the cluster's name and
-  // namespace). An Edit opened on this context already shows its details: only the list fills in.
+  // A context picked: its name and namespace step opens at once ("default" pre-filled, the name the context's; an
+  // Edit keeps the cluster's name and namespace), then the cluster's namespaces fill its list (none when it may not
+  // list them, or doesn't answer: the namespace is typed then). What was typed meanwhile stays.
   async pickContext(kubeconfig, context, cx) {
     const seq = ++this.addSeq;
     this.formMessage = null;
     this.addBusy = true;
+    const open = this.addFlow;
+    if (!(open?.step === "details" && open.kubeconfig === kubeconfig && open.context === context)) {
+      const name = this.editing?.name ?? context;
+      const namespace = this.editing?.namespace ?? "default";
+      this.addFlow = { step: "details", kubeconfig, context, name, namespace, namespaces: [] };
+      this.inputs.clusterName.set_value(name);
+      this.inputs.clusterNamespace.set_value(namespace);
+    }
     cx.notify();
     try {
       const r = await runKubectl(this.io(), this.callSettings(), { kubeconfig, context, namespace: "" }, namespacesCall());
       if (seq !== this.addSeq) return;
-      const namespaces = r.ok ? parseNamespaces(r.stdout) : [];
       if (!r.ok && r.error.kind !== "forbidden") this.formMessage = r.error.text;
       const f = this.addFlow;
-      if (f?.step === "details" && f.kubeconfig === kubeconfig && f.context === context) {
-        f.namespaces = namespaces;
-        return;
-      }
-      const name = this.editing?.name ?? context;
-      const namespace = this.editing?.namespace ?? "default";
-      this.addFlow = { step: "details", kubeconfig, context, name, namespace, namespaces };
-      this.inputs.clusterName.set_value(name);
-      this.inputs.clusterNamespace.set_value(namespace);
+      if (f?.step === "details" && f.kubeconfig === kubeconfig && f.context === context) f.namespaces = r.ok ? parseNamespaces(r.stdout) : [];
     } finally {
       if (seq === this.addSeq) this.addBusy = false;
     }
@@ -1235,6 +1254,7 @@ var K8s = class extends View {
       this.addFlow = null;
       this.editing = null;
       this.formMessage = null;
+      this.saveMessage = null;
       this.markDirty();
     }
     cx.notify();
