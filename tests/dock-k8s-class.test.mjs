@@ -1144,3 +1144,69 @@ test("hand-edited 0 s refresh and timeout: refreshes 3 s apart, each call with a
   assert.equal(fulls(), 2); // at 0 s and 3 s
   assert.ok(log.length > 0 && log.every((l) => l.includes("--request-timeout=1s")), log.join("\n"));
 });
+
+// Residual fix: every cluster whose target changed forgets its namespace, not only the shown one; an empty or missing
+// k8s.json forgets nothing.
+const TWO_K = [
+  { id: "c1", name: "dev", kubeconfig: "/k/a.yaml", context: "dev", namespace: "team" },
+  { id: "c2", name: "two", kubeconfig: "/k/a.yaml", context: "dev", namespace: "team" },
+];
+async function twoPage() {
+  const r = await k8sPage(() => null, { clusters: TWO_K });
+  r.p.selectCluster("c2", cx);
+  r.p.selectNamespace("old-only", cx);
+  r.p.selectCluster("c1", cx);
+  await settle();
+  assert.deepEqual(remembered(), { cluster: "c1", ns: { c1: "team", c2: "old-only" } });
+  return r;
+}
+
+test("a cluster not shown, removed and replaced under its id, forgets its namespace", async () => {
+  const { p } = await twoPage();
+  p.removeCluster("c2", cx);
+  await p.pickContext("", "new-ctx", cx);
+  p.finishAdd(cx);
+  assert.deepEqual(p.draft.clusters.map((c) => `${c.id}:${c.context}`), ["c1:dev", "c2:new-ctx"]);
+  await p.saveSettings(cx);
+  assert.equal(remembered().ns.c2, undefined);
+  assert.equal(remembered().ns.c1, "team");
+  p.selectCluster("c2", cx);
+  assert.equal(p.namespace, "default");
+  await settle();
+});
+
+test("a cluster not shown whose context an Edit changes forgets its namespace", async () => {
+  const { p } = await twoPage();
+  await p.startEdit("c2", cx);
+  await p.changeContext(cx);
+  await p.pickContext("", "new-ctx", cx);
+  p.setAddNamespace("default", cx);
+  p.finishAdd(cx);
+  await p.saveSettings(cx);
+  assert.equal(remembered().ns.c2, undefined);
+  p.selectCluster("c2", cx);
+  assert.equal(p.cluster().context, "new-ctx");
+  assert.equal(p.namespace, "default");
+  await settle();
+});
+
+test("an empty or missing k8s.json for a moment forgets no namespace", async () => {
+  const { p } = await twoPage();
+  p.selectCluster("c2", cx);
+  p.selectNamespace("other", cx);
+  await settle();
+  const before = remembered();
+  assert.deepEqual(before, { cluster: "c2", ns: { c1: "team", c2: "other" } });
+  const good = JSON.stringify({ v: 1, clusters: TWO_K });
+  for (const gap of ["", "  \n", null]) {
+    if (gap === null) herdr.data.files.delete(settingsPath);
+    else herdr.data.files.set(settingsPath, gap);
+    await p.reloadSettings(cx);
+    assert.equal(p.clusterId, null);
+    assert.deepEqual(remembered(), before, `after ${JSON.stringify(gap)}`);
+    herdr.data.files.set(settingsPath, good);
+    await p.reloadSettings(cx);
+    assert.equal(p.clusterId, "c2");
+    assert.equal(p.namespace, "other");
+  }
+});

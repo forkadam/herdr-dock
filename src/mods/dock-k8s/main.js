@@ -166,21 +166,31 @@ export default class K8s extends View {
     this.seenText = loaded.settingsText;
     this.problem = loaded.problem;
     if (loaded.problem && this.settings !== null) return;
+    const prev = this.settings?.clusters ?? null;
     this.settings = loaded.settings;
-    this.followClusters();
+    this.followClusters(prev);
     this.resetDraft();
   }
 
   // The shown cluster stays while it is still there with the kubeconfig and context it was shown with; else the one
   // this PC showed last (with the namespace last shown in it), else the first one (its default namespace). An id whose
   // kubeconfig or context changed (an Edit, a hand edit, or a removed cluster's id given to a new one) is another
-  // cluster: it starts on its default namespace and the one remembered for it goes. So do the namespaces remembered
-  // for clusters no longer in the file (not when the file couldn't be read: those are the defaults).
-  followClusters() {
+  // cluster: the namespace remembered for it goes, for every cluster (`prev`: the clusters before this change, null
+  // on the first load), and the shown one starts on its default namespace. The namespaces remembered for clusters no
+  // longer in the file go too. None of that while the file is missing, empty or unreadable: those read as the
+  // defaults, with no clusters, and an editor may write the file empty for a moment.
+  followClusters(prev) {
     const clusters = this.settings.clusters;
     const saved = readView();
     const ns = { ...saved.ns };
-    if (!this.problem) for (const id of Object.keys(ns)) if (!clusters.some((c) => c.id === id)) delete ns[id];
+    const real = !this.problem && String(this.settingsText ?? "").replace(/^\uFEFF/, "").trim() !== "";
+    if (real) {
+      const before = new Map((prev ?? []).map((c) => [c.id, targetOf(c)]));
+      for (const id of Object.keys(ns)) {
+        const c = clusters.find((x) => x.id === id);
+        if (!c || (before.has(id) && before.get(id) !== targetOf(c))) delete ns[id];
+      }
+    }
     const cur = clusters.find((c) => c.id === this.clusterId) ?? null;
     const same = cur !== null && targetOf(cur) === this.target;
     if (cur && !same) delete ns[cur.id];
@@ -270,11 +280,12 @@ export default class K8s extends View {
     try {
       const s = await saveK8sSettings(this.io(), next, this.settingsText);
       if (s.ok) {
+        const prev = this.settings.clusters;
         this.settings = next;
         this.settingsText = s.text;
         this.seenText = s.text;
         this.problem = null;
-        this.followClusters();
+        this.followClusters(prev);
         this.resetDraft();
       } else {
         if (s.stale) this.conflict = true;
