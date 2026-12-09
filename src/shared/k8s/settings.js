@@ -1,0 +1,71 @@
+// Kubernetes page settings file and checks (pure: no host or Node imports, so the Herdr mod and a Node CLI can both bundle it).
+import { slashPath } from "../path.js";
+
+export const K8S_DEFAULTS = {
+  v: 1,
+  clusters: [],
+  refreshSeconds: 10,
+  checkHidden: true,
+  logLines: 200,
+  timeoutSeconds: 15,
+  kubectl: "kubectl",
+};
+
+export function k8sPaths(appHome) {
+  const dir = slashPath(appHome) + "/herdr-dock";
+  return { dir, settingsPath: dir + "/k8s.json" };
+}
+
+const kindOf = (v) => (Array.isArray(v) ? "array" : typeof v);
+
+export function parseK8sSettings(text) {
+  const defaults = () => ({ ...K8S_DEFAULTS, clusters: [] });
+  const fail = (error) => ({ ok: false, error, settings: defaults() });
+  const src = String(text ?? "").replace(/^﻿/, "");
+  if (src.trim() === "") return { ok: true, settings: defaults() };
+  let data;
+  try {
+    data = JSON.parse(src);
+  } catch (e) {
+    return fail(`k8s.json is not valid JSON: ${e.message}`);
+  }
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return fail("k8s.json must be a JSON object");
+  for (const key of Object.keys(K8S_DEFAULTS)) {
+    if (key in data && kindOf(data[key]) !== kindOf(K8S_DEFAULTS[key])) {
+      return fail(`${key} must be a ${kindOf(K8S_DEFAULTS[key])}`);
+    }
+  }
+  return { ok: true, settings: { ...defaults(), ...data } };
+}
+
+export function formatK8sSettings(settings) {
+  return JSON.stringify(settings, null, 2) + "\n";
+}
+
+// -> the first problem, or null when the settings can be saved
+export function checkK8sSettings(settings) {
+  const refresh = settings.refreshSeconds;
+  if (!Number.isFinite(refresh) || refresh < 3) return "Refresh must be at least 3 seconds";
+  const timeout = settings.timeoutSeconds;
+  if (!Number.isFinite(timeout) || timeout < 1 || timeout > 120) return "Timeout must be between 1 and 120 seconds";
+  const seen = new Set();
+  const clusters = Array.isArray(settings.clusters) ? settings.clusters : [];
+  for (let i = 0; i < clusters.length; i++) {
+    const c = clusters[i] ?? {};
+    for (const key of ["name", "context", "namespace"]) {
+      if (String(c[key] ?? "").trim() === "") return `Cluster ${i + 1} needs a ${key}`;
+    }
+    const name = String(c.name).trim();
+    if (seen.has(name)) return `Cluster ${i + 1} has the same name as an earlier cluster`;
+    seen.add(name);
+  }
+  return null;
+}
+
+// -> "c<n>", the lowest unused n >= 1
+export function newClusterId(clusters) {
+  const used = new Set((clusters ?? []).map((c) => c.id));
+  let n = 1;
+  while (used.has(`c${n}`)) n++;
+  return `c${n}`;
+}
