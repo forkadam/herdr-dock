@@ -6,10 +6,11 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { age } from "../../shared/k8s/age.js";
-import { WARN, agoOf, bad } from "./tables.js";
+import { WARN, agoOf, bad, scrollContent } from "./tables.js";
 
 export const PANEL_W = 400;
 const LABEL_W = 116;
+const CONDITION_W = 180; // "PodReadyToStartContainers" on one line
 
 const heading = (t, text) => div().pt(12).pb(4).flex_none().text_size(11).text_color(t.dim).child(text);
 const line = (t, text, color) => div().flex_none().text_size(12.5).whitespace_normal().text_color(color ?? t.dim).child(text);
@@ -42,7 +43,7 @@ function podFields(m, t, now) {
 function conditions(m, t) {
   if (m.conditions.length === 0) return [line(t, "None")];
   return m.conditions.map((c) => h_flex().flex_none().gap(10).items_start().text_size(12.5)
-    .child(div().w(LABEL_W).flex_none().text_color(t.foreground).child(c.type))
+    .child(div().w(CONDITION_W).flex_none().truncate().text_color(t.foreground).child(c.type))
     .child(div().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status))
     .child(div().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(c.reason)));
 }
@@ -87,7 +88,7 @@ export function detailPanel(page, t) {
     .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(`· ${page.namespace ?? ""}`))
     .child(page.button(t, "k8s-detail-refresh", "⟳", (cx) => page.run(cx, (cx) => page.reloadDetail(cx)), { tip: d.loading ? "Loading…" : "Load this pod again" }))
     .child(page.button(t, "k8s-detail-close", "×", (cx) => page.closeDetail(cx), { tip: "Close" }));
-  const body = v_flex().id("k8s-detail-body").flex_1().min_h(0).overflow_y_scrollbar().px(14).pb(14)
+  const body = v_flex().px(14).pb(14)
     .when(Boolean(d.error), (el) => el.child(div().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error)))
     .when(m === null && d.loading, (el) => el.child(div().pt(10).child(line(t, "Loading…"))))
     .when(m !== null, (el) => el
@@ -100,5 +101,5 @@ export function detailPanel(page, t) {
       .children(eventLines(d, t, now)));
   return v_flex().id("k8s-detail").w(PANEL_W).flex_none().min_h(0).border_l(1).border_color(t.border)
     .child(top)
-    .child(body);
+    .child(scrollContent("k8s-detail-body", body));
 }

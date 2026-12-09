@@ -7,7 +7,7 @@
 // `page` is the K8s view: rows, loaded, prevRestarts, search, podFilter, namespace, busy, selected, now(),
 // clearPodFilter(cx), openPod(name, cx), run(cx, f).
 import { div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, Scrollbar } from "gpui-base";
 import { isBad, isProblem } from "../../shared/k8s/pods.js";
 import { deploymentProblem } from "../../shared/k8s/deployments.js";
 import { podFilter } from "../../shared/k8s/overview.js";
@@ -25,10 +25,12 @@ export const shownPods = (page) => page.rows.pods.filter((p) => has(page, p.name
 export const shownDeployments = (page) => page.rows.deployments.filter((d) => has(page, d.name));
 export const shownEvents = (page) => page.rows.events.filter((e) => has(page, e.object));
 
-// Column `w` px wide, or the rest (`flex`); the cell's text truncates.
-const cell = (col, text, color) => div().flex_none().min_w(0).truncate()
+// Column `w` px wide, or the rest (`flex`, at least `min`); a `shrink` column gives way first when the page is narrow
+// (the browser beside it, say). The cell's text truncates.
+const cell = (col, text, color) => div().flex_none().min_w(col.min ?? 0).truncate()
   .when(Boolean(col.flex), (el) => el.flex_1())
   .when(!col.flex, (el) => el.w(col.w))
+  .when(Boolean(col.shrink), (el) => el.flex_shrink_1())
   .when(Boolean(col.right), (el) => el.text_right())
   .when(Boolean(color), (el) => el.text_color(color))
   .child(text);
@@ -49,28 +51,45 @@ function row(t, id, cols, values, color, { selected = false, onClick = null } = 
 // Why a list is empty: not loaded yet, nothing in the namespace, or nothing matching.
 function emptyLine(page, t, kind, loaded, total) {
   const text = !loaded ? (page.busy ? "Loading…" : "") : total === 0 ? `No ${kind} in ${page.namespace}` : `No ${kind} match`;
-  return div().id(`k8s-${kind}-empty`).px(16).py(12).text_size(12.5).text_color(t.dim).child(text);
+  return div().id(`k8s-${kind}-empty`).flex_none().px(16).py(12).text_size(12.5).text_color(t.dim).child(text);
 }
 
-function list(page, t, kind, cols, rows, loaded, total, above) {
-  return v_flex().id(`k8s-${kind}`).flex_1().min_w(0).min_h(0)
+// A scrolling area that fills the space it is given: a box that takes the space, `inner` absolutely inside it and
+// scrolling, with a drawn bar (as dock-changes' list). overflow_y_scrollbar on a flex_1 element doesn't get its height
+// in Herdr: beside the detail panel the pod rows spilled over the header. `inner`'s children must be flex_none (they
+// are the rows `handle.scroll_to_item` counts).
+export function scrollArea(id, inner, handle = null) {
+  return div().flex_1().min_w(0).min_h(0).relative()
+    .child(inner.id(id).absolute().inset_0().overflow_y_scroll().when(handle !== null, (el) => el.track_scroll(handle)))
+    .child(Scrollbar.vertical(id).absolute().inset_0());
+}
+
+// scrollArea around one block of content (kept at its own height).
+export const scrollContent = (id, content) => scrollArea(id, v_flex().child(content.flex_none()));
+
+function list(page, t, kind, cols, rows, loaded, total, above, handle = null) {
+  return v_flex().id(`k8s-${kind}`).flex_1().min_w(0).min_h(0).overflow_hidden() // columns too wide are cut, not drawn over the panel
     .when(Boolean(above), (el) => el.child(above))
     .child(titles(t, cols))
-    .child(v_flex().flex_1().min_h(0)
-      .child(v_flex().id(`k8s-${kind}-rows`).flex_1().min_h(0).overflow_y_scrollbar()
-        .when(rows.length === 0, (el) => el.child(emptyLine(page, t, kind, loaded, total)))
-        .children(rows)));
+    .child(scrollArea(`k8s-${kind}-rows`, v_flex()
+      .when(rows.length === 0, (el) => el.child(emptyLine(page, t, kind, loaded, total)))
+      .children(rows), handle));
 }
 
-// `panel`: the column is dropped while the detail panel is open (the panel shows it).
 const POD_COLS = [
-  { title: "NAME", flex: true, get: (p) => p.name },
+  { title: "NAME", flex: true, min: 200, get: (p) => p.name },
   { title: "READY", w: 52, get: (p) => `${p.ready}/${p.total}` },
   { title: "STATUS", w: 150, get: (p) => p.status },
   { title: "RESTARTS", w: 64, right: true, get: (p) => String(p.restarts) },
-  { title: "OWNER", w: 96, panel: true, get: (p) => p.owner?.kind ?? "" },
-  { title: "NODE", w: 140, panel: true, get: (p) => p.node },
+  { title: "OWNER", w: 96, shrink: true, get: (p) => p.owner?.kind ?? "" },
+  { title: "NODE", w: 140, shrink: true, get: (p) => p.node },
   { title: "AGE", w: 56, right: true, get: (p, now) => age(p.created, now) },
+];
+// While the detail panel is open the table is narrow and the panel shows the rest (ready, restarts, owner, node,
+// started).
+const POD_PANEL_COLS = [
+  { title: "NAME", flex: true, min: 120, get: (p) => p.name },
+  { title: "STATUS", w: 110, get: (p) => p.status },
 ];
 
 function filterBar(page, t) {
@@ -86,13 +105,13 @@ function filterBar(page, t) {
 export function podsTable(page, t) {
   const now = page.now();
   const open = page.selected != null;
-  const cols = open ? POD_COLS.filter((c) => !c.panel) : POD_COLS;
+  const cols = open ? POD_PANEL_COLS : POD_COLS;
   const rows = shownPods(page).map((p) => {
     const color = isBad(p.status) ? bad(t) : isProblem(p, page.prevRestarts.get(p.name)) ? WARN : null;
     return row(t, `k8s-pod-${p.name}`, cols, cols.map((c) => c.get(p, now)), color,
       { selected: p.name === page.selected, onClick: (cx) => page.run(cx, (cx) => page.openPod(p.name, cx)) });
   });
-  return list(page, t, "pods", cols, rows, page.loaded.pods, page.rows.pods.length, filterBar(page, t));
+  return list(page, t, "pods", cols, rows, page.loaded.pods, page.rows.pods.length, filterBar(page, t), page.podScroll ?? null);
 }
 
 const DEPLOY_COLS = [

@@ -6,8 +6,8 @@
 // kubeconfig path; a context; a name and a default namespace), which Edit opens on a cluster's details. A pod row opens the detail panel (detail.js) on the
 // right: the pod's JSON then its events, loaded on the click and on the panel's ⟳ (never on the tick).
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, InputState } from "gpui-base";
-import { appHome, checking, exec, home, pickFiles, readTextFile, setShared, theme, window, writeTextFile } from "herdr";
+import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
+import { appHome, checking, exec, home, nextCommand, pickFiles, readTextFile, setShared, theme, window, writeTextFile } from "herdr";
 import { pageShown } from "../_page.js";
 import { slashPath } from "../../shared/path.js";
 import { openUrlCommand } from "../../shared/platform.js";
@@ -19,10 +19,10 @@ import { parsePods, podBadge, sortPods } from "../../shared/k8s/pods.js";
 import { parseEvents } from "../../shared/k8s/events.js";
 import { podDetail } from "../../shared/k8s/detail.js";
 import { dueAction } from "../../shared/k8s/poll.js";
-import { sidebar } from "./sidebar.js";
+import { TABS, sidebar } from "./sidebar.js";
 import { settingsTab } from "./settings-tab.js";
 import { header, switchMenu } from "./header.js";
-import { deploymentsTable, eventsTable, podsTable } from "./tables.js";
+import { deploymentsTable, eventsTable, podsTable, shownPods } from "./tables.js";
 import { overviewTab } from "./overview.js";
 import { detailPanel } from "./detail.js";
 
@@ -92,6 +92,7 @@ export default class K8s extends View {
     this.lastBadgeAt = 0;
     this.badgeClearedNoCluster = false; // the tick cleared the badge for having no cluster
     // Host calls: made here and in event handlers, never in render.
+    this.podScroll = ScrollHandle.new(); // the pod table's position: `next` and `prev` bring the pod into view
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
       this.inputs[key] = InputState.new({ placeholder: String(K8S_DEFAULTS[key]) });
@@ -119,6 +120,32 @@ export default class K8s extends View {
     });
     cx.timer.every(TICK_MS, (cx) => cx.spawn(async (cx) => this.reloadSettings(cx)));
     cx.timer.every(LOOP_MS, (cx) => this.tick(cx)); // does nothing until load() has the settings
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        try { this.command(c, cx); } catch (e) { console.log(`dock-k8s: command ${c} failed: ${msg(e)}`); }
+        cx.notify();
+      }
+    });
+  }
+
+  // Commands (`herdr-app do dock-k8s.<name>`; keys.json can bind them): tab-<overview|pods|deployments|events|settings>,
+  // next / prev (on Pods: the next or previous pod in the table, its panel open), close (the panel), refresh.
+  command(c, cx) {
+    if (c.startsWith("tab-")) {
+      const id = c.slice(4);
+      if (id === "settings" || TABS.some((x) => x.id === id)) this.showTab(id, cx);
+    } else if (c === "next" || c === "prev") {
+      if (this.tab !== "pods") return;
+      const order = shownPods(this).map((x) => x.name);
+      if (order.length === 0) return;
+      const i = order.indexOf(this.selected);
+      const j = i < 0 ? (c === "next" ? 0 : order.length - 1) : Math.min(order.length - 1, Math.max(0, i + (c === "next" ? 1 : -1)));
+      if (order[j] === this.selected) return;
+      this.podScroll.scroll_to_item(j); // the rows are the scroll area's children, in this order
+      this.run(cx, (cx) => this.openPod(order[j], cx));
+    } else if (c === "close") this.closeDetail(cx);
+    else if (c === "refresh") this.refreshNow(cx);
   }
 
   // The clock (tests replace it).
@@ -815,7 +842,9 @@ export default class K8s extends View {
     return v_flex().id("k8s-main").flex_1().min_w(0).min_h(0)
       .child(header(this, t))
       .when(!panel, (el) => el.child(this.body(t)))
-      .when(panel, (el) => el.child(h_flex().id("k8s-split").flex_1().min_w(0).min_h(0)
+      // items_stretch: h_flex centers its children vertically, so the table and the panel got their content's height
+      // (rows spilled over the header, or the table collapsed to its titles) instead of the split's.
+      .when(panel, (el) => el.child(h_flex().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch()
         .child(this.body(t))
         .child(detailPanel(this, t))));
   }

@@ -10,6 +10,7 @@
 // run(cx, f), button(t, id, label, onClick, options).
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Scrollbar } from "gpui-base";
+import { scrollContent } from "./tables.js";
 
 const WARN = "#d29922";
 
@@ -148,8 +149,8 @@ export function settingsTab(page, t) {
   const first = (page.settings?.clusters ?? []).length === 0;
   return v_flex().flex_1().min_w(0).min_h(0)
     .when(page.conflict, (el) => el.child(conflictBar(page, t)))
-    .child(v_flex().id("k8s-settings").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().py(24).px(24)
-      .child(v_flex().flex_none().w_full().max_w(640).gap(18) // flex_none: taller than the tab, it scrolls
+    .child(scrollContent("k8s-settings", v_flex().py(24).px(24)
+      .child(v_flex().w_full().max_w(640).gap(18)
         .child(div().text_size(18).font_semibold().child(first ? "Set up Kubernetes" : "Settings"))
         .when(Boolean(page.problem), (el) => el.child(div().text_size(11.5).text_color(WARN).child(page.problem)))
         .child(clustersSection(page, t))
@@ -162,5 +163,5 @@ export function settingsTab(page, t) {
           .child(page.button(t, "k8s-revert", "Revert", (cx) => page.run(cx, (cx) => page.revertDraft(cx)), { enabled: page.draft.dirty && !page.saving }))
           .child(page.button(t, "k8s-open-json", "Open k8s.json", (cx) => page.openSettingsFile(cx))))
         .when(Boolean(page.saveMessage), (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(page.saveMessage)))
-        .when(Boolean(page.formMessage) && !page.addFlow, (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(page.formMessage)))));
+        .when(Boolean(page.formMessage) && !page.addFlow, (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(page.formMessage))))));
 }

@@ -2,7 +2,7 @@
 // bar, Open k8s.json, and the Add cluster flow (default contexts, Choose file, a typed ~ path, finish).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resetHost, handlers, texts, clearTexts, bgs, clearBgs } from "./fixtures/host-stubs.mjs";
+import { resetHost, handlers, texts, clearTexts, bgs, clearBgs, scrolls } from "./fixtures/host-stubs.mjs";
 import { parseConfig, DEFAULT_CONFIG } from "../src/shared/config.js";
 
 const herdr = await import("herdr");
@@ -1283,4 +1283,45 @@ test("an empty or missing k8s.json for a moment forgets no namespace", async () 
     assert.equal(p.clusterId, "c2");
     assert.equal(p.namespace, "other");
   }
+});
+
+// Commands (`herdr-app do dock-k8s.<name>`, or a key in keys.json): the tabs, the pods one by one, close, refresh.
+test("command tab-<id> shows that tab, an unknown one does nothing", async () => {
+  const { p } = await k8sPage();
+  p.command("tab-events", cx);
+  assert.equal(p.tab, "events");
+  p.command("tab-settings", cx);
+  assert.equal(p.tab, "settings");
+  p.command("tab-nope", cx);
+  assert.equal(p.tab, "settings");
+});
+
+test("commands next and prev open the pods in table order on Pods, close closes the panel", async () => {
+  const { p } = await podsPage();
+  const order = p.rows.pods.map((x) => x.name);
+  p.command("next", cx);
+  assert.equal(p.selected, order[0]);
+  await cx.last;
+  assert.equal(p.detail.model.name, order[0]);
+  p.command("next", cx);
+  assert.equal(p.selected, order[1]);
+  p.command("next", cx); // stays on the last
+  assert.equal(p.selected, order[1]);
+  p.command("prev", cx);
+  assert.equal(p.selected, order[0]);
+  assert.deepEqual(scrolls(), [0, 1, 0]); // each pod opened is brought into view (its row's index in the table)
+  p.command("close", cx);
+  assert.equal(p.selected, null);
+  p.tab = "events";
+  p.command("next", cx); // only on Pods
+  assert.equal(p.selected, null);
+});
+
+test("with the panel open the table keeps NAME and STATUS only (the panel shows the rest)", async () => {
+  const { p } = await podsPage();
+  await p.openPod("web-1", cx);
+  clearTexts();
+  p.render(cx);
+  for (const gone of ["READY", "RESTARTS", "OWNER", "NODE", "AGE"]) assert.ok(!texts().includes(gone), gone);
+  assert.ok(texts().includes("NAME") && texts().includes("STATUS"));
 });

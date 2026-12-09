@@ -5,7 +5,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { overviewModel } from "../../shared/k8s/overview.js";
-import { FILTER_NAMES, WARN, agoOf, bad } from "./tables.js";
+import { FILTER_NAMES, WARN, agoOf, bad, scrollContent } from "./tables.js";
 
 const KEYS = ["Running", "Pending", "Failed", "Succeeded", "notReady", "crashLooping"];
 const TONE = { Failed: "bad", crashLooping: "bad", Pending: "warn", notReady: "warn" };
@@ -32,7 +32,7 @@ export function overviewTab(page, t) {
     .child(div().w(200).flex_none().truncate().child(e.object))
     .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(e.message.replace(/\s+/g, " ")))
     .child(div().w(56).flex_none().text_right().text_color(t.dim).child(agoOf(e.lastSeen, now))));
-  return v_flex().id("k8s-overview").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().p(16).gap(16)
+  return scrollContent("k8s-overview", v_flex().p(16).gap(16)
     .when(!loaded, (el) => el.child(div().text_size(12.5).text_color(t.dim).child(page.busy ? "Loading…" : "")))
     .child(v_flex().gap(8)
       .child(heading(t, `Pods in ${page.namespace}`))
@@ -44,5 +44,5 @@ export function overviewTab(page, t) {
     .child(v_flex().gap(4)
       .child(heading(t, "Warnings in the last hour"))
       .when(warnings.length === 0, (el) => el.child(div().text_size(12.5).text_color(t.dim).child(page.loaded.events ? "None" : "")))
-      .children(warnings));
+      .children(warnings)));
 }

@@ -32,9 +32,11 @@ function countText(page) {
   return page.loaded.pods ? `${page.tab === "pods" ? shownPods(page).length : page.rows.pods.length} pods` : "";
 }
 
-function switchButton(page, t, id, which, label) {
+// On a narrow page (the browser open beside it) the search box gives way first, then the cluster switch; the
+// namespace switch keeps its width (at most 220).
+function switchButton(page, t, id, which, label, shrink) {
   const open = page.menu === which;
-  return h_flex().id(id).h(28).px(10).gap(6).flex_none().max_w(220).items_center().rounded(7).border_1().border_color(t.border)
+  return h_flex().id(id).h(28).px(10).gap(6).flex_shrink(shrink).min_w(64).max_w(220).items_center().rounded(7).border_1().border_color(t.border)
     .text_size(12.5).cursor_pointer().bg(open ? t.selected : t.background).hover((s) => s.bg(t.hover))
     .on_click((_e, cx) => page.toggleMenu(which, cx))
     .child(div().min_w(0).truncate().child(label))
@@ -46,9 +48,9 @@ export function header(page, t) {
   const warnings = warningsLastHour(page.rows.events, page.now());
   const stale = page.error !== null;
   const top = h_flex().id("k8s-header").h(HEADER_H).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
-    .child(switchButton(page, t, "k8s-cluster", "cluster", c?.name ?? ""))
-    .child(switchButton(page, t, "k8s-ns", "ns", `ns: ${page.namespace ?? ""}`))
-    .child(h_flex().id("k8s-search").w(220).h(28).px(8).gap(6).flex_none().items_center().rounded(7).border_1().border_color(t.input ?? t.border)
+    .child(switchButton(page, t, "k8s-cluster", "cluster", c?.name ?? "", 1))
+    .child(switchButton(page, t, "k8s-ns", "ns", `ns: ${page.namespace ?? ""}`, 0))
+    .child(h_flex().id("k8s-search").w(220).min_w(80).h(28).px(8).gap(6).flex_shrink(4).items_center().rounded(7).border_1().border_color(t.input ?? t.border)
       .child(div().flex_none().text_size(12).text_color(t.dim).child("/"))
       .child(Input.new(page.inputs.search).flex_1().h_full().text_size(12.5).text_color(t.foreground)))
     .child(div().flex_1())
