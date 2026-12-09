@@ -81,6 +81,7 @@ export default class K8s extends View {
     this.wasShown = false;
     this.lastFullAt = 0; // 0, not undefined: dueAction subtracts it
     this.lastBadgeAt = 0;
+    this.badgeClearedNoCluster = false; // the tick cleared the badge for having no cluster
     // Host calls: made here and in event handlers, never in render.
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
@@ -419,7 +420,8 @@ export default class K8s extends View {
     return `${this.clusterId}|${this.namespace}|${this.tab}`;
   }
 
-  // The rows, errors and detail of the view shown go (another cluster or namespace).
+  // The rows, errors, detail and Pages badge of the view shown go (another cluster or namespace): the badge never
+  // counts a view that is no longer shown. Called only from handlers and tasks (setShared is a host call).
   clearView() {
     this.rows = emptyRows();
     this.loaded = noneLoaded();
@@ -427,6 +429,7 @@ export default class K8s extends View {
     this.loadedAt = null;
     this.error = null;
     this.detail = null;
+    setShared(BADGE_KEY, null);
   }
 
   selectCluster(id, cx) {
@@ -501,7 +504,14 @@ export default class K8s extends View {
   // when hidden with the check off); a tick while a run is busy does nothing (it isn't queued). While shown it redraws,
   // so "N s ago" counts.
   tick(cx) {
-    if (!this.settings || !this.cluster()) return;
+    if (!this.settings) return;
+    if (!this.cluster()) {
+      // No cluster to count: the badge goes, once (not every second).
+      if (!this.badgeClearedNoCluster) setShared(BADGE_KEY, null);
+      this.badgeClearedNoCluster = true;
+      return;
+    }
+    this.badgeClearedNoCluster = false;
     const shown = pageShown(MOD);
     if (shown && this.nsFor !== this.clusterId) cx.spawn(async (cx) => this.loadNamespaces(cx)); // another cluster after Save
     if (this.busy) {

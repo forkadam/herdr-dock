@@ -628,3 +628,35 @@ test("badge: a crash looping pod gives tone bad", async () => {
   assert.deepEqual(herdr.data.shared.get(BADGE), { count: 1, tone: "bad" });
   assert.equal(p.rows.pods[0].name, "api-1"); // problems first
 });
+
+test("switching namespace on the Events tab clears the old badge", async () => {
+  const { p } = await k8sPage((verb) => (verb === "pods" ? ok(pods(POD("api-1", CRASH))) : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  await cx.last;
+  assert.deepEqual(herdr.data.shared.get(BADGE), { count: 1, tone: "bad" });
+  p.tab = "events"; // Events' refresh asks for no pods, so nothing would set the badge again
+  p.selectNamespace("other", cx);
+  assert.equal(herdr.data.shared.get(BADGE), null);
+  await cx.last;
+  assert.equal(herdr.data.shared.get(BADGE), null);
+});
+
+test("removing the last cluster clears the badge", async () => {
+  const { p, log, advance } = await k8sPage((verb) => (verb === "pods" ? ok(pods(POD("api-1", CRASH))) : null));
+  show();
+  p.tick(cx);
+  await cx.last;
+  assert.deepEqual(herdr.data.shared.get(BADGE), { count: 1, tone: "bad" });
+  herdr.data.files.set(settingsPath, JSON.stringify({ v: 1, clusters: [] }));
+  await p.reloadSettings(cx);
+  assert.equal(p.clusterId, null);
+  assert.equal(herdr.data.shared.get(BADGE), null);
+  herdr.data.shared.set(BADGE, { count: 1, tone: "bad" }); // left by anything else: the tick clears it too
+  log.length = 0;
+  advance(11000);
+  p.tick(cx);
+  assert.equal(herdr.data.shared.get(BADGE), null);
+  assert.equal(log.length, 0);
+});
