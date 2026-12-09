@@ -1,0 +1,109 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  kubectlArgs, contextsArgs, podsCall, deploymentsCall, namespacesCall, eventsCall, podCall, runKubectl, classifyError,
+  PODS_TEMPLATE, DEPLOYMENTS_TEMPLATE, NAMESPACES_TEMPLATE,
+} from "../src/shared/k8s/kubectl.js";
+
+const cluster = (o = {}) => ({ id: "c1", name: "dev", kubeconfig: "", context: "ctx", namespace: "ns1", ...o });
+const ctx = (o = {}) => ({ kubectl: "kubectl", context: "ctx", namespace: "ns1", kubeconfig: "", timeoutS: 15, ...o });
+const fail = (stderr, code = 1) => ({ code, stdout: "", stderr });
+
+test("kubectlArgs without a kubeconfig", () => {
+  assert.deepEqual(kubectlArgs(cluster(), ["get", "ns"], 15), ["--context", "ctx", "--request-timeout=15s", "get", "ns"]);
+});
+
+test("kubectlArgs with a kubeconfig", () => {
+  assert.deepEqual(kubectlArgs(cluster({ kubeconfig: "/k/cfg" }), ["get", "ns"], 7), [
+    "--kubeconfig", "/k/cfg", "--context", "ctx", "--request-timeout=7s", "get", "ns",
+  ]);
+});
+
+test("contextsArgs only adds --kubeconfig when given", () => {
+  assert.deepEqual(contextsArgs(""), ["config", "get-contexts", "-o", "name"]);
+  assert.deepEqual(contextsArgs("/k/cfg"), ["config", "get-contexts", "-o", "name", "--kubeconfig", "/k/cfg"]);
+});
+
+test("calls build their rest arrays", () => {
+  assert.equal(typeof PODS_TEMPLATE, "string");
+  assert.equal(typeof DEPLOYMENTS_TEMPLATE, "string");
+  assert.equal(typeof NAMESPACES_TEMPLATE, "string");
+  assert.deepEqual(podsCall("a"), ["get", "pods", "-n", "a", "-o", "jsonpath=" + PODS_TEMPLATE]);
+  assert.deepEqual(deploymentsCall("a"), ["get", "deployments", "-n", "a", "-o", "jsonpath=" + DEPLOYMENTS_TEMPLATE]);
+  assert.deepEqual(namespacesCall(), ["get", "namespaces", "-o", "jsonpath=" + NAMESPACES_TEMPLATE]);
+  assert.deepEqual(eventsCall("a"), ["get", "events", "-n", "a", "-o", "json"]);
+  assert.deepEqual(eventsCall("a", "x"), [
+    "get", "events", "-n", "a", "--field-selector", "involvedObject.kind=Pod,involvedObject.name=x", "-o", "json",
+  ]);
+  assert.deepEqual(podCall("a", "x"), ["get", "pod", "x", "-n", "a", "-o", "json"]);
+});
+
+test("classifies missing", () => {
+  assert.deepEqual(classifyError(new Error("spawn kubectl ENOENT"), ctx({ kubectl: "/bin/kc" })), {
+    kind: "missing", text: "kubectl not found at /bin/kc (Settings → kubectl path)",
+  });
+});
+
+test("classifies timeout from a rejected exec", () => {
+  assert.deepEqual(classifyError(new Error("command timed out"), ctx()), { kind: "timeout", text: "cluster didn't answer in 15 s" });
+});
+
+test("classifies timeout from stderr", () => {
+  for (const s of ["context deadline exceeded", "Client.Timeout exceeded", "dial tcp: i/o timeout", "Unable to connect to the server"]) {
+    assert.equal(classifyError(fail(s), ctx()).kind, "timeout", s);
+  }
+});
+
+test("classifies no-kubeconfig", () => {
+  assert.deepEqual(classifyError(fail("error: stat /k/cfg: no such file or directory"), ctx({ kubeconfig: "/k/cfg" })), {
+    kind: "no-kubeconfig", text: "kubeconfig not found: /k/cfg",
+  });
+  assert.equal(classifyError(fail("open /other: no such file or directory"), ctx({ kubeconfig: "/k/cfg" })).kind, "other");
+});
+
+test("classifies forbidden", () => {
+  const r = classifyError(fail('Error from server (Forbidden): pods is forbidden: User "u" cannot list\nmore'), ctx());
+  assert.deepEqual(r, { kind: "forbidden", text: 'no permission: Error from server (Forbidden): pods is forbidden: User "u" cannot list' });
+});
+
+test("classifies unauthorized", () => {
+  assert.deepEqual(classifyError(fail("error: You must be logged in to the server (Unauthorized)"), ctx()), {
+    kind: "unauthorized",
+    text: "error: You must be logged in to the server (Unauthorized) — run kubectl --context ctx get ns in a terminal to sign in",
+  });
+});
+
+test("classifies credential plugin failure as unauthorized", () => {
+  const r = classifyError(fail("getting credentials: exec: executable aws failed with exit code 255"), ctx());
+  assert.equal(r.kind, "unauthorized");
+  assert.match(r.text, /^getting credentials: exec: executable aws failed with exit code 255 — run kubectl --context ctx get ns/);
+});
+
+test("classifies no-namespace", () => {
+  assert.deepEqual(classifyError(fail('Error from server (NotFound): namespaces "ns1" not found'), ctx()), {
+    kind: "no-namespace", text: "ns1 doesn't exist on this cluster; pick another",
+  });
+});
+
+test("classifies other", () => {
+  assert.deepEqual(classifyError(fail("\n\nboom\nmore"), ctx()), { kind: "other", text: "boom" });
+  assert.deepEqual(classifyError(fail("", 3), ctx()), { kind: "other", text: "kubectl exit 3" });
+});
+
+test("runKubectl passes the timeout and returns stdout", async () => {
+  const calls = [];
+  const io = { exec: async (cmd, args, opts) => { calls.push([cmd, args, opts]); return { code: 0, stdout: "out", stderr: "" }; } };
+  const settings = { kubectl: "/bin/kc", timeoutSeconds: 10 };
+  assert.deepEqual(await runKubectl(io, settings, cluster(), ["get", "ns"]), { ok: true, stdout: "out" });
+  assert.deepEqual(calls, [["/bin/kc", ["--context", "ctx", "--request-timeout=10s", "get", "ns"], { timeout: 15000 }]]);
+});
+
+test("runKubectl classifies a failed exit and a rejected exec", async () => {
+  const settings = { kubectl: "kubectl", timeoutSeconds: 4 };
+  const bad = await runKubectl({ exec: async () => fail("boom") }, settings, cluster(), ["x"]);
+  assert.deepEqual(bad, { ok: false, error: { kind: "other", text: "boom" } });
+  const rej = await runKubectl({ exec: async () => { throw new Error("spawn ENOENT"); } }, settings, cluster(), ["x"]);
+  assert.equal(rej.error.kind, "missing");
+  const to = await runKubectl({ exec: async () => { throw new Error("timed out"); } }, settings, cluster(), ["x"]);
+  assert.deepEqual(to.error, { kind: "timeout", text: "cluster didn't answer in 4 s" });
+});

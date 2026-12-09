@@ -1,0 +1,69 @@
+// kubectl arguments, calls and error kinds for the Kubernetes page. No host or Node imports: io is handed in.
+// Every call goes through kubectlArgs, so --context and --request-timeout are always set.
+
+// Output formats; Tasks 3-4 pin the real templates.
+export const PODS_TEMPLATE = "";
+export const DEPLOYMENTS_TEMPLATE = "";
+export const NAMESPACES_TEMPLATE = "";
+
+export function kubectlArgs(cluster, rest, timeoutS) {
+  return [
+    ...(cluster.kubeconfig ? ["--kubeconfig", cluster.kubeconfig] : []),
+    "--context", cluster.context,
+    "--request-timeout=" + timeoutS + "s",
+    ...rest,
+  ];
+}
+
+export const contextsArgs = (kubeconfig) => ["config", "get-contexts", "-o", "name", ...(kubeconfig ? ["--kubeconfig", kubeconfig] : [])];
+
+export const podsCall = (ns) => ["get", "pods", "-n", ns, "-o", "jsonpath=" + PODS_TEMPLATE];
+export const deploymentsCall = (ns) => ["get", "deployments", "-n", ns, "-o", "jsonpath=" + DEPLOYMENTS_TEMPLATE];
+export const namespacesCall = () => ["get", "namespaces", "-o", "jsonpath=" + NAMESPACES_TEMPLATE];
+export const eventsCall = (ns, podName) => [
+  "get", "events", "-n", ns,
+  ...(podName ? ["--field-selector", `involvedObject.kind=Pod,involvedObject.name=${podName}`] : []),
+  "-o", "json",
+];
+export const podCall = (ns, name) => ["get", "pod", name, "-n", ns, "-o", "json"];
+
+// -> { kind, text }. `failure` is { code, stdout, stderr } from a finished kubectl, or the Error exec rejected with.
+// c = { kubectl, context, namespace, kubeconfig, timeoutS }
+export function classifyError(failure, c) {
+  const timeout = { kind: "timeout", text: `cluster didn't answer in ${c.timeoutS} s` };
+  if (failure instanceof Error) {
+    return /time/i.test(failure.message)
+      ? timeout
+      : { kind: "missing", text: `kubectl not found at ${c.kubectl} (Settings → kubectl path)` };
+  }
+  const stderr = String(failure?.stderr ?? "");
+  const first = stderr.split("\n").map((l) => l.trim()).find(Boolean) || "";
+  if (/deadline exceeded|Client\.Timeout|i\/o timeout|Unable to connect/.test(stderr)) return timeout;
+  if (/no such file or directory/.test(stderr) && c.kubeconfig && stderr.includes(c.kubeconfig)) {
+    return { kind: "no-kubeconfig", text: `kubeconfig not found: ${c.kubeconfig}` };
+  }
+  if (/Forbidden|forbidden:/.test(stderr)) return { kind: "forbidden", text: `no permission: ${first}` };
+  if (/Unauthorized|getting credentials|exec plugin|You must be logged in/.test(stderr)) {
+    return { kind: "unauthorized", text: `${first} — run kubectl --context ${c.context} get ns in a terminal to sign in` };
+  }
+  if (/namespaces? "[^"]+" not found/.test(stderr)) {
+    return { kind: "no-namespace", text: `${c.namespace} doesn't exist on this cluster; pick another` };
+  }
+  return { kind: "other", text: first || `kubectl exit ${failure?.code}` };
+}
+
+// io.exec(cmd, args, { timeout }) -> { code, stdout, stderr }, or rejects (timeout / program can't start).
+export async function runKubectl(io, settings, cluster, rest) {
+  const c = {
+    kubectl: settings.kubectl, context: cluster.context, namespace: cluster.namespace,
+    kubeconfig: cluster.kubeconfig, timeoutS: settings.timeoutSeconds,
+  };
+  let r;
+  try {
+    r = await io.exec(settings.kubectl, kubectlArgs(cluster, rest, settings.timeoutSeconds), { timeout: (settings.timeoutSeconds + 5) * 1000 });
+  } catch (e) {
+    return { ok: false, error: classifyError(e instanceof Error ? e : new Error(String(e)), c) };
+  }
+  if (r.code === 0) return { ok: true, stdout: r.stdout };
+  return { ok: false, error: classifyError(r, c) };
+}
