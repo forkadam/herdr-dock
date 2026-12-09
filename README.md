@@ -567,8 +567,8 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
   - **Pods** (problems first), **Deployments** and **Events** (Warning first): a table each, with a search box
     (events search by their object). An empty list says why.
   - **Pod detail**: a click on a pod opens a panel beside the table: owner, node, IP, QoS, start time, conditions,
-    each container (image, state, reason, ready, restarts, the last termination's reason and exit code) and the pod's
-    events. It loads on the click and on its ⟳, not on the refresh tick; a failed load shows in the panel.
+    each container (init and sidecar containers first, labelled so; image, state, reason, ready, restarts, the last
+    termination's reason and exit code) and the pod's events. It loads on the click and on its ⟳, not on the refresh tick; a failed load shows in the panel.
 - **One cluster at a time**, with one namespace shown. The header has a cluster menu and a namespace menu (the
   cluster's default namespace to start; the namespaces `kubectl` lists, or type one), the count of the list shown,
   **▲N**, how long ago the rows came, and ⟳ (refresh now). The last cluster, and the namespace last shown for each,

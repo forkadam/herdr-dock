@@ -61,6 +61,41 @@ test("detail: last termination reason and exit code", () => {
   assert.deepEqual(d.containers[0].lastTermination, { reason: "Error", exitCode: 1 });
 });
 
+// One init container that finished, one native sidecar (an init container with restartPolicy Always) crash looping,
+// one main container running.
+const withInit = {
+  metadata: { name: "web-2", namespace: "demo" },
+  spec: {
+    initContainers: [
+      { name: "migrate", image: "img:init" },
+      { name: "proxy", image: "img:side", restartPolicy: "Always" },
+    ],
+    containers: [{ name: "app", image: "img:1" }],
+  },
+  status: {
+    initContainerStatuses: [
+      { name: "migrate", ready: true, restartCount: 0, state: { terminated: { reason: "Completed", exitCode: 0 } } },
+      { name: "proxy", ready: false, restartCount: 4, state: { waiting: { reason: "CrashLoopBackOff" } } },
+    ],
+    containerStatuses: [{ name: "app", ready: true, restartCount: 0, state: { running: { startedAt: "2026-01-01T00:00:00Z" } } }],
+  },
+};
+
+test("detail: init and sidecar containers come first, each with its kind and status", () => {
+  const d = podDetail(JSON.stringify(withInit));
+  assert.deepEqual(d.containers.map((c) => [c.name, c.kind, c.state, c.reason, c.restarts]), [
+    ["migrate", "init", "terminated", "Completed", 0],
+    ["proxy", "sidecar", "waiting", "CrashLoopBackOff", 4],
+    ["app", "main", "running", "", 0],
+  ]);
+  assert.equal(d.containers[0].image, "img:init");
+  assert.equal(d.containers[1].ready, false);
+});
+
+test("detail: a pod with no init containers has only main ones", () => {
+  assert.deepEqual(podDetail(JSON.stringify(pod)).containers.map((c) => c.kind), ["main", "main"]);
+});
+
 test("detail: bad JSON throws", () => {
   assert.throws(() => podDetail("x"), /pod: not JSON/);
 });

@@ -1,6 +1,6 @@
 // The pod detail panel, right of the Pods table (which narrows beside it): the pod's name and namespace with ⟳ and ×;
-// then its owner, node, IP, QoS, start time, conditions, each container (image, state, reason, ready, restarts, the
-// last termination's reason and exit code) and that pod's events. It loads on a row click and on ⟳, never on the
+// then its owner, node, IP, QoS, start time, conditions, each container (init and sidecar ones first, labelled so;
+// image, state, reason, ready, restarts, the last termination's reason and exit code) and that pod's events. It loads on a row click and on ⟳, never on the
 // refresh tick. A failed call shows here; the table and its error are left as they are. `page` is the K8s view:
 // selected, detail, namespace, now(), closeDetail(cx), reloadDetail(cx), run(cx, f), button(...).
 import { div } from "gpui-kit";
@@ -50,7 +50,9 @@ function conditions(m, t) {
 function container(c, t, i) {
   const warn = c.ready ? null : WARN;
   return v_flex().id(`k8s-detail-container-${i}`).flex_none().gap(2).pt(6)
-    .child(div().flex_none().text_size(12.5).font_semibold().text_color(warn ?? t.foreground).child(c.name))
+    .child(h_flex().flex_none().gap(8).items_center()
+      .child(div().min_w(0).truncate().text_size(12.5).font_semibold().text_color(warn ?? t.foreground).child(c.name))
+      .when(c.kind === "init" || c.kind === "sidecar", (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(c.kind))))
     .child(field(t, "Image", c.image))
     .child(field(t, "State", c.state, warn))
     .when(Boolean(c.reason), (el) => el.child(field(t, "Reason", c.reason, warn)))

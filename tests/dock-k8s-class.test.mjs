@@ -882,3 +882,26 @@ test("a saved Remove forgets the removed cluster's namespace", async () => {
   assert.equal(p.clusterId, null);
   assert.equal(remembered().ns.c1, undefined);
 });
+
+// F2: init and sidecar containers in the panel.
+test("the panel labels init and sidecar containers", async () => {
+  const INIT_POD = JSON.stringify({
+    metadata: { name: "web-1", namespace: "team" },
+    spec: { initContainers: [{ name: "migrate", image: "img:init" }, { name: "proxy", image: "img:side", restartPolicy: "Always" }], containers: [{ name: "app", image: "img:app" }] },
+    status: {
+      initContainerStatuses: [
+        { name: "migrate", ready: true, restartCount: 0, state: { terminated: { reason: "Completed", exitCode: 0 } } },
+        { name: "proxy", ready: false, restartCount: 4, state: { waiting: { reason: "CrashLoopBackOff" } } },
+      ],
+      containerStatuses: [{ name: "app", ready: true, restartCount: 0, state: { running: {} } }],
+    },
+  });
+  const { p } = await podsPage((verb, ns, args) => (verb === "pod" ? ok(INIT_POD) : detailAnswer(verb, ns, args)));
+  await p.openPod("web-1", cx);
+  clearTexts();
+  p.render(cx);
+  const t = texts();
+  for (const s of ["migrate", "init", "proxy", "sidecar", "CrashLoopBackOff", "4", "Completed", "app"]) assert.ok(t.includes(s), `${s} in ${t.join(" | ")}`);
+  assert.ok(t.indexOf("migrate") < t.indexOf("proxy") && t.indexOf("proxy") < t.lastIndexOf("app"), t.join(" | "));
+  assert.ok(!t.includes("main"));
+});
