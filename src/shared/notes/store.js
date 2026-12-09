@@ -29,7 +29,7 @@ const parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
 
 // Whether a failed write of `path` was refused as stale. The file's path and its folder's (slash and backslash forms)
 // are taken out of the message first, so a note or folder named "Stale …" isn't mistaken for one.
-function isStale(e, path) {
+export function isStale(e, path) {
   let text = msg(e);
   const p = String(path ?? "");
   for (const x of [p, parentOf(p)]) {
