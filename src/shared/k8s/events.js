@@ -30,4 +30,7 @@ export function parseEvents(jsonText) {
   return events.sort((a, b) => Number(b.type === "Warning") - Number(a.type === "Warning") || b.lastSeen - a.lastSeen);
 }
 
-export const warningsLastHour = (events, nowMs) => events.filter((e) => e.type === "Warning" && nowMs - e.lastSeen <= 3600000).length;
+export const WARNING_WINDOW_MS = 3600000;
+export const isRecentWarning = (e, nowMs) => e.type === "Warning" && nowMs - e.lastSeen <= WARNING_WINDOW_MS;
+
+export const warningsLastHour = (events, nowMs) => events.filter((e) => isRecentWarning(e, nowMs)).length;

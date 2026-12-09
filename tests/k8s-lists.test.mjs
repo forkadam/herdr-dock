@@ -13,7 +13,7 @@ const pod = (o) => ({ name: "p", phase: "Running", status: "Running", ready: 1, 
 
 test("templates are pinned", () => {
   assert.equal(NAMESPACES_TEMPLATE, "{.items[*].metadata.name}");
-  assert.ok(DEPLOYMENTS_TEMPLATE.includes('{"\\t"}') && DEPLOYMENTS_TEMPLATE.endsWith('{"\\n"}{end}'));
+  assert.equal(DEPLOYMENTS_TEMPLATE, String.raw`{range .items[*]}{.metadata.name}{"\t"}{.spec.replicas}{"\t"}{.status.readyReplicas}{"\t"}{.status.updatedReplicas}{"\t"}{.status.availableReplicas}{"\t"}{.metadata.creationTimestamp}{"\n"}{end}`);
 });
 
 test("deployments parse with missing status fields as 0", () => {
@@ -70,6 +70,7 @@ test("events: not JSON throws, object without items is empty", () => {
 test("warnings older than an hour aren't counted", () => {
   const out = parseEvents(evs(ev({ lastTimestamp: ago(59) }), ev({ lastTimestamp: ago(61) }), ev({ type: "Normal", lastTimestamp: ago(1) })));
   assert.equal(warningsLastHour(out, NOW), 1);
+  assert.equal(warningsLastHour(parseEvents(evs(ev({ lastTimestamp: ago(60) }))), NOW), 1);
 });
 
 test("overview counts by phase plus notReady and crashLooping", () => {
