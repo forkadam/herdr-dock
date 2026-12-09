@@ -181,6 +181,8 @@ time, for the whole window (not per space or tab), so a page is never open twice
   first), as cards; click one to go to it. Its Pages badge counts the agents that need you.
 - **Notes** (`dock-notes`) keeps quick notes and a to-do list as Markdown files in a folder you pick, for you and
   your agents. Its Pages badge is the number of open to-dos. See [Notes page](#notes-page).
+- **Kubernetes** (`dock-k8s`) shows a cluster's pods, deployments and events (read-only, through `kubectl`), with a
+  pod's detail beside them. Its Pages badge counts the pods that need a look. See [Kubernetes page](#kubernetes-page).
 - A page mod gets `props().dockRegion === "pages"`. It may show a badge in the Pages bar by setting the shared key
   `dock.page.badge.<its mod id>` (a number, a short string, or `{ "count": 3, "tone": "bad" | "warn" | "info" }`), and can call `showTerminal()` (`src/mods/_page.js`)
   to hand the work area back.
@@ -552,6 +554,84 @@ them when you say "put that in my notes" or "add a to-do: ...". Obsidian is opti
 - **Live updates**: the page watches the notes folder, so a note or to-do written by an agent, or by Obsidian,
   appears without a refresh.
 
+## Kubernetes page
+
+`dock-k8s` is a dock page for looking at a Kubernetes cluster through `kubectl`: pods, deployments and events of one
+namespace, read-only. It needs `kubectl` on the PC (or its path in the settings) and a kubeconfig that already works.
+
+- **Add it** on a PC in the Dock layout dialog (Pages section), like Overview. It isn't in the shared config.
+- **Tabs**: **Overview**, **Pods**, **Deployments**, **Events** and **Settings**. With no cluster yet, Settings opens
+  as "Set up Kubernetes".
+  - **Overview**: pod counts by status (Running, Pending, Failed, Succeeded, Not ready, Crash looping; click one to
+    open Pods filtered by it), the deployments' ready counts, and the newest five Warning events of the last hour.
+  - **Pods** (problems first), **Deployments** and **Events** (Warning first): a table each, with a search box
+    (events search by their object). An empty list says why.
+  - **Pod detail**: a click on a pod opens a panel beside the table: owner, node, IP, QoS, start time, conditions,
+    each container (image, state, reason, ready, restarts, the last termination's reason and exit code) and the pod's
+    events. It loads on the click and on its ⟳, not on the refresh tick; a failed load shows in the panel.
+- **One cluster at a time**, with one namespace shown. The header has a cluster menu and a namespace menu (the
+  cluster's default namespace to start; the namespaces `kubectl` lists, or type one), the count of the list shown,
+  **▲N**, how long ago the rows came, and ⟳ (refresh now). The last cluster, and the namespace last shown for each,
+  are remembered per PC.
+- **▲N** is the number of Warning events in the namespace whose last-seen time is within the last hour.
+- **Refresh**: only while the page is shown, every `refreshSeconds`, one `kubectl` call after another, one refresh at
+  a time (a tick during one does nothing). A reply for a cluster, namespace or tab no longer shown is dropped. When a
+  refresh fails, the last rows stay, marked `stale · Ns ago`, with the error in one line under the header.
+- **The Pages badge**: the number of pods in the namespace that are not healthy, red if one is Failed or crash
+  looping, amber otherwise; none when there are none. While the page is hidden it is kept current by one pods-only
+  call every 60 seconds, unless `checkHidden` is off (then the badge is cleared when you leave the page).
+- **Add cluster** (Settings → Clusters → **Add cluster…**), in three steps:
+  1. **Pick a context**: from **your kubeconfig** (the contexts `kubectl` reads by default: `~/.kube/config`, or the
+     files `$KUBECONFIG` names), or **Choose file…** for another kubeconfig, or type its path and **Use**. On macOS the
+     file dialog hides `~/.kube` until Cmd+Shift+. is pressed.
+  2. In a chosen file, pick one of its contexts.
+  3. Give the cluster a **name** (unique) and a **default namespace** (picked from the cluster's list, or typed when
+     the context can't list namespaces), then **Add cluster**. **Save** writes it to `k8s.json`.
+  - `kubeconfig: ""` means kubectl's default: the `KUBECONFIG` environment variable, else `~/.kube/config`. A path
+    makes every call use `--kubeconfig <path>`.
+- **The page never changes kubectl's state.** Every call carries `--context` and `--request-timeout`, so another
+  terminal's current context is untouched. It never runs `config use-context` or any `config set-*`, and never
+  writes a kubeconfig. It only reads (`get`, `config get-contexts` and the like).
+- **Settings** (one **Save** and one **Revert**; **Open k8s.json** opens the file):
+  - **Clusters**: each with its context, namespace and kubeconfig, and **Remove**.
+  - **Refresh every (s)** (at least 3), **Check while hidden**, **kubectl timeout (s)** (1 to 120). Save is refused
+    with the problem shown while a field is wrong.
+  - Unknown keys in the file are kept on a save. If the file changed on disk while you have unsaved changes, a bar
+    offers **Load file** or **Keep editing**, and a save over the changed file is refused. A file that isn't valid
+    JSON is shown with its error and never overwritten.
+- **Where it lives** (per PC, never in git or `config/dock.json`): `<app home>/herdr-dock/k8s.json`. The page reads it
+  again when it changes, so editing it by hand works. Every key, with its default:
+
+  ```json
+  {
+    "v": 1,
+    "clusters": [
+      { "id": "c1", "name": "My cluster", "kubeconfig": "", "context": "my-context", "namespace": "default" }
+    ],
+    "refreshSeconds": 10,
+    "checkHidden": true,
+    "logLines": 200,
+    "timeoutSeconds": 15,
+    "kubectl": "kubectl"
+  }
+  ```
+
+  `clusters` is empty by default. `logLines` is stored for a later phase and unused for now. `kubectl` is the program
+  to run (a full path if it isn't on `PATH`).
+- **Errors** (shown under the header, or in the panel for a detail):
+
+  | Text | When |
+  |---|---|
+  | `kubectl not found at <path> (Settings → kubectl path)` | the program can't start |
+  | `cluster didn't answer in <n> s` | the call timed out (`timeoutSeconds`) |
+  | `kubeconfig not found: <path>` | the cluster's kubeconfig file is gone |
+  | `<kubectl's message> — run kubectl --context <ctx> get ns in a terminal to sign in` | Unauthorized, or a credentials plugin failed |
+  | `no permission: <kubectl's message>` | Forbidden |
+  | `<namespace> doesn't exist on this cluster; pick another` | the namespace isn't there |
+  | kubectl's first stderr line, or `kubectl exit <code>` | anything else |
+
+- Planned, not in the page yet: logs and restart, ConfigMaps and Secrets, editing.
+
 ## Render
 
 **Render** (`dock-render`, a right-panel mod: its rail icon is the last one) draws what your agent wrote, beside the
@@ -779,7 +859,7 @@ layout and shows a red dot on the toggle, so a half-saved file never breaks your
 - The top bar must contain `dock-core` and can't be hidden (the toggle, Ctrl+Alt+B and config errors live there).
   `dock-spaces`, `dock-agents`, `dock-git`, `dock-quotas` and `dock-pages` can only be placed in the left region.
 - `pages` (optional) holds dock pages: `{ "features": [ { "mod": "dock-overview" } ] }`, features only (no size,
-  never hidden). `dock-overview` and `dock-jira` can only be placed there. See "Dock pages".
+  never hidden). `dock-overview`, `dock-jira`, `dock-notes` and `dock-k8s` can only be placed there. See "Dock pages".
 - A feature is `{ "mod": string, "props"?: object, "size"?: px, "drag"?: boolean }`. With no `size`, it gets
   weight 1 and shares the remaining space. With `"drag": true`, dragging the feature moves the window.
 - The left panel starts with `dock-header` (46 px), like the header in Herdr's `main` layout: the Herdr
