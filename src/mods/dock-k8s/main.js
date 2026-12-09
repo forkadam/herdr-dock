@@ -3,7 +3,8 @@
 // refresh loop (a 1 s tick: the shown kind then events while the page is shown, a pods-only check every 60 s while it
 // is hidden, for the Pages badge); the settings file (<app home>/herdr-dock/k8s.json) with its draft, Save / Revert,
 // the "changed outside this form" bar, and the Add cluster flow (kubectl's default contexts, Choose file…, or a typed
-// kubeconfig path; a context; a name and a default namespace).
+// kubeconfig path; a context; a name and a default namespace). A pod row opens the detail panel (detail.js) on the
+// right: the pod's JSON then its events, loaded on the click and on the panel's ⟳ (never on the tick).
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState } from "gpui-base";
 import { appHome, checking, exec, home, pickFiles, readTextFile, setShared, theme, window, writeTextFile } from "herdr";
@@ -12,16 +13,18 @@ import { slashPath } from "../../shared/path.js";
 import { openUrlCommand } from "../../shared/platform.js";
 import { K8S_DEFAULTS, checkK8sSettings, k8sPaths, newClusterId } from "../../shared/k8s/settings.js";
 import { loadK8sSettings, saveK8sSettings } from "../../shared/k8s/store.js";
-import { classifyError, contextsArgs, deploymentsCall, eventsCall, namespacesCall, podsCall, runKubectl } from "../../shared/k8s/kubectl.js";
+import { classifyError, contextsArgs, deploymentsCall, eventsCall, namespacesCall, podCall, podsCall, runKubectl } from "../../shared/k8s/kubectl.js";
 import { parseDeployments, parseNamespaces } from "../../shared/k8s/deployments.js";
 import { parsePods, podBadge, sortPods } from "../../shared/k8s/pods.js";
 import { parseEvents } from "../../shared/k8s/events.js";
+import { podDetail } from "../../shared/k8s/detail.js";
 import { dueAction } from "../../shared/k8s/poll.js";
 import { sidebar } from "./sidebar.js";
 import { settingsTab } from "./settings-tab.js";
 import { header, switchMenu } from "./header.js";
 import { deploymentsTable, eventsTable, podsTable } from "./tables.js";
 import { overviewTab } from "./overview.js";
+import { detailPanel } from "./detail.js";
 
 const MOD = "dock-k8s";
 const BADGE_KEY = `dock.page.badge.${MOD}`;
@@ -77,7 +80,9 @@ export default class K8s extends View {
     this.nsSeq = 0;
     this.nsFor = null; // the cluster the namespace list was asked of (a tick asks again for another)
     this.menu = null; // the switch list open: "cluster" | "ns" | null
-    this.detail = null; // the pod detail panel (Task 8)
+    this.selected = null; // the pod the detail panel is open on; null: closed
+    this.detail = null; // { loading, model (podDetail), events (parseEvents), error (text) } of `selected`
+    this.detailSeq = 0; // the latest detail load; an older one's replies are dropped
     this.wasShown = false;
     this.lastFullAt = 0; // 0, not undefined: dueAction subtracts it
     this.lastBadgeAt = 0;
@@ -428,7 +433,7 @@ export default class K8s extends View {
     this.prevRestarts = new Map();
     this.loadedAt = null;
     this.error = null;
-    this.detail = null;
+    this.dropDetail();
     setShared(BADGE_KEY, null);
   }
 
@@ -496,6 +501,72 @@ export default class K8s extends View {
   toggleMenu(which, cx) {
     this.menu = this.menu === which ? null : which;
     cx.notify();
+  }
+
+  // ---- the pod detail ----
+
+  // The cluster and namespace part of viewKey(): a detail reply is used only while it is the same (the tab may change).
+  placeKey() {
+    return `${this.clusterId}|${this.namespace}`;
+  }
+
+  // A pod row clicked: the panel opens on it and loads it (a newer click takes over from a load still running).
+  async openPod(name, cx) {
+    if (!this.cluster() || !name) return;
+    this.selected = name;
+    await this.loadDetail(cx);
+  }
+
+  // The panel's ⟳.
+  async reloadDetail(cx) {
+    if (this.selected) await this.loadDetail(cx);
+  }
+
+  // The panel's ×.
+  closeDetail(cx) {
+    this.dropDetail();
+    cx.notify();
+  }
+
+  // The panel closes and a load still running is dropped.
+  dropDetail() {
+    this.selected = null;
+    this.detail = null;
+    this.detailSeq++;
+  }
+
+  // The selected pod's JSON, then its events, one call after the other. Each reply is used only while the same pod is
+  // selected in the same cluster and namespace and no newer load has started. A failed call or text that doesn't
+  // parse shows in the panel; the table, its rows and its error are not touched. ⟳ keeps the pod shown until the
+  // new one comes.
+  async loadDetail(cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    if (!c || !name) return;
+    const ns = this.namespace;
+    const place = this.placeKey();
+    const seq = ++this.detailSeq;
+    const kept = this.detail?.model?.name === name ? this.detail : null;
+    this.detail = { loading: true, model: kept?.model ?? null, events: kept?.events ?? null, error: null };
+    cx.notify();
+    const current = () => seq === this.detailSeq && this.selected === name && this.placeKey() === place;
+    const at = { ...c, namespace: ns };
+    try {
+      const r = await runKubectl(this.io(), this.settings, at, podCall(ns, name));
+      if (!current()) return;
+      if (!r.ok) { this.detail.error = r.error.text; return; }
+      this.detail.model = podDetail(r.stdout);
+      cx.notify();
+      const e = await runKubectl(this.io(), this.settings, at, eventsCall(ns, name));
+      if (!current()) return;
+      if (!e.ok) { this.detail.error = e.error.text; return; }
+      this.detail.events = parseEvents(e.stdout);
+    } catch (err) {
+      if (current()) this.detail.error = msg(err);
+    } finally {
+      if (current()) this.detail.loading = false;
+      cx.notify();
+    }
   }
 
   // ---- the refresh loop ----
@@ -633,9 +704,13 @@ export default class K8s extends View {
   main(t) {
     if (this.tab === "settings") return settingsTab(this, t);
     if (!this.cluster()) return this.noClusters(t);
+    const panel = this.tab === "pods" && this.selected !== null; // the table narrows beside it
     return v_flex().id("k8s-main").flex_1().min_w(0).min_h(0)
       .child(header(this, t))
-      .child(this.body(t));
+      .when(!panel, (el) => el.child(this.body(t)))
+      .when(panel, (el) => el.child(h_flex().id("k8s-split").flex_1().min_w(0).min_h(0)
+        .child(this.body(t))
+        .child(detailPanel(this, t))));
   }
 
   render() {

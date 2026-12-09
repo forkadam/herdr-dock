@@ -1,8 +1,11 @@
 // The Kubernetes page's lists: Pods (name, ready, status, restarts, owner kind, node, age), Deployments (name,
 // ready/desired, up-to-date, available, age) and Events (type, reason, object, message, count, last seen). Problem rows
 // come first (the parsers sort them) and draw in the warning colour, a failed or crash looping pod in the error colour.
-// Search filters by name (an event by its object), Overview's count by its filter. An empty list says why.
-// `page` is the K8s view: rows, loaded, prevRestarts, search, podFilter, namespace, busy, now(), clearPodFilter(cx).
+// Search filters by name (an event by its object), Overview's count by its filter. An empty list says why. A pod row
+// opens the detail panel (detail.js); while it is open that row stays highlighted and the table drops the columns the
+// panel shows (owner, node).
+// `page` is the K8s view: rows, loaded, prevRestarts, search, podFilter, namespace, busy, selected, now(),
+// clearPodFilter(cx), openPod(name, cx), run(cx, f).
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { isBad, isProblem } from "../../shared/k8s/pods.js";
@@ -35,9 +38,11 @@ function titles(t, cols) {
     .children(cols.map((c) => cell(c, c.title)));
 }
 
-function row(t, id, cols, values, color) {
+function row(t, id, cols, values, color, { selected = false, onClick = null } = {}) {
   return h_flex().id(id).h(28).px(12).gap(10).flex_none().items_center().border_b(1).border_color(t.border).text_size(12.5)
     .text_color(color ?? t.foreground).hover((s) => s.bg(t.hover))
+    .when(selected, (el) => el.bg(t.selected))
+    .when(Boolean(onClick), (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)))
     .children(cols.map((c, i) => cell(c, values[i])));
 }
 
@@ -57,9 +62,15 @@ function list(page, t, kind, cols, rows, loaded, total, above) {
         .children(rows)));
 }
 
+// `panel`: the column is dropped while the detail panel is open (the panel shows it).
 const POD_COLS = [
-  { title: "NAME", flex: true }, { title: "READY", w: 52 }, { title: "STATUS", w: 150 }, { title: "RESTARTS", w: 64, right: true },
-  { title: "OWNER", w: 96 }, { title: "NODE", w: 140 }, { title: "AGE", w: 56, right: true },
+  { title: "NAME", flex: true, get: (p) => p.name },
+  { title: "READY", w: 52, get: (p) => `${p.ready}/${p.total}` },
+  { title: "STATUS", w: 150, get: (p) => p.status },
+  { title: "RESTARTS", w: 64, right: true, get: (p) => String(p.restarts) },
+  { title: "OWNER", w: 96, panel: true, get: (p) => p.owner?.kind ?? "" },
+  { title: "NODE", w: 140, panel: true, get: (p) => p.node },
+  { title: "AGE", w: 56, right: true, get: (p, now) => age(p.created, now) },
 ];
 
 function filterBar(page, t) {
@@ -74,12 +85,14 @@ function filterBar(page, t) {
 
 export function podsTable(page, t) {
   const now = page.now();
+  const open = page.selected != null;
+  const cols = open ? POD_COLS.filter((c) => !c.panel) : POD_COLS;
   const rows = shownPods(page).map((p) => {
     const color = isBad(p.status) ? bad(t) : isProblem(p, page.prevRestarts.get(p.name)) ? WARN : null;
-    return row(t, `k8s-pod-${p.name}`, POD_COLS,
-      [p.name, `${p.ready}/${p.total}`, p.status, String(p.restarts), p.owner?.kind ?? "", p.node, age(p.created, now)], color);
+    return row(t, `k8s-pod-${p.name}`, cols, cols.map((c) => c.get(p, now)), color,
+      { selected: p.name === page.selected, onClick: (cx) => page.run(cx, (cx) => page.openPod(p.name, cx)) });
   });
-  return list(page, t, "pods", POD_COLS, rows, page.loaded.pods, page.rows.pods.length, filterBar(page, t));
+  return list(page, t, "pods", cols, rows, page.loaded.pods, page.rows.pods.length, filterBar(page, t));
 }
 
 const DEPLOY_COLS = [

@@ -2,7 +2,7 @@
 // bar, Open k8s.json, and the Add cluster flow (default contexts, Choose file, a typed ~ path, finish).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { resetHost, handlers, texts, clearTexts } from "./fixtures/host-stubs.mjs";
+import { resetHost, handlers, texts, clearTexts, bgs, clearBgs } from "./fixtures/host-stubs.mjs";
 import { parseConfig, DEFAULT_CONFIG } from "../src/shared/config.js";
 
 const herdr = await import("herdr");
@@ -659,4 +659,153 @@ test("removing the last cluster clears the badge", async () => {
   p.tick(cx);
   assert.equal(herdr.data.shared.get(BADGE), null);
   assert.equal(log.length, 0);
+});
+
+// ---- Task 8: the pod detail panel ----
+
+// `kubectl get pod <name> -o json` for a pod whose one container was OOM killed and now crash loops.
+const POD_JSON = (name) => JSON.stringify({
+  metadata: { name, namespace: "team", ownerReferences: [{ kind: "ReplicaSet", name: "web-66b" }] },
+  spec: { nodeName: "node-a", containers: [{ name: "app", image: "registry.example/app:1.2" }] },
+  status: {
+    podIP: "10.0.0.5", qosClass: "Burstable", startTime: "2026-06-01T10:00:00Z",
+    conditions: [{ type: "Ready", status: "False", reason: "ContainersNotReady" }],
+    containerStatuses: [{ name: "app", ready: false, restartCount: 14, state: { waiting: { reason: "CrashLoopBackOff" } },
+      lastState: { terminated: { reason: "OOMKilled", exitCode: 137 } } }],
+  },
+});
+const POD_EVENT = (name) => ({ type: "Warning", reason: "BackOff", involvedObject: { kind: "Pod", name }, message: `Back-off restarting ${name}`, count: 3, lastTimestamp: new Date(T0 - 120000).toISOString() });
+const isPodEvents = (args) => args.includes("--field-selector");
+// The pod's JSON and its events (by the pod named in the field selector), else k8sPage's defaults.
+const detailAnswer = (verb, _ns, args) => {
+  if (verb === "pod") return ok(POD_JSON(args[args.indexOf("pod") + 1]));
+  if (verb === "events" && isPodEvents(args)) return ok(EVENTS(POD_EVENT(args[args.indexOf("--field-selector") + 1].split("involvedObject.name=")[1])));
+  return null;
+};
+
+// A page on Pods with its rows loaded (web-1, api-1).
+async function podsPage(answer = detailAnswer) {
+  const r = await k8sPage((verb, ns, args) => answer(verb, ns, args) ?? (verb === "pods" ? ok(pods(POD("web-1"), POD("api-1"))) : null));
+  r.p.tab = "pods";
+  show();
+  r.p.tick(cx);
+  await cx.last;
+  r.log.length = 0;
+  return r;
+}
+
+test("clicking a pod loads its JSON and its events", async () => {
+  const { p, log } = await podsPage();
+  p.render(cx);
+  handlers()["k8s-pod-web-1:on_click"]({}, cx);
+  assert.equal(p.selected, "web-1");
+  await cx.last;
+  assert.deepEqual(log, [
+    `${FLAGS} get pod web-1 -n team -o json`,
+    `${FLAGS} get events -n team --field-selector involvedObject.kind=Pod,involvedObject.name=web-1 -o json`,
+  ]);
+  assert.equal(p.detail.loading, false);
+  assert.equal(p.detail.error, null);
+  assert.equal(p.detail.model.name, "web-1");
+  assert.deepEqual(p.detail.events.map((e) => e.reason), ["BackOff"]);
+  clearBgs();
+  clearTexts();
+  p.render(cx);
+  assert.equal(bgs()["k8s-pod-web-1"], "selected"); // the pod's row stays highlighted
+  assert.notEqual(bgs()["k8s-pod-api-1"], "selected");
+  assert.ok(texts().includes("Back-off restarting web-1"), texts().join(" | "));
+  assert.ok(!texts().includes("NODE")); // the table narrows: the panel shows owner and node
+  assert.ok(Object.keys(handlers()).includes("k8s-detail-close:on_click"));
+  assert.ok(Object.keys(handlers()).includes("k8s-detail-refresh:on_click"));
+});
+
+test("the panel shows containers and last termination", async () => {
+  const { p } = await podsPage();
+  await p.openPod("web-1", cx);
+  clearTexts();
+  p.render(cx);
+  for (const s of ["ReplicaSet web-66b", "node-a", "10.0.0.5", "Burstable", "Ready", "ContainersNotReady", "app", "registry.example/app:1.2",
+    "waiting", "CrashLoopBackOff", "14", "OOMKilled", "137"]) assert.ok(texts().includes(s), `${s} in ${texts().join(" | ")}`);
+});
+
+test("close drops the detail", async () => {
+  const { p } = await podsPage();
+  await p.openPod("web-1", cx);
+  p.render(cx);
+  handlers()["k8s-detail-close:on_click"]({}, cx);
+  assert.equal(p.selected, null);
+  assert.equal(p.detail, null);
+  clearBgs();
+  clearTexts();
+  p.render(cx);
+  assert.notEqual(bgs()["k8s-pod-web-1"], "selected");
+  assert.ok(!texts().includes("OOMKilled"));
+  assert.ok(!texts().includes("Burstable"));
+  assert.ok(texts().includes("NODE")); // the table is full width again
+});
+
+test("switching namespace closes the panel, and a late reply is dropped", async () => {
+  const held = [];
+  const { p } = await podsPage((verb, ns, args) => (verb === "pod" ? new Promise((r) => held.push(r)) : detailAnswer(verb, ns, args)));
+  const opening = p.openPod("web-1", cx);
+  await settle();
+  assert.equal(held.length, 1);
+  assert.equal(p.detail.loading, true);
+  p.selectNamespace("other", cx);
+  assert.equal(p.selected, null);
+  assert.equal(p.detail, null);
+  held[0](ok(POD_JSON("web-1")));
+  await opening;
+  await settle();
+  assert.equal(p.selected, null);
+  assert.equal(p.detail, null);
+});
+
+test("a detail error shows in the panel, the table stays", async () => {
+  const { p } = await podsPage((verb, ns, args) => (verb === "pod" ? ok("oops") : detailAnswer(verb, ns, args)));
+  const rows = p.rows.pods;
+  await p.openPod("web-1", cx);
+  assert.equal(p.detail.error, "pod: not JSON");
+  assert.equal(p.detail.loading, false);
+  assert.equal(p.error, null);
+  assert.equal(p.rows.pods, rows);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("pod: not JSON"), texts().join(" | "));
+  assert.ok(texts().includes("web-1"));
+  assert.ok(texts().includes("api-1"));
+});
+
+test("opening another pod while one loads: the newer wins", async () => {
+  const held = [];
+  const { p } = await podsPage((verb, ns, args) => (verb === "pod" && args.includes("web-1") ? new Promise((r) => held.push(r)) : detailAnswer(verb, ns, args)));
+  const first = p.openPod("web-1", cx);
+  await settle();
+  await p.openPod("api-1", cx);
+  assert.equal(p.detail.model.name, "api-1");
+  held[0](ok(POD_JSON("web-1")));
+  await first;
+  assert.equal(p.selected, "api-1");
+  assert.equal(p.detail.model.name, "api-1");
+  assert.deepEqual(p.detail.events.map((e) => e.message), ["Back-off restarting api-1"]);
+});
+
+test("a tick doesn't re-fetch the detail; ⟳ reloads it", async () => {
+  const { p, log, advance } = await podsPage();
+  await p.openPod("web-1", cx);
+  log.length = 0;
+  advance(11000);
+  p.tick(cx);
+  await cx.last;
+  assert.ok(log.length > 0);
+  assert.ok(!log.some((l) => l.includes(" get pod ") || l.includes("--field-selector")), log.join("\n"));
+  log.length = 0;
+  p.render(cx);
+  handlers()["k8s-detail-refresh:on_click"]({}, cx);
+  await cx.last;
+  assert.deepEqual(log, [
+    `${FLAGS} get pod web-1 -n team -o json`,
+    `${FLAGS} get events -n team --field-selector involvedObject.kind=Pod,involvedObject.name=web-1 -o json`,
+  ]);
+  assert.equal(p.detail.model.name, "web-1");
 });
