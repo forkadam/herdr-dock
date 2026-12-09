@@ -3,7 +3,7 @@
 // refresh loop (a 1 s tick: the shown kind then events while the page is shown, a pods-only check every 60 s while it
 // is hidden, for the Pages badge); the settings file (<app home>/herdr-dock/k8s.json) with its draft, Save / Revert,
 // the "changed outside this form" bar, and the Add cluster flow (kubectl's default contexts, Choose file…, or a typed
-// kubeconfig path; a context; a name and a default namespace). A pod row opens the detail panel (detail.js) on the
+// kubeconfig path; a context; a name and a default namespace), which Edit opens on a cluster's details. A pod row opens the detail panel (detail.js) on the
 // right: the pod's JSON then its events, loaded on the click and on the panel's ⟳ (never on the tick).
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState } from "gpui-base";
@@ -61,6 +61,7 @@ export default class K8s extends View {
     //      | { step: "details", kubeconfig, context, name, namespace, namespaces }
     this.addFlow = null;
     this.addBusy = false; // a kubectl call of the Add flow is running
+    this.editing = null; // the Add box edits a cluster: { id, kubeconfig, name, namespace } (null: it adds one)
     this.addSeq = 0; // the latest Add step; an older one that finishes later gives way
     this.clusterId = null; // the cluster shown
     this.target = null; // its kubeconfig and context when it was shown (targetOf): the same id with others is another cluster
@@ -248,6 +249,7 @@ export default class K8s extends View {
   async revertDraft(cx) {
     this.formMessage = null;
     this.addFlow = null;
+    this.editing = null;
     this.applyLoaded(await loadK8sSettings(this.io()));
     this.resetDraft(); // also when the file is broken (applyLoaded kept the last good settings)
     cx.notify();
@@ -295,6 +297,7 @@ export default class K8s extends View {
   }
 
   removeCluster(id, cx) {
+    if (this.editing?.id === id) this.cancelAdd(cx); // the cluster being edited goes
     this.draft.clusters = this.draft.clusters.filter((c) => c.id !== id);
     this.markDirty();
     this.formMessage = null;
@@ -327,10 +330,37 @@ export default class K8s extends View {
   // Add: the box opens at once, then kubectl's default contexts fill it (none when kubectl fails, with why in their
   // place, so Choose file and a typed path still work).
   async startAdd(cx) {
+    this.editing = null;
+    await this.openSource(cx);
+  }
+
+  // Edit: the Add box opens on cluster `id`'s details, prefilled (its namespaces are asked for meanwhile); finishing
+  // it replaces that cluster in the draft (same place, same id), and Save writes it, as for Add.
+  async startEdit(id, cx) {
+    const c = this.draft.clusters.find((x) => x.id === id);
+    if (!c) return;
+    const kubeconfig = c.kubeconfig || "";
+    this.editing = { id, kubeconfig, name: c.name, namespace: c.namespace };
+    this.addFlow = { step: "details", kubeconfig, context: c.context, name: c.name, namespace: c.namespace, namespaces: [] };
+    this.inputs.clusterName.set_value(c.name);
+    this.inputs.clusterNamespace.set_value(c.namespace);
+    await this.pickContext(kubeconfig, c.context, cx);
+  }
+
+  // Edit's Change context…: back to the first step, keeping the name and namespace typed so far.
+  async changeContext(cx) {
+    const f = this.addFlow;
+    if (!this.editing || f?.step !== "details") return;
+    this.editing.name = f.name;
+    this.editing.namespace = f.namespace;
+    await this.openSource(cx);
+  }
+
+  async openSource(cx) {
     const seq = ++this.addSeq;
     this.addFlow = { step: "source", contexts: [], error: null };
     this.formMessage = null;
-    this.inputs.kubeconfigPath.set_value("");
+    this.inputs.kubeconfigPath.set_value(this.editing?.kubeconfig ?? "");
     this.addBusy = true;
     cx.notify();
     try {
@@ -345,6 +375,7 @@ export default class K8s extends View {
   cancelAdd(cx) {
     this.addSeq++;
     this.addFlow = null;
+    this.editing = null;
     this.addBusy = false;
     this.formMessage = null;
     cx.notify();
@@ -385,7 +416,8 @@ export default class K8s extends View {
   }
 
   // A context picked: its namespaces from the cluster (none when it may not list them, or doesn't answer: the
-  // namespace is typed then), "default" pre-filled, the name the context's.
+  // namespace is typed then), "default" pre-filled, the name the context's (an Edit keeps the cluster's name and
+  // namespace). An Edit opened on this context already shows its details: only the list fills in.
   async pickContext(kubeconfig, context, cx) {
     const seq = ++this.addSeq;
     this.formMessage = null;
@@ -396,9 +428,16 @@ export default class K8s extends View {
       if (seq !== this.addSeq) return;
       const namespaces = r.ok ? parseNamespaces(r.stdout) : [];
       if (!r.ok && r.error.kind !== "forbidden") this.formMessage = r.error.text;
-      this.addFlow = { step: "details", kubeconfig, context, name: context, namespace: "default", namespaces };
-      this.inputs.clusterName.set_value(context);
-      this.inputs.clusterNamespace.set_value("default");
+      const f = this.addFlow;
+      if (f?.step === "details" && f.kubeconfig === kubeconfig && f.context === context) {
+        f.namespaces = namespaces; // what was typed meanwhile stays
+        return;
+      }
+      const name = this.editing?.name ?? context;
+      const namespace = this.editing?.namespace ?? "default";
+      this.addFlow = { step: "details", kubeconfig, context, name, namespace, namespaces };
+      this.inputs.clusterName.set_value(name);
+      this.inputs.clusterNamespace.set_value(namespace);
     } finally {
       if (seq === this.addSeq) this.addBusy = false;
     }
@@ -417,19 +456,25 @@ export default class K8s extends View {
     cx.notify();
   }
 
-  // The cluster goes into the draft (Save writes it).
+  // The cluster goes into the draft (Save writes it): added at the end, or, for an Edit, in the edited one's place
+  // with its id (and any other keys it has).
   finishAdd(cx) {
     const f = this.addFlow;
     if (f?.step !== "details") return;
+    const editId = this.editing?.id ?? null;
     const name = String(f.name ?? "").trim();
     const namespace = String(f.namespace ?? "").trim();
     if (name === "") this.formMessage = "Give the cluster a name";
     else if (namespace === "") this.formMessage = "Give a default namespace";
-    else if (this.draft.clusters.some((c) => c.name === name)) this.formMessage = `A cluster is already named ${name}`;
+    else if (this.draft.clusters.some((c) => c.name === name && c.id !== editId)) this.formMessage = `A cluster is already named ${name}`;
     else {
-      this.draft.clusters = [...this.draft.clusters, { id: newClusterId(this.draft.clusters), name, kubeconfig: f.kubeconfig, context: f.context, namespace }];
+      const entry = { name, kubeconfig: f.kubeconfig, context: f.context, namespace };
+      this.draft.clusters = editId !== null
+        ? this.draft.clusters.map((c) => (c.id === editId ? { ...c, ...entry } : c))
+        : [...this.draft.clusters, { id: newClusterId(this.draft.clusters), ...entry }];
       this.addSeq++;
       this.addFlow = null;
+      this.editing = null;
       this.formMessage = null;
       this.markDirty();
     }

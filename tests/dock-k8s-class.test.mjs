@@ -1007,3 +1007,106 @@ test("Add when kubectl lists no contexts still says so", async () => {
   p.render(cx);
   assert.ok(texts().includes("kubectl listed no contexts"), texts().join(" | "));
 });
+
+// F5: Edit per cluster.
+const TWO = JSON.stringify({ v: 1, clusters: [
+  { id: "c1", name: "dev", kubeconfig: "", context: "dev", namespace: "default" },
+  { id: "c2", name: "stage", kubeconfig: "/k/s.yaml", context: "stage-ctx", namespace: "web", note: "kept" },
+] });
+
+async function editing(id = "c2") {
+  const r = await page({ [settingsPath]: TWO });
+  r.p.showTab("settings", cx);
+  r.p.render(cx);
+  handlers()[`k8s-cluster-edit-${id}:on_click`]({}, cx);
+  await cx.last;
+  return r;
+}
+
+test("Edit opens the box prefilled with that cluster", async () => {
+  const { p, calls } = await editing();
+  assert.deepEqual({ ...p.addFlow, namespaces: undefined }, { step: "details", kubeconfig: "/k/s.yaml", context: "stage-ctx", name: "stage", namespace: "web", namespaces: undefined });
+  assert.deepEqual(p.addFlow.namespaces, ["default", "team-a"]);
+  assert.deepEqual(calls.at(-1).args.slice(0, 4), ["--kubeconfig", "/k/s.yaml", "--context", "stage-ctx"]);
+  assert.equal(p.inputs.clusterName.value(), "stage");
+  assert.equal(p.inputs.clusterNamespace.value(), "web");
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Edit cluster"), texts().join(" | "));
+  assert.ok(Object.keys(handlers()).includes("k8s-add-change:on_click"));
+  assert.ok(Object.keys(handlers()).includes("k8s-cluster-remove-c2:on_click"));
+});
+
+test("finishing an Edit keeps the id and the position", async () => {
+  const { p } = await editing();
+  p.setAddField("name", "stage-2", cx);
+  p.setAddNamespace("team-a", cx);
+  p.finishAdd(cx);
+  assert.equal(p.formMessage, null);
+  assert.equal(p.addFlow, null);
+  assert.equal(p.draft.clusters.length, 2);
+  assert.deepEqual(p.draft.clusters[1], { id: "c2", name: "stage-2", kubeconfig: "/k/s.yaml", context: "stage-ctx", namespace: "team-a", note: "kept" });
+  assert.deepEqual(p.draft.clusters[0], { id: "c1", name: "dev", kubeconfig: "", context: "dev", namespace: "default" });
+  assert.equal(p.draft.dirty, true);
+});
+
+test("an Edit can't take another cluster's name, but keeps its own", async () => {
+  const { p } = await editing();
+  p.setAddField("name", "dev", cx);
+  p.finishAdd(cx);
+  assert.match(p.formMessage, /already named dev/);
+  assert.equal(p.draft.clusters[1].name, "stage");
+  p.setAddField("name", "stage", cx);
+  p.finishAdd(cx);
+  assert.equal(p.formMessage, null);
+  assert.equal(p.addFlow, null);
+  assert.equal(p.draft.dirty, false); // nothing changed
+});
+
+test("Cancel leaves the edited cluster as it was", async () => {
+  const { p } = await editing();
+  p.setAddField("name", "other", cx);
+  p.render(cx);
+  handlers()["k8s-add-cancel:on_click"]({}, cx);
+  assert.equal(p.addFlow, null);
+  assert.equal(p.draft.clusters[1].name, "stage");
+  assert.equal(p.draft.dirty, false);
+  await p.startAdd(cx); // Add after an Edit adds
+  await p.pickContext("", "dev", cx);
+  p.setAddField("name", "third", cx);
+  p.finishAdd(cx);
+  assert.deepEqual(p.draft.clusters.map((c) => c.id), ["c1", "c2", "c3"]);
+});
+
+test("Edit, change the context, Save: the page starts on the new default namespace", async () => {
+  const { p } = await k8sPage((verb, _ns, args) => (verb === "namespaces" ? ok(args.includes("prod-ctx") ? "default apps" : "default other team") : null));
+  p.selectNamespace("other", cx);
+  await cx.last;
+  await p.startEdit("c1", cx);
+  assert.equal(p.addFlow.context, "dev");
+  await p.changeContext(cx);
+  assert.equal(p.addFlow.step, "source");
+  await p.pickContext("", "prod-ctx", cx);
+  assert.equal(p.addFlow.name, "dev"); // the edited cluster's name stays
+  p.setAddNamespace("apps", cx);
+  p.finishAdd(cx);
+  assert.deepEqual(p.draft.clusters, [{ id: "c1", name: "dev", kubeconfig: "", context: "prod-ctx", namespace: "apps" }]);
+  await p.saveSettings(cx);
+  assert.equal(p.clusterId, "c1");
+  assert.equal(p.namespace, "apps");
+  assert.deepEqual(p.namespaces, ["apps"]);
+  assert.equal(p.nsFor, null);
+  assert.notEqual(remembered()?.ns?.c1, "other");
+});
+
+test("Edit that only renames, Save: the namespace shown stays", async () => {
+  const { p } = await k8sPage();
+  p.selectNamespace("other", cx);
+  await cx.last;
+  await p.startEdit("c1", cx);
+  p.setAddField("name", "dev-renamed", cx);
+  p.finishAdd(cx);
+  await p.saveSettings(cx);
+  assert.equal(p.cluster().name, "dev-renamed");
+  assert.equal(p.namespace, "other");
+});

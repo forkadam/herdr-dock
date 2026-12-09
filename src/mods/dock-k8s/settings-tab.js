@@ -1,10 +1,12 @@
-// The Kubernetes page's Settings tab: the clusters (each with Remove) and Add cluster (kubectl's default contexts,
-// Choose file…, or a typed kubeconfig path; then a context; then a name and a default namespace), the refresh and
+// The Kubernetes page's Settings tab: the clusters (each with Edit and Remove) and Add cluster (kubectl's default
+// contexts, Choose file…, or a typed kubeconfig path; then a context; then a name and a default namespace; Edit opens
+// the same box on a cluster's details, with Change context… back to the first step), the refresh and
 // kubectl fields, Save / Revert / Open k8s.json with the refusal message under them, and the bar shown when k8s.json
 // changed outside the form while the draft has unsaved edits (Load file / Keep editing, as Jira Settings).
 // Everything edits `page.draft` until Save. `page` is the K8s view: settings, draft, conflict, problem, formMessage,
-// saving, addFlow, addBusy, inputs, setField(), saveSettings(), revertDraft(), openSettingsFile(), startAdd(),
-// cancelAdd(), chooseKubeconfig(), useKubeconfig(), pickContext(), setAddNamespace(), finishAdd(), removeCluster(),
+// saving, addFlow, addBusy, editing, inputs, setField(), saveSettings(), revertDraft(), openSettingsFile(), startAdd(),
+// startEdit(), changeContext(), cancelAdd(), chooseKubeconfig(), useKubeconfig(), pickContext(), setAddNamespace(),
+// finishAdd(), removeCluster(),
 // run(cx, f), button(t, id, label, onClick, options).
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
@@ -32,6 +34,7 @@ function clusterRow(page, t, c) {
   return h_flex().id(`k8s-cluster-${c.id}`).px(10).py(6).gap(8).items_center().rounded(7).border_1().border_color(t.border)
     .child(div().flex_none().text_size(12.5).font_semibold().child(c.name))
     .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(where))
+    .child(page.button(t, `k8s-cluster-edit-${c.id}`, "Edit", (cx) => page.run(cx, (cx) => page.startEdit(c.id, cx))))
     .child(page.button(t, `k8s-cluster-remove-${c.id}`, "Remove", (cx) => page.removeCluster(c.id, cx)));
 }
 
@@ -70,14 +73,19 @@ function contextStep(page, t, f) {
 }
 
 function detailsStep(page, t, f) {
+  const editing = Boolean(page.editing);
+  const nsHint = f.namespaces.length > 0 ? "Pick one or type it."
+    : page.addBusy ? "Asking the cluster for its namespaces…" : "Type it (this context can't list namespaces).";
   return v_flex().gap(10)
-    .child(div().text_size(11.5).text_color(t.dim).child(`Context ${f.context} · ${f.kubeconfig || "default kubeconfig"}`))
+    .child(h_flex().gap(8).items_center()
+      .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.dim).child(`Context ${f.context} · ${f.kubeconfig || "default kubeconfig"}`))
+      .when(editing, (el) => el.child(page.button(t, "k8s-add-change", "Change context…", (cx) => page.run(cx, (cx) => page.changeContext(cx))))))
     .child(labelled(t, "Name", "How the cluster is shown in the page's header.", input(t, page.inputs.clusterName)))
-    .child(labelled(t, "Default namespace", f.namespaces.length > 0 ? "Pick one or type it." : "Type it (this context can't list namespaces).", v_flex().gap(6)
+    .child(labelled(t, "Default namespace", nsHint, v_flex().gap(6)
       .child(input(t, page.inputs.clusterNamespace))
       .when(f.namespaces.length > 0, (el) => el.child(v_flex().id("k8s-add-namespaces").max_h(200).overflow_y_scrollbar().gap(4)
         .children(f.namespaces.map((ns, i) => choice(t, `k8s-add-ns-${i}`, ns, f.namespace === ns, (cx) => page.setAddNamespace(ns, cx))))))))
-    .child(h_flex().child(page.button(t, "k8s-add-finish", "Add cluster", (cx) => page.finishAdd(cx), { primary: true })));
+    .child(h_flex().child(page.button(t, "k8s-add-finish", editing ? "Done" : "Add cluster", (cx) => page.finishAdd(cx), { primary: true })));
 }
 
 function addBox(page, t) {
@@ -85,7 +93,7 @@ function addBox(page, t) {
   const step = f.step === "source" ? sourceStep(page, t, f) : f.step === "context" ? contextStep(page, t, f) : detailsStep(page, t, f);
   return v_flex().id("k8s-add-box").gap(10).p(12).rounded(8).border_1().border_color(t.border)
     .child(h_flex().items_center().gap(8)
-      .child(div().flex_1().text_size(12.5).font_semibold().child("Add cluster"))
+      .child(div().flex_1().text_size(12.5).font_semibold().child(page.editing ? "Edit cluster" : "Add cluster"))
       .child(page.button(t, "k8s-add-cancel", "Cancel", (cx) => page.cancelAdd(cx))))
     .child(step)
     .when(Boolean(page.formMessage), (el) => el.child(div().text_size(12.5).text_color(t.blocked).child(page.formMessage)));

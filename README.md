@@ -598,7 +598,10 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
   and uses a call timeout instead. It never runs `config use-context` or any `config set-*`, and never
   writes a kubeconfig. It only reads (`get`, `config get-contexts` and the like).
 - **Settings** (one **Save** and one **Revert**; **Open k8s.json** opens the file):
-  - **Clusters**: each with its context, namespace and kubeconfig, and **Remove**.
+  - **Clusters**: each with its context, namespace and kubeconfig, **Edit** and **Remove**. **Edit** opens the Add
+    box on that cluster's name and default namespace (**Change context…** goes back to picking a kubeconfig and
+    context); **Done** puts it back in the same place with the same id, and **Save** writes it. A name already used
+    by another cluster is refused.
   - **Refresh every (s)** (at least 3), **Check while hidden**, **kubectl timeout (s)** (1 to 120). Save is refused
     with the problem shown while a field is wrong.
   - Unknown keys in the file are kept on a save. If the file changed on disk while you have unsaved changes, a bar
