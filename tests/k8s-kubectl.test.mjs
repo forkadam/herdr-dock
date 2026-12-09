@@ -49,7 +49,7 @@ test("classifies timeout from a rejected exec", () => {
 });
 
 test("classifies timeout from stderr", () => {
-  for (const s of ["context deadline exceeded", "Client.Timeout exceeded", "dial tcp: i/o timeout", "Unable to connect to the server"]) {
+  for (const s of ["context deadline exceeded", "Client.Timeout exceeded", "dial tcp: i/o timeout"]) {
     assert.equal(classifyError(fail(s), ctx()).kind, "timeout", s);
   }
 });
@@ -106,4 +106,27 @@ test("runKubectl classifies a failed exit and a rejected exec", async () => {
   assert.equal(rej.error.kind, "missing");
   const to = await runKubectl({ exec: async () => { throw new Error("timed out"); } }, settings, cluster(), ["x"]);
   assert.deepEqual(to.error, { kind: "timeout", text: "cluster didn't answer in 4 s" });
+});
+
+test("Unable to connect + getting credentials is unauthorized", () => {
+  const r = classifyError(fail("Unable to connect to the server: getting credentials: exec: executable aws failed with exit code 255"), ctx());
+  assert.equal(r.kind, "unauthorized");
+});
+
+test("Unable to connect + i/o timeout is timeout", () => {
+  assert.equal(classifyError(fail("Unable to connect to the server: dial tcp 1.2.3.4:443: i/o timeout"), ctx()).kind, "timeout");
+});
+
+test("Unable to connect + connection refused is other with that line", () => {
+  const line = "Unable to connect to the server: dial tcp 127.0.0.1:443: connect: connection refused";
+  assert.deepEqual(classifyError(fail(line), ctx()), { kind: "other", text: line });
+});
+
+test('a rejected exec for a path containing "time" is missing', () => {
+  assert.equal(classifyError(new Error("spawn /opt/time/kubectl ENOENT"), ctx({ kubectl: "/opt/time/kubectl" })).kind, "missing");
+});
+
+test("a null exec result is other", async () => {
+  const r = await runKubectl({ exec: async () => null }, { kubectl: "kubectl", timeoutSeconds: 5 }, cluster(), ["x"]);
+  assert.deepEqual(r, { ok: false, error: { kind: "other", text: "kubectl gave no result" } });
 });

@@ -32,23 +32,23 @@ export const podCall = (ns, name) => ["get", "pod", name, "-n", ns, "-o", "json"
 export function classifyError(failure, c) {
   const timeout = { kind: "timeout", text: `cluster didn't answer in ${c.timeoutS} s` };
   if (failure instanceof Error) {
-    return /time/i.test(failure.message)
+    return /timed? out|ETIMEDOUT|timeout/i.test(failure.message)
       ? timeout
       : { kind: "missing", text: `kubectl not found at ${c.kubectl} (Settings → kubectl path)` };
   }
   const stderr = String(failure?.stderr ?? "");
   const first = stderr.split("\n").map((l) => l.trim()).find(Boolean) || "";
-  if (/deadline exceeded|Client\.Timeout|i\/o timeout|Unable to connect/.test(stderr)) return timeout;
   if (/no such file or directory/.test(stderr) && c.kubeconfig && stderr.includes(c.kubeconfig)) {
     return { kind: "no-kubeconfig", text: `kubeconfig not found: ${c.kubeconfig}` };
   }
-  if (/Forbidden|forbidden:/.test(stderr)) return { kind: "forbidden", text: `no permission: ${first}` };
   if (/Unauthorized|getting credentials|exec plugin|You must be logged in/.test(stderr)) {
     return { kind: "unauthorized", text: `${first} — run kubectl --context ${c.context} get ns in a terminal to sign in` };
   }
+  if (/Forbidden|forbidden:/.test(stderr)) return { kind: "forbidden", text: `no permission: ${first}` };
   if (/namespaces? "[^"]+" not found/.test(stderr)) {
     return { kind: "no-namespace", text: `${c.namespace} doesn't exist on this cluster; pick another` };
   }
+  if (/deadline exceeded|Client\.Timeout|i\/o timeout/.test(stderr)) return timeout;
   return { kind: "other", text: first || `kubectl exit ${failure?.code}` };
 }
 
@@ -64,6 +64,7 @@ export async function runKubectl(io, settings, cluster, rest) {
   } catch (e) {
     return { ok: false, error: classifyError(e instanceof Error ? e : new Error(String(e)), c) };
   }
+  if (!r) return { ok: false, error: { kind: "other", text: "kubectl gave no result" } };
   if (r.code === 0) return { ok: true, stdout: r.stdout };
   return { ok: false, error: classifyError(r, c) };
 }
