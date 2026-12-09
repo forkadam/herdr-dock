@@ -50,7 +50,11 @@ function row(t, id, cols, values, color, { selected = false, onClick = null } = 
 
 // Why a list is empty: not loaded yet, nothing in the namespace, or nothing matching.
 function emptyLine(page, t, kind, loaded, total) {
-  const text = !loaded ? (page.busy ? "Loading…" : "") : total === 0 ? `No ${kind} in ${page.namespace}` : `No ${kind} match`;
+  // kubectl lists nothing, without an error, for a namespace that doesn't exist: say so when the cluster's own list
+  // (known, and for this cluster) doesn't have it.
+  const unknown = !page.nsTyped && !page.nsFailed && page.nsFor === page.clusterId && page.namespaces.length > 0 && !page.namespaces.includes(page.namespace);
+  const none = unknown ? `${page.namespace} isn't a namespace on this cluster; pick another` : `No ${kind} in ${page.namespace}`;
+  const text = !loaded ? (page.busy ? "Loading…" : "") : total === 0 ? none : `No ${kind} match`;
   return div().id(`k8s-${kind}-empty`).flex_none().px(16).py(12).text_size(12.5).text_color(t.dim).child(text);
 }
 
@@ -85,12 +89,27 @@ const POD_COLS = [
   { title: "NODE", w: 140, shrink: true, get: (p) => p.node },
   { title: "AGE", w: 56, right: true, get: (p, now) => age(p.created, now) },
 ];
-// While the detail panel is open the table is narrow and the panel shows the rest (ready, restarts, owner, node,
-// started).
-const POD_PANEL_COLS = [
+// The narrowest table: beside the detail panel on a narrow page (the panel shows the rest).
+const POD_SMALL_COLS = [
   { title: "NAME", flex: true, min: 120, get: (p) => p.name },
   { title: "STATUS", w: 110, get: (p) => p.status },
 ];
+export const PANEL_W = 400; // the detail panel (detail.js)
+const POD_DROP = ["NODE", "OWNER", "AGE", "RESTARTS", "READY"]; // first to go first
+const colsWidth = (cols) => 24 + 10 * (cols.length - 1) + cols.reduce((n, c) => n + (c.flex ? c.min : c.w), 0); // px(12), gap(10)
+
+// The columns of `all` that fit `width` px (null: not measured yet, every column), dropping `drop`'s titles in turn;
+// when even those don't fit, `small` (or what is left: the cells truncate).
+function fitCols(all, drop, width, small = null) {
+  if (width === null) return all;
+  let cols = all;
+  for (const title of drop) {
+    if (colsWidth(cols) <= width) return cols;
+    cols = cols.filter((c) => c.title !== title);
+  }
+  return colsWidth(cols) <= width ? cols : small ?? cols;
+}
+export const podCols = (width) => fitCols(POD_COLS, POD_DROP, width, POD_SMALL_COLS);
 
 function filterBar(page, t) {
   if (!page.podFilter) return null;
@@ -105,7 +124,8 @@ function filterBar(page, t) {
 export function podsTable(page, t) {
   const now = page.now();
   const open = page.selected != null;
-  const cols = open ? POD_PANEL_COLS : POD_COLS;
+  // The table's width: the page's main area (measured by main.js; before that the panel is taken to leave little).
+  const cols = podCols(page.mainW === null ? (open ? 0 : null) : page.mainW - (open ? PANEL_W : 0));
   const rows = shownPods(page).map((p) => {
     const color = isBad(p.status) ? bad(t) : isProblem(p, page.prevRestarts.get(p.name)) ? WARN : null;
     return row(t, `k8s-pod-${p.name}`, cols, cols.map((c) => c.get(p, now)), color,
@@ -127,13 +147,25 @@ export function deploymentsTable(page, t) {
 }
 
 const EVENT_COLS = [
-  { title: "TYPE", w: 64 }, { title: "REASON", w: 130 }, { title: "OBJECT", w: 200 }, { title: "MESSAGE", flex: true },
-  { title: "COUNT", w: 52, right: true }, { title: "LAST SEEN", w: 72, right: true },
+  { title: "TYPE", w: 64, get: (e) => e.type },
+  { title: "REASON", w: 130, get: (e) => e.reason },
+  { title: "OBJECT", w: 200, get: (e) => e.object },
+  { title: "MESSAGE", flex: true, min: 220, get: (e) => e.message.replace(/\s+/g, " ") },
+  { title: "COUNT", w: 52, right: true, get: (e) => String(e.count) },
+  { title: "LAST SEEN", w: 72, right: true, get: (e, now) => agoOf(e.lastSeen, now) },
 ];
+const EVENT_MAX = 300;
+const EVENT_DROP = ["TYPE", "COUNT"]; // a Warning's row is coloured; the message matters more than the count
 
 export function eventsTable(page, t) {
   const now = page.now();
-  const rows = shownEvents(page).map((e, i) => row(t, `k8s-event-${i}`, EVENT_COLS,
-    [e.type, e.reason, e.object, e.message.replace(/\s+/g, " "), String(e.count), agoOf(e.lastSeen, now)], e.type === "Warning" ? WARN : null));
-  return list(page, t, "events", EVENT_COLS, rows, page.loaded.events, page.rows.events.length);
+  const cols = fitCols(EVENT_COLS, EVENT_DROP, page.mainW);
+  const all = shownEvents(page);
+  // The page redraws every second while shown: a long list is cut (search narrows it).
+  const rows = all.slice(0, EVENT_MAX).map((e, i) => row(t, `k8s-event-${i}`, cols, cols.map((c) => c.get(e, now)), e.type === "Warning" ? WARN : null));
+  if (all.length > EVENT_MAX) {
+    rows.push(div().id("k8s-events-more").flex_none().px(12).py(8).text_size(12).text_color(t.dim)
+      .child(`Showing ${EVENT_MAX} of ${all.length} events; search by name to narrow them`));
+  }
+  return list(page, t, "events", cols, rows, page.loaded.events, page.rows.events.length);
 }

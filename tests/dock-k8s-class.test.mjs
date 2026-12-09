@@ -595,7 +595,7 @@ test("events that aren't JSON keep the rows and say so", async () => {
   show();
   p.tick(cx);
   await cx.last;
-  assert.deepEqual(p.error, { kind: "other", text: "events: not JSON" });
+  assert.deepEqual(p.error, { kind: "other", text: "events: not JSON", partial: true }); // the pods came: not stale
   assert.equal(p.busy, false);
 });
 
@@ -1324,4 +1324,167 @@ test("with the panel open the table keeps NAME and STATUS only (the panel shows 
   p.render(cx);
   for (const gone of ["READY", "RESTARTS", "OWNER", "NODE", "AGE"]) assert.ok(!texts().includes(gone), gone);
   assert.ok(texts().includes("NAME") && texts().includes("STATUS"));
+});
+
+// The pod table keeps the columns that fit the measured width (k8s-main's on_size_change), dropping NODE, OWNER, AGE,
+// RESTARTS, READY in that order; the panel takes 400 of it.
+const podTitles = (p) => { clearTexts(); p.render(cx); return ["NAME", "READY", "STATUS", "RESTARTS", "OWNER", "NODE", "AGE"].filter((x) => texts().includes(x)); };
+
+test("a wide page keeps every pod column, also beside the open panel", async () => {
+  const { p } = await podsPage();
+  p.render(cx);
+  handlers()["k8s-main:on_size_change"]({ width: 1400, height: 900 }, cx);
+  assert.deepEqual(podTitles(p), ["NAME", "READY", "STATUS", "RESTARTS", "OWNER", "NODE", "AGE"]);
+  await p.openPod("web-1", cx);
+  assert.deepEqual(podTitles(p), ["NAME", "READY", "STATUS", "RESTARTS", "OWNER", "NODE", "AGE"]); // 1000 left
+});
+
+test("a narrow page drops NODE and OWNER; beside the panel only NAME and STATUS stay", async () => {
+  const { p } = await podsPage();
+  p.render(cx);
+  handlers()["k8s-main:on_size_change"]({ width: 680, height: 900 }, cx);
+  assert.deepEqual(podTitles(p), ["NAME", "READY", "STATUS", "RESTARTS", "AGE"]);
+  await p.openPod("web-1", cx);
+  assert.deepEqual(podTitles(p), ["NAME", "STATUS"]); // 280 left
+  handlers()["k8s-main:on_size_change"]({ width: 1000, height: 900 }, cx);
+  assert.deepEqual(podTitles(p), ["NAME", "READY", "STATUS", "RESTARTS", "AGE"]); // 600 left
+});
+
+test("a narrow page's Events table drops TYPE and COUNT so MESSAGE keeps room; a wide one keeps all", async () => {
+  const { p } = await podsPage();
+  p.tab = "events";
+  const titles = () => { clearTexts(); p.render(cx); return ["TYPE", "REASON", "OBJECT", "MESSAGE", "COUNT", "LAST SEEN"].filter((x) => texts().includes(x)); };
+  assert.equal(titles().length, 6); // not measured yet
+  handlers()["k8s-main:on_size_change"]({ width: 680, height: 900 }, cx);
+  assert.deepEqual(titles(), ["REASON", "OBJECT", "MESSAGE", "LAST SEEN"]);
+  handlers()["k8s-main:on_size_change"]({ width: 1400, height: 900 }, cx);
+  assert.equal(titles().length, 6);
+});
+
+// ---- the Phase 1 review's minor items ----
+const FORBID_EVENTS = { code: 1, stdout: "", stderr: 'Error from server (Forbidden): events is forbidden: User "u" cannot list resource "events"' };
+
+test("a failed events call leaves fresh pods fresh: the error shows, the header doesn't say stale", async () => {
+  const { p } = await k8sPage((verb) => (verb === "events" ? FORBID_EVENTS : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  await cx.last;
+  assert.equal(p.rows.pods.length, 1);
+  assert.equal(p.loadedAt, T0); // the pods came now
+  assert.equal(p.error.kind, "forbidden");
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("0s ago"), texts().join(" | "));
+  assert.ok(!texts().some((s) => s.startsWith("stale")));
+  assert.ok(texts().some((s) => s.startsWith("events: no permission")), texts().join(" | "));
+});
+
+test("on the Events tab a failed events call is stale", async () => {
+  const { p } = await k8sPage((verb) => (verb === "events" ? FORBID_EVENTS : null));
+  p.tab = "events";
+  show();
+  p.tick(cx);
+  await cx.last;
+  assert.equal(p.loadedAt, null);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("stale"));
+});
+
+test("a namespace the cluster doesn't list says so in place of 'No pods'", async () => {
+  const { p } = await k8sPage((verb, ns) => (verb === "pods" && ns === "gone" ? ok("") : null));
+  p.tab = "pods";
+  show();
+  p.selectNamespace("gone", cx);
+  await cx.last;
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("gone isn't a namespace on this cluster; pick another"), texts().join(" | "));
+  p.selectNamespace("other", cx); // listed: the plain line
+  await cx.last;
+  p.rows.pods = [];
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("No pods in other"));
+});
+
+test("after 'signed out' the page stops asking by itself until ⟳ or a switch", async () => {
+  let fail = true;
+  const { p, log, advance } = await k8sPage((verb) => (fail && verb === "pods" ? UNAUTH : null));
+  p.tab = "pods";
+  show();
+  p.tick(cx);
+  await cx.last;
+  assert.equal(p.error.kind, "unauthorized");
+  log.length = 0;
+  advance(60000);
+  p.tick(cx);
+  await cx.last;
+  assert.deepEqual(kubeCalls(log), []); // no sign-in helper started every refresh
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().some((s) => /then press ⟳/.test(s)), texts().join(" | "));
+  fail = false;
+  p.refreshNow(cx);
+  await cx.last;
+  assert.equal(p.error, null);
+  advance(11000);
+  log.length = 0;
+  p.tick(cx);
+  await cx.last;
+  assert.ok(kubeCalls(log).length > 0); // back to refreshing by itself
+});
+
+test("hidden: after 'signed out' the badge check stops too", async () => {
+  const { p, log, advance } = await k8sPage((verb) => (verb === "pods" ? UNAUTH : null));
+  hide();
+  advance(61000);
+  p.tick(cx);
+  await cx.last;
+  log.length = 0;
+  advance(61000);
+  p.tick(cx);
+  await cx.last;
+  assert.deepEqual(kubeCalls(log), []);
+});
+
+test("picking the namespace or cluster already shown starts no second refresh", async () => {
+  const { p, log } = await podsPage();
+  p.selectNamespace("team", cx);
+  p.selectCluster("c1", cx);
+  await cx.last;
+  assert.deepEqual(kubeCalls(log), []);
+  assert.equal(p.rows.pods.length, 2); // the rows stay
+});
+
+test("a selected pod that's gone from the list says so in its panel", async () => {
+  let gone = false;
+  const { p, advance } = await podsPage((verb, ns, args) => detailAnswer(verb, ns, args) ?? (verb === "pods" && gone ? ok(pods(POD("api-1"))) : null));
+  await p.openPod("web-1", cx);
+  clearTexts();
+  p.render(cx);
+  assert.ok(!texts().includes("This pod is gone from the namespace"));
+  gone = true;
+  advance(11000);
+  p.tick(cx);
+  await cx.last;
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("This pod is gone from the namespace"), texts().join(" | "));
+  assert.equal(p.selected, "web-1"); // the panel stays, to read
+});
+
+test("the Events table draws at most 300 rows and says how many there are", async () => {
+  const many = Array.from({ length: 320 }, (_, i) => POD_EVENT(`p-${i}`));
+  const { p } = await k8sPage((verb) => (verb === "events" ? ok(EVENTS(...many)) : null));
+  p.tab = "events";
+  show();
+  p.tick(cx);
+  await cx.last;
+  p.render(cx);
+  assert.ok(Object.keys(handlers()).length >= 0);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Showing 300 of 320 events; search by name to narrow them"), texts().slice(-8).join(" | "));
 });

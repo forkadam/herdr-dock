@@ -19,10 +19,13 @@ const ROW_H = 30;
 const MENU_MAX_H = 320;
 
 // "N s ago", or "stale · N s ago" after a refresh failed; before any: loading, or stale.
+// Stale: the tab's own list failed (a later list failing, `partial`, leaves the rows fresh).
+const isStale = (page) => page.error !== null && !page.error.partial;
+
 export function ageText(page) {
   if (page.loadedAt === null) return page.busy ? "loading…" : page.error ? "stale" : "";
   const n = Math.max(0, Math.floor((page.now() - page.loadedAt) / 1000));
-  return page.error ? `stale · ${n}s ago` : `${n}s ago`;
+  return isStale(page) ? `stale · ${n}s ago` : `${n}s ago`;
 }
 
 // The count of the list shown: "142 pods".
@@ -46,7 +49,8 @@ function switchButton(page, t, id, which, label, shrink) {
 export function header(page, t) {
   const c = page.cluster();
   const warnings = warningsLastHour(page.rows.events, page.now());
-  const stale = page.error !== null;
+  const stale = isStale(page);
+  const failed = page.error !== null;
   const top = h_flex().id("k8s-header").h(HEADER_H).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
     .child(switchButton(page, t, "k8s-cluster", "cluster", c?.name ?? "", 1))
     .child(switchButton(page, t, "k8s-ns", "ns", `ns: ${page.namespace ?? ""}`, 0))
@@ -61,7 +65,7 @@ export function header(page, t) {
     .child(page.button(t, "k8s-refresh", "⟳", (cx) => page.refreshNow(cx), { enabled: !page.busy, tip: page.busy ? "Refreshing…" : "Refresh now" }));
   return v_flex().flex_none()
     .child(top)
-    .when(stale, (el) => el.child(div().id("k8s-error").px(12).py(6).flex_none().truncate().border_b(1).border_color(t.border)
+    .when(failed, (el) => el.child(div().id("k8s-error").px(12).py(6).flex_none().truncate().border_b(1).border_color(t.border)
       .text_size(12).text_color(page.error?.kind === "timeout" ? WARN : bad(t)).child(page.error?.text ?? "")));
 }
 

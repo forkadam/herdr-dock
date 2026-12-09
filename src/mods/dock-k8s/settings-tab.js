@@ -10,9 +10,8 @@
 // run(cx, f), button(t, id, label, onClick, options).
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input, Scrollbar } from "gpui-base";
-import { scrollContent } from "./tables.js";
+import { WARN, scrollContent } from "./tables.js";
 
-const WARN = "#d29922";
 
 const input = (t, state) => Input.new(state).h(34).px(10).rounded(8).border_1().border_color(t.input ?? t.border).bg(t.background).text_size(12.8).text_color(t.foreground);
 

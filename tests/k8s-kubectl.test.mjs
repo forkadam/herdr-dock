@@ -69,7 +69,7 @@ test("classifies forbidden", () => {
 test("classifies unauthorized", () => {
   assert.deepEqual(classifyError(fail("error: You must be logged in to the server (Unauthorized)"), ctx()), {
     kind: "unauthorized",
-    text: "error: You must be logged in to the server (Unauthorized) — run kubectl --context ctx get ns in a terminal to sign in",
+    text: "error: You must be logged in to the server (Unauthorized) — run kubectl --context ctx get ns in a terminal to sign in, then press ⟳",
   });
 });
 
@@ -136,4 +136,9 @@ test("runKubectl keeps a hand-edited timeout of 0 at 1 s", async () => {
   const io = { exec: async (cmd, args, opts) => { calls.push([args, opts]); return { code: 0, stdout: "", stderr: "" }; } };
   await runKubectl(io, { kubectl: "kubectl", timeoutSeconds: 0 }, cluster(), ["get", "ns"]);
   assert.deepEqual(calls, [[["--context", "ctx", "--request-timeout=1s", "get", "ns"], { timeout: 6000 }]]);
+});
+
+test("classifies no-kubeconfig from Windows' wording too", () => {
+  assert.equal(classifyError(fail("error: CreateFile C:/k/cfg: The system cannot find the file specified."), ctx({ kubeconfig: "C:/k/cfg" })).kind, "no-kubeconfig");
+  assert.equal(classifyError(fail("error: open C:/k/cfg: The system cannot find the path specified."), ctx({ kubeconfig: "C:/k/cfg" })).kind, "no-kubeconfig");
 });

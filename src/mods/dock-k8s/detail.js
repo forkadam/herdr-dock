@@ -6,9 +6,8 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { age } from "../../shared/k8s/age.js";
-import { WARN, agoOf, bad, scrollContent } from "./tables.js";
+import { PANEL_W, WARN, agoOf, bad, scrollContent } from "./tables.js";
 
-export const PANEL_W = 400;
 const LABEL_W = 116;
 const CONDITION_W = 180; // "PodReadyToStartContainers" on one line
 
@@ -89,6 +88,7 @@ export function detailPanel(page, t) {
     .child(page.button(t, "k8s-detail-refresh", "⟳", (cx) => page.run(cx, (cx) => page.reloadDetail(cx)), { tip: d.loading ? "Loading…" : "Load this pod again" }))
     .child(page.button(t, "k8s-detail-close", "×", (cx) => page.closeDetail(cx), { tip: "Close" }));
   const body = v_flex().px(14).pb(14)
+    .when(Boolean(d.gone), (el) => el.child(div().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This pod is gone from the namespace")))
     .when(Boolean(d.error), (el) => el.child(div().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error)))
     .when(m === null && d.loading, (el) => el.child(div().pt(10).child(line(t, "Loading…"))))
     .when(m !== null, (el) => el

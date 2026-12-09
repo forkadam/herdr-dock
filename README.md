@@ -565,10 +565,14 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
   - **Overview**: pod counts by status (Running, Pending, Failed, Succeeded, Not ready, Crash looping; click one to
     open Pods filtered by it), one count of the deployments not at their desired replicas (click it to open Deployments), and the newest five Warning events of the last hour.
   - **Pods** (problems first), **Deployments** and **Events** (Warning first): a table each, with a search box
-    (events search by their object). An empty list says why.
+    (events search by their object). An empty list says why, also when the namespace isn't one the cluster lists.
+    The Pods and Events tables show the columns that fit the page's width: on a narrow page (the browser open
+    beside it) Pods drops NODE, OWNER, AGE, RESTARTS and READY in that order, and Events drops TYPE and COUNT.
+    Events draws 300 rows at most and says how many there are; search narrows them.
   - **Pod detail**: a click on a pod opens a panel beside the table: owner, node, IP, QoS, start time, conditions,
     each container (init and sidecar containers first, labelled so; image, state, reason, ready, restarts, the last
-    termination's reason and exit code) and the pod's events. It loads on the click and on its ⟳, not on the refresh tick; a failed load shows in the panel.
+    termination's reason and exit code) and the pod's events. It loads on the click and on its ⟳, not on the refresh
+    tick; a failed load shows in the panel, and so does a pod that has gone from the namespace since.
 - **One cluster at a time**, with one namespace shown. The header has a cluster menu and a namespace menu (the
   cluster's default namespace to start; the namespaces `kubectl` lists, or type one when the cluster forbids listing
   them; when listing fails otherwise, the default and the shown namespace, asked again on ⟳ and after the next
@@ -580,9 +584,13 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
 - **▲N** is the number of Warning events in the namespace whose last-seen time is within the last hour.
 - **Refresh**: only while the page is shown, every `refreshSeconds`, one `kubectl` call after another, one refresh at
   a time (a tick during one does nothing). A reply for a cluster, namespace or tab no longer shown is dropped. When a
-  refresh fails, the last rows stay, marked `stale · Ns ago`, with the error in one line under the header.
-- **The Pages badge**: the number of pods in the namespace that are not healthy, red if one is Failed or crash
-  looping, amber otherwise; none when there are none. While the page is hidden it is kept current by one pods-only
+  refresh fails, the last rows stay, marked `stale · Ns ago`, with the error in one line under the header. When the
+  tab's own list came and a later one failed (events on a cluster that forbids them), the rows aren't stale and the
+  error names the list (`events: …`). After a signed-out error nothing is asked again, shown or hidden, until ⟳ or a
+  cluster or namespace switch, so a kubeconfig's sign-in helper isn't started on every refresh.
+- **The Pages badge**: the number of pods in the namespace that are not healthy, red if one has a failing status
+  (CrashLoopBackOff, Error, Failed, OOMKilled, ImagePullBackOff, ErrImagePull or CreateContainerConfigError, also as
+  `Init:…`), amber otherwise; none when there are none. While the page is hidden it is kept current by one pods-only
   call every 60 seconds (a check that fails clears it), unless `checkHidden` is off (then the badge is cleared when
   you leave the page).
 - **Add cluster** (Settings → Clusters → **Add cluster…**), in three steps:
@@ -604,12 +612,16 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
     box on that cluster's name and default namespace (**Change context…** goes back to picking a kubeconfig and
     context); **Done** puts it back in the same place with the same id, and **Save** writes it. A name already used
     by another cluster is refused.
-  - **Refresh every (s)** (at least 3), **Check while hidden**, **kubectl timeout (s)** (1 to 120). Save is refused
+  - **Refresh every (s)** (at least 3), **Check while hidden**, **kubectl timeout (s)** (1 to 120) and **kubectl
+    path** (`kubectl` from PATH, or a full path). Save is refused
     with the problem shown while a field is wrong. A number outside those bounds written into `k8s.json` by hand is
     used as the nearest bound.
   - Unknown keys in the file are kept on a save. If the file changed on disk while you have unsaved changes, a bar
     offers **Load file** or **Keep editing**, and a save over the changed file is refused. A file that isn't valid
     JSON is shown with its error and never overwritten.
+- **Commands** (`herdr-app do dock-k8s.<name>`, or a key in `keys.json`): `tab-overview`, `tab-pods`,
+  `tab-deployments`, `tab-events`, `tab-settings`; on Pods, `next` and `prev` open the next or previous pod in the
+  table and bring its row into view; `close` closes the pod's panel; `refresh` is ⟳.
 - **Where it lives** (per PC, never in git or `config/dock.json`): `<app home>/herdr-dock/k8s.json`. The page reads it
   again when it changes, so editing it by hand works. Every key, with its default:
 

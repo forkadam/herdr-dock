@@ -41,11 +41,12 @@ export function classifyError(failure, c) {
   }
   const stderr = String(failure?.stderr ?? "");
   const first = stderr.split("\n").map((l) => l.trim()).find(Boolean) || "";
-  if (/no such file or directory/.test(stderr) && c.kubeconfig && stderr.includes(c.kubeconfig)) {
+  // Go's wording on Linux and macOS, then on Windows.
+  if (/no such file or directory|cannot find the (file|path) specified/i.test(stderr) && c.kubeconfig && stderr.includes(c.kubeconfig)) {
     return { kind: "no-kubeconfig", text: `kubeconfig not found: ${c.kubeconfig}` };
   }
   if (/Unauthorized|getting credentials|exec plugin|You must be logged in/.test(stderr)) {
-    return { kind: "unauthorized", text: `${first} — run kubectl --context ${c.context} get ns in a terminal to sign in` };
+    return { kind: "unauthorized", text: `${first} — run kubectl --context ${c.context} get ns in a terminal to sign in, then press ⟳` };
   }
   if (/Forbidden|forbidden:/.test(stderr)) return { kind: "forbidden", text: `no permission: ${first}` };
   if (/namespaces? "[^"]+" not found/.test(stderr)) {

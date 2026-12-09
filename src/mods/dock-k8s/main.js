@@ -64,6 +64,8 @@ export default class K8s extends View {
     this.editing = null; // the Add box edits a cluster: { id, kubeconfig, name, namespace } (null: it adds one)
     this.addSeq = 0; // the latest Add step; an older one that finishes later gives way
     this.saveMessage = null; // why Save did nothing (the Add box is open), shown under Save
+    this.authPaused = false; // signed out: the automatic refresh and badge check wait for ⟳ or a switch
+    this.mainW = null; // the main area's width, measured when drawn: the pod table keeps the columns that fit
     this.clusterId = null; // the cluster shown
     this.target = null; // its kubeconfig and context when it was shown (targetOf): the same id with others is another cluster
     this.namespace = null; // the namespace shown
@@ -556,7 +558,7 @@ export default class K8s extends View {
   selectCluster(id, cx) {
     const c = this.settings?.clusters.find((x) => x.id === id);
     this.menu = null;
-    if (!c) return cx.notify();
+    if (!c || c.id === this.clusterId) return cx.notify(); // the one shown: nothing to do
     const saved = readView();
     this.showCluster(c, saved.ns[c.id] || c.namespace);
     writeView({ cluster: c.id, ns: { ...saved.ns, [c.id]: this.namespace } });
@@ -568,7 +570,7 @@ export default class K8s extends View {
   selectNamespace(ns, cx) {
     const name = String(ns ?? "").trim();
     this.menu = null;
-    if (name === "" || !this.cluster()) return cx.notify();
+    if (name === "" || !this.cluster() || name === this.namespace) return cx.notify(); // the one shown: nothing to do
     this.namespace = name;
     const saved = readView();
     writeView({ cluster: this.clusterId, ns: { ...saved.ns, [this.clusterId]: name } });
@@ -708,7 +710,9 @@ export default class K8s extends View {
     this.badgeClearedNoCluster = false;
     const shown = pageShown(MOD);
     if (shown && this.nsFor !== this.clusterId) cx.spawn(async (cx) => this.loadNamespaces(cx)); // another cluster after Save
-    if (this.busy) {
+    // Signed out: nothing is asked again until ⟳ or a switch (a kubeconfig's sign-in helper would otherwise be started
+    // on every refresh).
+    if (this.busy || this.authPaused) {
       if (shown) cx.notify();
       return;
     }
@@ -732,6 +736,7 @@ export default class K8s extends View {
   // that failed is asked again too.
   refreshNow(cx) {
     if (!this.cluster() || this.tab === "settings") return;
+    this.authPaused = false;
     this.lastFullAt = this.now();
     cx.spawn(async (cx) => this.refresh(cx));
     this.retryNamespaces(cx);
@@ -759,19 +764,21 @@ export default class K8s extends View {
     cx.notify();
     try {
       let error = null;
+      // `partial`: the tab's own list came and a later one failed (events on a cluster that forbids them, say): the
+      // rows are fresh, so the header doesn't say stale; the error names the list that failed.
+      const failed = (kind, e) => (kind === kinds[0] ? e : { ...e, text: e.text.startsWith(`${kind}:`) ? e.text : `${kind}: ${e.text}`, partial: true });
       for (const kind of kinds) {
         const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, CALLS[kind](ns));
         if (this.view !== view || this.viewKey() !== view) return; // another view now: dropped
-        if (!r.ok) { error = r.error; break; }
+        if (!r.ok) { error = failed(kind, r.error); break; }
         let list;
-        try { list = PARSE[kind](r.stdout); } catch (e) { error = { kind: "other", text: msg(e) }; break; }
+        try { list = PARSE[kind](r.stdout); } catch (e) { error = failed(kind, { kind: "other", text: msg(e) }); break; }
         this.applyRows(kind, list);
       }
       this.error = error;
-      if (!error) {
-        this.loadedAt = this.now();
-        this.retryNamespaces(cx); // its own task: the table doesn't wait for it
-      }
+      if (error?.kind === "unauthorized") this.authPaused = true;
+      if (!error || error.partial) this.loadedAt = this.now();
+      if (!error) this.retryNamespaces(cx); // its own task: the table doesn't wait for it
     } finally {
       this.releaseBusy(token);
       cx.notify();
@@ -783,6 +790,7 @@ export default class K8s extends View {
       const before = new Map(this.rows.pods.map((p) => [p.name, p.restarts]));
       this.prevRestarts = before;
       this.rows.pods = sortPods(list, before);
+      if (this.selected && this.detail) this.detail.gone = !list.some((p) => p.name === this.selected); // the panel says so
       setShared(BADGE_KEY, podBadge(list));
     } else this.rows[kind] = list;
     this.loaded[kind] = true;
@@ -801,6 +809,7 @@ export default class K8s extends View {
       if (this.clusterId !== c.id || this.target !== target || this.namespace !== ns) return;
       if (!r.ok) {
         setShared(BADGE_KEY, null);
+        if (r.error.kind === "unauthorized") this.authPaused = true;
         return;
       }
       setShared(BADGE_KEY, podBadge(parsePods(r.stdout)));
@@ -840,6 +849,7 @@ export default class K8s extends View {
     if (!this.cluster()) return this.noClusters(t);
     const panel = this.tab === "pods" && this.selected !== null; // the table narrows beside it
     return v_flex().id("k8s-main").flex_1().min_w(0).min_h(0)
+      .on_size_change((size, cx) => { if (Math.abs((size?.width ?? 0) - (this.mainW ?? 0)) > 2) { this.mainW = size.width; cx.notify(); } })
       .child(header(this, t))
       .when(!panel, (el) => el.child(this.body(t)))
       // items_stretch: h_flex centers its children vertically, so the table and the panel got their content's height
