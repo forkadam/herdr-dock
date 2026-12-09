@@ -1,0 +1,1 @@
+{ "id": "dock-k8s", "name": "Kubernetes", "icon": "icon.svg", "regions": ["pages"], "settings": {} }
