@@ -563,7 +563,7 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
 - **Tabs**: **Overview**, **Pods**, **Deployments**, **Events** and **Settings**. With no cluster yet, Settings opens
   as "Set up Kubernetes".
   - **Overview**: pod counts by status (Running, Pending, Failed, Succeeded, Not ready, Crash looping; click one to
-    open Pods filtered by it), the deployments' ready counts, and the newest five Warning events of the last hour.
+    open Pods filtered by it), one count of the deployments not at their desired replicas (click it to open Deployments), and the newest five Warning events of the last hour.
   - **Pods** (problems first), **Deployments** and **Events** (Warning first): a table each, with a search box
     (events search by their object). An empty list says why.
   - **Pod detail**: a click on a pod opens a panel beside the table: owner, node, IP, QoS, start time, conditions,
@@ -589,8 +589,9 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
      the context can't list namespaces), then **Add cluster**. **Save** writes it to `k8s.json`.
   - `kubeconfig: ""` means kubectl's default: the `KUBECONFIG` environment variable, else `~/.kube/config`. A path
     makes every call use `--kubeconfig <path>`.
-- **The page never changes kubectl's state.** Every call carries `--context` and `--request-timeout`, so another
-  terminal's current context is untouched. It never runs `config use-context` or any `config set-*`, and never
+- **The page never changes kubectl's state.** Every call to a cluster carries `--context` and `--request-timeout`, so
+  another terminal's current context is untouched; listing contexts (`config get-contexts`) isn't tied to a context
+  and uses a call timeout instead. It never runs `config use-context` or any `config set-*`, and never
   writes a kubeconfig. It only reads (`get`, `config get-contexts` and the like).
 - **Settings** (one **Save** and one **Revert**; **Open k8s.json** opens the file):
   - **Clusters**: each with its context, namespace and kubeconfig, and **Remove**.
