@@ -570,7 +570,9 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
     each container (init and sidecar containers first, labelled so; image, state, reason, ready, restarts, the last
     termination's reason and exit code) and the pod's events. It loads on the click and on its ⟳, not on the refresh tick; a failed load shows in the panel.
 - **One cluster at a time**, with one namespace shown. The header has a cluster menu and a namespace menu (the
-  cluster's default namespace to start; the namespaces `kubectl` lists, or type one), the count of the list shown,
+  cluster's default namespace to start; the namespaces `kubectl` lists, or type one when the cluster forbids listing
+  them; when listing fails otherwise, the default and the shown namespace, asked again on ⟳ and after the next
+  refresh that goes through), the count of the list shown,
   **▲N**, how long ago the rows came, and ⟳ (refresh now). The last cluster, and the namespace last shown for each,
   are remembered per PC. A cluster whose context or kubeconfig changes (Edit, or a hand edit) starts again on its
   default namespace, and a removed cluster's namespace is forgotten once the removal is saved.

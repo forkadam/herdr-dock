@@ -2,7 +2,7 @@
 // PC's memory only), the count of the list shown, ▲ the namespace's Warning events of the last hour, how long ago the
 // rows came ("stale · …" after a refresh failed) and ⟳; under it, the last refresh's error in one line. switchMenu is
 // a switch's list, drawn over the page as the Jira Start picker is (src/mods/dock-jira/start-picker.js): a press
-// outside it closes it. `page` is the K8s view: settings, clusterId, namespace, namespaces, nsTyped, menu, rows,
+// outside it closes it. `page` is the K8s view: settings, clusterId, namespace, namespaces, nsTyped, nsFailed, menu, rows,
 // loaded, loadedAt, error, busy, inputs, tab, now(), cluster(), toggleMenu(which, cx), selectCluster(id, cx),
 // selectNamespace(ns, cx), refreshNow(cx), button(...).
 import { div } from "gpui-kit";
@@ -88,6 +88,8 @@ export function switchMenu(page, t) {
   const box = v_flex().id("k8s-menu").absolute().top(HEADER_H - 4).left(cluster ? SIDEBAR_W + 12 : SIDEBAR_W + 160).w(MENU_W).p(6).gap(4)
     .rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_lg().text_color(t.foreground)
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation()) // a press in the box isn't the scrim's
+    .when(!cluster && page.nsFailed, (el) => el
+      .child(div().px(4).text_size(11.5).text_color(t.dim).child("Couldn't list this cluster's namespaces; ⟳ asks again")))
     .when(typed, (el) => el
       .child(div().px(4).text_size(11.5).text_color(t.dim).child("This cluster won't list its namespaces: type one"))
       .child(Input.new(page.inputs.namespace).h(30).px(8).rounded(6).border_1().border_color(t.input ?? t.border).text_size(12.5)))

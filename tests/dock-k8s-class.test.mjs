@@ -905,3 +905,84 @@ test("the panel labels init and sidecar containers", async () => {
   assert.ok(t.indexOf("migrate") < t.indexOf("proxy") && t.indexOf("proxy") < t.lastIndexOf("app"), t.join(" | "));
   assert.ok(!t.includes("main"));
 });
+
+// F3: a namespace list that failed for any reason but Forbidden keeps the list menu and is asked again.
+const UNAUTH = { code: 1, stdout: "", stderr: "error: You must be logged in to the server (Unauthorized)" };
+const FORBIDDEN = { code: 1, stdout: "", stderr: 'Error from server (Forbidden): namespaces is forbidden: User "u" cannot list' };
+const nsCalls = (log) => log.filter((l) => l.includes(" get namespaces ")).length;
+
+test("a namespace list that failed (not Forbidden) keeps the list and is asked again after the next good refresh", async () => {
+  let nsFail = true;
+  const { p, log, advance } = await k8sPage((verb) => (verb === "namespaces" && nsFail ? UNAUTH : null));
+  assert.equal(p.nsTyped, false);
+  assert.deepEqual(p.namespaces, ["team"]);
+  p.tab = "pods";
+  show();
+  log.length = 0;
+  let from = mark();
+  p.tick(cx);
+  await drain(from);
+  assert.equal(p.error, null); // the table refresh went through
+  assert.deepEqual(p.rows.pods.map((x) => x.name), ["web-1"]);
+  assert.equal(nsCalls(log), 1); // asked again after the good refresh (still failing)
+  assert.equal(p.nsTyped, false);
+  nsFail = false;
+  log.length = 0;
+  advance(11000);
+  from = mark();
+  p.tick(cx);
+  await drain(from);
+  assert.equal(nsCalls(log), 1);
+  assert.deepEqual(p.namespaces, ["team", "default", "other"]);
+  log.length = 0;
+  advance(11000);
+  from = mark();
+  p.tick(cx);
+  await drain(from);
+  assert.equal(nsCalls(log), 0); // filled: not asked every refresh
+});
+
+test("a failed namespace list shows the default and the current namespace; ⟳ asks again", async () => {
+  let nsFail = false;
+  const { p, log } = await k8sPage((verb) => (verb === "namespaces" && nsFail ? UNAUTH : null));
+  p.selectNamespace("other", cx);
+  await cx.last;
+  nsFail = true;
+  await p.loadNamespaces(cx);
+  assert.equal(p.nsTyped, false);
+  assert.deepEqual(p.namespaces, ["team", "other"]);
+  p.render(cx);
+  handlers()["k8s-ns:on_click"]({}, cx);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Couldn't list this cluster's namespaces; ⟳ asks again"), texts().join(" | "));
+  assert.ok(Object.keys(handlers()).includes("k8s-ns-1:on_click"));
+  p.toggleMenu(null, cx);
+  nsFail = false;
+  p.tab = "pods";
+  show();
+  log.length = 0;
+  p.render(cx);
+  const from = mark();
+  handlers()["k8s-refresh:on_click"]({}, cx);
+  await drain(from);
+  assert.equal(nsCalls(log), 1);
+  assert.deepEqual(p.namespaces, ["team", "default", "other"]);
+});
+
+test("a Forbidden namespace list gives the typed input and isn't asked again every refresh", async () => {
+  const { p, log, advance } = await k8sPage((verb) => (verb === "namespaces" ? FORBIDDEN : null));
+  assert.equal(p.nsTyped, true);
+  p.tab = "pods";
+  show();
+  log.length = 0;
+  for (let i = 0; i < 3; i++) {
+    advance(11000);
+    const from = mark();
+    p.tick(cx);
+    await drain(from);
+  }
+  assert.equal(p.error, null);
+  assert.equal(nsCalls(log), 0);
+  assert.equal(p.nsTyped, true);
+});

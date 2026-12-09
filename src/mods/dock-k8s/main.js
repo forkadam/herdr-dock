@@ -77,7 +77,8 @@ export default class K8s extends View {
     this.search = ""; // the shown list filtered by name (contains, any case)
     this.podFilter = null; // an Overview count opened Pods filtered to it (overview.js podFilter keys)
     this.namespaces = []; // the namespace switch: the cluster's default first
-    this.nsTyped = false; // the namespaces couldn't be listed (Forbidden, say): one is typed instead
+    this.nsTyped = false; // the cluster may not list its namespaces (Forbidden): one is typed instead
+    this.nsFailed = false; // listing them failed otherwise: the list is the default and the shown one, asked again
     this.nsSeq = 0;
     this.nsFor = null; // the cluster the namespace list was asked of (a tick asks again for another)
     this.menu = null; // the switch list open: "cluster" | "ns" | null
@@ -195,6 +196,7 @@ export default class K8s extends View {
     this.namespace = c ? ns : null;
     this.namespaces = c ? [c.namespace] : [];
     this.nsTyped = false;
+    this.nsFailed = false;
     this.nsFor = null;
     this.nsSeq++; // a list still being asked for is for the old one
     this.clearView();
@@ -481,8 +483,10 @@ export default class K8s extends View {
     cx.notify();
   }
 
-  // The namespace switch's list: the cluster's default first, then the others by name. When the cluster won't list
-  // them (Forbidden, or no answer) one is typed instead.
+  // The namespace switch's list: the cluster's default first, then the others by name. When the cluster may not list
+  // them (Forbidden) one is typed instead. Any other failure (no answer, signed out) keeps the list, with the default
+  // and the namespace shown, marked failed: ⟳ and the next refresh that goes through ask again. It never touches
+  // the table or its error.
   async loadNamespaces(cx) {
     const c = this.cluster();
     if (!c) return;
@@ -490,10 +494,19 @@ export default class K8s extends View {
     this.nsFor = c.id;
     const r = await runKubectl(this.io(), this.settings, c, namespacesCall());
     if (seq !== this.nsSeq || this.clusterId !== c.id) return;
-    const listed = r.ok ? parseNamespaces(r.stdout) : [];
-    this.nsTyped = !r.ok;
+    const forbidden = !r.ok && r.error.kind === "forbidden";
+    this.nsTyped = forbidden;
+    this.nsFailed = !r.ok && !forbidden;
+    const listed = r.ok ? parseNamespaces(r.stdout) : this.namespace ? [this.namespace] : [];
     this.namespaces = [c.namespace, ...listed.filter((n) => n !== c.namespace)];
     cx?.notify();
+  }
+
+  // A namespace list that failed (not Forbidden) is asked again, once at a time (the mark is set again if it fails).
+  retryNamespaces(cx) {
+    if (!this.nsFailed || !this.cluster()) return;
+    this.nsFailed = false;
+    cx.spawn(async (cx) => this.loadNamespaces(cx));
   }
 
   setSearch(text, cx) {
@@ -621,11 +634,13 @@ export default class K8s extends View {
     if (shown) cx.notify();
   }
 
-  // A refresh now (a switch, or ⟳): it takes over from one running, whose reply is then dropped.
+  // A refresh now (a switch, or ⟳): it takes over from one running, whose reply is then dropped. A namespace list
+  // that failed is asked again too.
   refreshNow(cx) {
     if (!this.cluster() || this.tab === "settings") return;
     this.lastFullAt = this.now();
     cx.spawn(async (cx) => this.refresh(cx));
+    this.retryNamespaces(cx);
   }
 
   takeBusy() {
@@ -659,7 +674,10 @@ export default class K8s extends View {
         this.applyRows(kind, list);
       }
       this.error = error;
-      if (!error) this.loadedAt = this.now();
+      if (!error) {
+        this.loadedAt = this.now();
+        this.retryNamespaces(cx); // its own task: the table doesn't wait for it
+      }
     } finally {
       this.releaseBusy(token);
       cx.notify();
