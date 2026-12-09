@@ -1,8 +1,8 @@
 {
   "repo": "forkadam/herdr-dock",
   "branch": "main",
-  "version": "d783930d49fe",
-  "source": "a7c031e",
+  "version": "b0a2b2bd89b9",
+  "source": "4b37538",
   "mods": [
     "dock-agents",
     "dock-attention",
@@ -16,6 +16,7 @@
     "dock-git-delete",
     "dock-header",
     "dock-jira",
+    "dock-k8s",
     "dock-limits",
     "dock-notes",
     "dock-notifications",

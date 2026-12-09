@@ -1,0 +1,1452 @@
+// src/mods/dock-k8s/main.js
+import { View, div as div7 } from "gpui-kit";
+import { h_flex as h_flex6, v_flex as v_flex7, InputState } from "gpui-base";
+import { appHome, checking, exec, home, pickFiles, readTextFile, setShared as setShared2, theme, window, writeTextFile } from "herdr";
+
+// src/mods/_page.js
+import { setShared, shared } from "herdr";
+
+// src/shared/panel.js
+var PAGE_KEY = "dock.page.active";
+
+// src/mods/_page.js
+var pageShown = (myMod) => shared(PAGE_KEY) === myMod;
+
+// src/shared/path.js
+function slashPath(p) {
+  let s = String(p).replace(/\\/g, "/");
+  s = s.replace(/^([a-zA-Z]):/, (_, d) => d.toUpperCase() + ":");
+  if (s.length > 1 && !/^[A-Z]:\/$/.test(s)) s = s.replace(/\/+$/, "");
+  if (/^[A-Z]:$/.test(s)) s += "/";
+  return s === "" ? "/" : s;
+}
+
+// src/shared/platform.js
+function openUrlCommand(platform, url) {
+  if (platform === "windows") return { command: "rundll32", args: ["url.dll,FileProtocolHandler", url] };
+  if (platform === "macos") return { command: "open", args: [url] };
+  return { command: "xdg-open", args: [url] };
+}
+
+// src/shared/k8s/settings.js
+var K8S_DEFAULTS = {
+  v: 1,
+  clusters: [],
+  refreshSeconds: 10,
+  checkHidden: true,
+  logLines: 200,
+  timeoutSeconds: 15,
+  kubectl: "kubectl"
+};
+function k8sPaths(appHome2) {
+  const dir = slashPath(appHome2) + "/herdr-dock";
+  return { dir, settingsPath: dir + "/k8s.json" };
+}
+var kindOf = (v) => Array.isArray(v) ? "array" : typeof v;
+function parseK8sSettings(text) {
+  const defaults = () => ({ ...K8S_DEFAULTS, clusters: [] });
+  const fail = (error) => ({ ok: false, error, settings: defaults() });
+  const src = String(text ?? "").replace(/^﻿/, "");
+  if (src.trim() === "") return { ok: true, settings: defaults() };
+  let data;
+  try {
+    data = JSON.parse(src);
+  } catch (e) {
+    return fail(`k8s.json is not valid JSON: ${e.message}`);
+  }
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return fail("k8s.json must be a JSON object");
+  for (const key of Object.keys(K8S_DEFAULTS)) {
+    if (key in data && kindOf(data[key]) !== kindOf(K8S_DEFAULTS[key])) {
+      return fail(`${key} must be a ${kindOf(K8S_DEFAULTS[key])}`);
+    }
+  }
+  return { ok: true, settings: { ...defaults(), ...data } };
+}
+function formatK8sSettings(settings) {
+  return JSON.stringify(settings, null, 2) + "\n";
+}
+function checkK8sSettings(settings) {
+  const refresh = settings.refreshSeconds;
+  if (!Number.isFinite(refresh) || refresh < 3) return "Refresh must be at least 3 seconds";
+  const timeout = settings.timeoutSeconds;
+  if (!Number.isFinite(timeout) || timeout < 1 || timeout > 120) return "Timeout must be between 1 and 120 seconds";
+  const seen = /* @__PURE__ */ new Set();
+  const clusters = Array.isArray(settings.clusters) ? settings.clusters : [];
+  for (let i = 0; i < clusters.length; i++) {
+    const c = clusters[i] ?? {};
+    for (const key of ["name", "context", "namespace"]) {
+      if (String(c[key] ?? "").trim() === "") return `Cluster ${i + 1} needs a ${key}`;
+    }
+    const name = String(c.name).trim();
+    if (seen.has(name)) return `Cluster ${i + 1} has the same name as an earlier cluster`;
+    seen.add(name);
+  }
+  return null;
+}
+function newClusterId(clusters) {
+  const used = new Set((clusters ?? []).map((c) => c.id));
+  let n2 = 1;
+  while (used.has(`c${n2}`)) n2++;
+  return `c${n2}`;
+}
+
+// src/shared/notes/listing.js
+var NODE_LIST = [
+  "const fs=require('fs'),path=require('path');",
+  "const dir=process.argv[1];",
+  "try{",
+  "const files=[];",
+  "for(const e of fs.readdirSync(dir,{withFileTypes:true})){",
+  "if(!/\\.md$/i.test(e.name))continue;",
+  "const p=path.join(dir,e.name);",
+  "try{",
+  "const st=fs.statSync(p);if(!st.isFile())continue;",
+  "const fd=fs.openSync(p,'r');let head='';",
+  "try{const buf=Buffer.alloc(16384);const n=fs.readSync(fd,buf,0,buf.length,0);",
+  "const m=/^---\\r?\\n(?:[\\s\\S]*?\\r?\\n)?---(?:\\r?\\n|$)/.exec(buf.toString('utf8',0,n).replace(/^\\uFEFF/,''));",
+  "head=m?Array.from(m[0]).slice(0,4096).join(''):''}finally{fs.closeSync(fd)}",
+  "files.push({name:e.name,mtimeMs:st.mtimeMs,size:st.size,head});",
+  "}catch{}",
+  "}",
+  "console.log(JSON.stringify({ok:true,files}));",
+  "}catch(e){",
+  "console.log(JSON.stringify(e&&e.code==='ENOENT'?{ok:false,missing:true}:{ok:false,missing:false,error:String(e&&e.message||e)}));",
+  "}"
+].join("");
+
+// src/shared/notes/store.js
+var NODE_MKDIR = "const fs=require('fs');fs.mkdirSync(process.argv[1],{recursive:true})";
+var NODE_TRASH = [
+  "const fs=require('fs'),path=require('path');",
+  "const out=(o)=>console.log(JSON.stringify(o));",
+  "try{",
+  "const vault=path.resolve(process.argv[1]),src=path.resolve(process.argv[2]);",
+  "const rel=path.relative(vault,src);",
+  "if(rel===''||rel.startsWith('..')||path.isAbsolute(rel)){out({ok:false,error:'That note is outside the vault'});process.exit(0)}",
+  "if(!fs.existsSync(src)){out({ok:false,error:'That note is already gone',missing:true});process.exit(0)}",
+  "const dir=path.join(vault,'.trash');fs.mkdirSync(dir,{recursive:true});",
+  "const base=path.basename(src),m=/^(.*?)(\\.md)?$/i.exec(base);",
+  "let to=path.join(dir,base);",
+  "for(let i=2;fs.existsSync(to);i++)to=path.join(dir,m[1]+' '+i+(m[2]||''));",
+  "fs.renameSync(src,to);out({ok:true,to});",
+  "}catch(e){out({ok:false,error:String(e&&e.message||e)})}"
+].join("");
+var msg = (e) => String(e?.message ?? e);
+var parentOf = (p) => p.slice(0, Math.max(0, p.lastIndexOf("/")));
+function isStale(e, path) {
+  let text = msg(e);
+  const p = String(path ?? "");
+  for (const x of [p, parentOf(p)]) {
+    if (x === "") continue;
+    text = text.split(x).join("").split(x.replace(/\//g, "\\")).join("");
+  }
+  return /stale/i.test(text);
+}
+async function ensureFolder(io, dir) {
+  try {
+    const r = await io.exec("node", ["-e", NODE_MKDIR, dir]);
+    return r.code === 0 ? null : (r.stderr || `node exit ${r.code}`).trim();
+  } catch (e) {
+    return `couldn't run node: ${msg(e)}`;
+  }
+}
+
+// src/shared/k8s/store.js
+var msg2 = (e) => String(e?.message ?? e);
+async function loadK8sSettings(io) {
+  const settingsText = await io.readTextFile(k8sPaths(io.appHome).settingsPath).catch(() => null);
+  const parsed = parseK8sSettings(settingsText);
+  return {
+    settings: parsed.settings,
+    settingsText,
+    problem: parsed.ok ? null : `herdr-dock/k8s.json: ${parsed.error}; the page works from the defaults`
+  };
+}
+async function saveK8sSettings(io, settings, expectedText) {
+  const problem = checkK8sSettings(settings);
+  if (problem) return { ok: false, error: problem };
+  if (typeof expectedText === "string" && !parseK8sSettings(expectedText).ok) {
+    return { ok: false, error: "k8s.json isn't valid JSON; fix it first" };
+  }
+  const paths = k8sPaths(io.appHome);
+  const err = await ensureFolder(io, paths.dir);
+  if (err) return { ok: false, error: `couldn't create ${paths.dir}: ${err}` };
+  const text = formatK8sSettings(settings);
+  try {
+    await io.writeTextFile(paths.settingsPath, text, expectedText ?? null);
+    return { ok: true, text };
+  } catch (e) {
+    if (isStale(e, paths.settingsPath)) return { ok: false, stale: true, error: "k8s.json changed on disk meanwhile; reopen Settings and save again" };
+    return { ok: false, error: `couldn't save: ${msg2(e)}` };
+  }
+}
+
+// src/shared/k8s/kubectl.js
+var PODS_TEMPLATE = String.raw`{range .items[*]}{.metadata.name}{"\t"}{.status.phase}{"\t"}{.status.reason}{"\t"}{.metadata.deletionTimestamp}{"\t"}{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}{"\t"}{.spec.nodeName}{"\t"}{.metadata.creationTimestamp}{"\t"}{range .status.initContainerStatuses[*]}{.ready}|{.restartCount}|{.state.waiting.reason}|{.state.terminated.reason}|{.state.terminated.exitCode}|{.state.terminated.signal}|{.state.running.startedAt},{end}{"\t"}{range .status.containerStatuses[*]}{.ready}|{.restartCount}|{.state.waiting.reason}|{.state.terminated.reason}|{.state.terminated.exitCode}|{.state.terminated.signal}|{.state.running.startedAt},{end}{"\t"}{.spec.containers[*].name}{"\t"}{range .spec.initContainers[*]}{.restartPolicy},{end}{"\n"}{end}`;
+var DEPLOYMENTS_TEMPLATE = String.raw`{range .items[*]}{.metadata.name}{"\t"}{.spec.replicas}{"\t"}{.status.readyReplicas}{"\t"}{.status.updatedReplicas}{"\t"}{.status.availableReplicas}{"\t"}{.metadata.creationTimestamp}{"\n"}{end}`;
+var NAMESPACES_TEMPLATE = "{.items[*].metadata.name}";
+function kubectlArgs(cluster, rest, timeoutS) {
+  return [
+    ...cluster.kubeconfig ? ["--kubeconfig", cluster.kubeconfig] : [],
+    "--context",
+    cluster.context,
+    "--request-timeout=" + timeoutS + "s",
+    ...rest
+  ];
+}
+var contextsArgs = (kubeconfig) => ["config", "get-contexts", "-o", "name", ...kubeconfig ? ["--kubeconfig", kubeconfig] : []];
+var podsCall = (ns) => ["get", "pods", "-n", ns, "-o", "jsonpath=" + PODS_TEMPLATE];
+var deploymentsCall = (ns) => ["get", "deployments", "-n", ns, "-o", "jsonpath=" + DEPLOYMENTS_TEMPLATE];
+var namespacesCall = () => ["get", "namespaces", "-o", "jsonpath=" + NAMESPACES_TEMPLATE];
+var eventsCall = (ns, podName) => [
+  "get",
+  "events",
+  "-n",
+  ns,
+  ...podName ? ["--field-selector", `involvedObject.kind=Pod,involvedObject.name=${podName}`] : [],
+  "-o",
+  "json"
+];
+var podCall = (ns, name) => ["get", "pod", name, "-n", ns, "-o", "json"];
+function classifyError(failure, c) {
+  const timeout = { kind: "timeout", text: `cluster didn't answer in ${c.timeoutS} s` };
+  if (failure instanceof Error) {
+    return /timed? out|ETIMEDOUT|timeout/i.test(failure.message) ? timeout : { kind: "missing", text: `kubectl not found at ${c.kubectl} (Settings \u2192 kubectl path)` };
+  }
+  const stderr = String(failure?.stderr ?? "");
+  const first = stderr.split("\n").map((l) => l.trim()).find(Boolean) || "";
+  if (/no such file or directory/.test(stderr) && c.kubeconfig && stderr.includes(c.kubeconfig)) {
+    return { kind: "no-kubeconfig", text: `kubeconfig not found: ${c.kubeconfig}` };
+  }
+  if (/Unauthorized|getting credentials|exec plugin|You must be logged in/.test(stderr)) {
+    return { kind: "unauthorized", text: `${first} \u2014 run kubectl --context ${c.context} get ns in a terminal to sign in` };
+  }
+  if (/Forbidden|forbidden:/.test(stderr)) return { kind: "forbidden", text: `no permission: ${first}` };
+  if (/namespaces? "[^"]+" not found/.test(stderr)) {
+    return { kind: "no-namespace", text: `${c.namespace} doesn't exist on this cluster; pick another` };
+  }
+  if (/deadline exceeded|Client\.Timeout|i\/o timeout/.test(stderr)) return timeout;
+  return { kind: "other", text: first || `kubectl exit ${failure?.code}` };
+}
+async function runKubectl(io, settings, cluster, rest) {
+  const c = {
+    kubectl: settings.kubectl,
+    context: cluster.context,
+    namespace: cluster.namespace,
+    kubeconfig: cluster.kubeconfig,
+    timeoutS: settings.timeoutSeconds
+  };
+  let r;
+  try {
+    r = await io.exec(settings.kubectl, kubectlArgs(cluster, rest, settings.timeoutSeconds), { timeout: (settings.timeoutSeconds + 5) * 1e3 });
+  } catch (e) {
+    return { ok: false, error: classifyError(e instanceof Error ? e : new Error(String(e)), c) };
+  }
+  if (!r) return { ok: false, error: { kind: "other", text: "kubectl gave no result" } };
+  if (r.code === 0) return { ok: true, stdout: r.stdout };
+  return { ok: false, error: classifyError(r, c) };
+}
+
+// src/shared/k8s/deployments.js
+var n = (s) => Number(s) || 0;
+var deploymentProblem = (d) => d.ready < d.desired;
+function parseDeployments(stdout) {
+  const out = [];
+  for (const raw of String(stdout || "").replace(/\r/g, "").split("\n")) {
+    if (!raw.trim()) continue;
+    const f = raw.split("	");
+    if (f.length < 6) continue;
+    out.push({ name: f[0], desired: n(f[1]), ready: n(f[2]), updated: n(f[3]), available: n(f[4]), created: f[5] });
+  }
+  return out.sort((a, b) => Number(deploymentProblem(b)) - Number(deploymentProblem(a)) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+var parseNamespaces = (stdout) => String(stdout || "").split(/\s+/).filter(Boolean).sort();
+
+// src/shared/k8s/pods.js
+var BAD_STATUS = ["CrashLoopBackOff", "Error", "Failed", "OOMKilled", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError"];
+var OK_STATUS = ["Running", "Completed", "Succeeded"];
+var num = (s) => s === "" || s === void 0 ? null : Number(s);
+function parseContainers(field2, policies = []) {
+  return field2.split(",").filter(Boolean).map((c, i) => {
+    const [ready, restarts, waiting, terminated, exitCode, signal, running] = c.split("|");
+    return {
+      ready: ready === "true",
+      restarts: Number(restarts) || 0,
+      waiting: waiting || "",
+      terminated: terminated || "",
+      exitCode: num(exitCode),
+      signal: num(signal),
+      running: !!running,
+      restartable: policies[i] === "Always"
+    };
+  });
+}
+function parsePods(stdout) {
+  const pods = [];
+  for (const raw of String(stdout || "").replace(/\r/g, "").split("\n")) {
+    if (!raw.trim()) continue;
+    const f = raw.split("	");
+    if (f.length !== 11) continue;
+    const slash = f[4].indexOf("/");
+    const ownerKind = slash < 0 ? "" : f[4].slice(0, slash);
+    const ownerName = slash < 0 ? "" : f[4].slice(slash + 1);
+    const policies = f[10] ? f[10].split(",").slice(0, -1) : [];
+    const init = parseContainers(f[7], policies);
+    const containers = parseContainers(f[8]);
+    const pod = {
+      name: f[0],
+      phase: f[1],
+      reason: f[2],
+      deleting: f[3] !== "",
+      owner: ownerKind || ownerName ? { kind: ownerKind, name: ownerName } : null,
+      node: f[5],
+      created: f[6],
+      init,
+      containers,
+      initTotal: policies.length,
+      total: f[9].split(" ").filter(Boolean).length + policies.filter((x) => x === "Always").length,
+      ready: [...containers, ...init.filter((c) => c.restartable)].filter((c) => c.ready).length,
+      restarts: 0,
+      status: ""
+    };
+    const st = podState(pod);
+    pod.status = st.status;
+    pod.restarts = [...containers, ...init.filter((c) => c.restartable || st.initializing)].reduce((n2, c) => n2 + c.restarts, 0);
+    pods.push(pod);
+  }
+  return pods;
+}
+var isTerm = (c) => !!c.terminated || c.exitCode !== null;
+var termText = (c) => c.terminated || (c.signal ? "Signal:" + c.signal : "ExitCode:" + c.exitCode);
+function podState(pod) {
+  let initializing = false;
+  let reason = pod.reason || pod.phase;
+  let stopped = false;
+  const init = pod.init || [];
+  for (let i = 0; i < init.length; i++) {
+    const c = init[i];
+    if (isTerm(c) && c.exitCode === 0) continue;
+    if (c.restartable && (c.running || c.ready)) continue;
+    if (isTerm(c)) reason = "Init:" + termText(c);
+    else if (c.waiting && c.waiting !== "PodInitializing") reason = "Init:" + c.waiting;
+    else reason = "Init:" + i + "/" + (pod.initTotal ?? init.length);
+    stopped = true;
+    initializing = true;
+    break;
+  }
+  if (!stopped) {
+    let hasRunning = false;
+    const cs = pod.containers || [];
+    for (let i = cs.length - 1; i >= 0; i--) {
+      const c = cs[i];
+      if (c.waiting) reason = c.waiting;
+      else if (isTerm(c)) reason = termText(c);
+      else if (c.ready && c.running) hasRunning = true;
+    }
+    if (reason === "Completed" && hasRunning) reason = "Running";
+  }
+  if (pod.deleting && pod.phase !== "Succeeded" && pod.phase !== "Failed") reason = "Terminating";
+  return { status: reason, initializing };
+}
+var isBad = (status) => BAD_STATUS.includes(status) || status.startsWith("Init:") && BAD_STATUS.includes(status.slice(5));
+function isProblem(pod, prevRestarts) {
+  const st = pod.status;
+  if (!OK_STATUS.includes(st)) return true;
+  if (st === "Running" && pod.ready < pod.total) return true;
+  return prevRestarts !== void 0 && pod.restarts > prevRestarts;
+}
+function sortPods(pods, prevByName) {
+  const rank = (p) => isBad(p.status) ? 0 : isProblem(p, prevByName && prevByName.get(p.name)) ? 1 : 2;
+  return [...pods].sort((a, b) => rank(a) - rank(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+function podBadge(pods) {
+  const bad2 = pods.filter((p) => isProblem(p, void 0));
+  if (!bad2.length) return null;
+  return { count: bad2.length, tone: bad2.some((p) => isBad(p.status)) ? "bad" : "warn" };
+}
+
+// src/shared/k8s/events.js
+var ms = (s) => {
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? 0 : t;
+};
+function parseEvents(jsonText) {
+  let data;
+  try {
+    data = JSON.parse(jsonText);
+  } catch {
+    throw new Error("events: not JSON");
+  }
+  const items = data && Array.isArray(data.items) ? data.items : [];
+  const events = items.map((e) => {
+    const kind = e.involvedObject && e.involvedObject.kind || "";
+    const name = e.involvedObject && e.involvedObject.name || "";
+    const time = e.series && e.series.lastObservedTime || e.lastTimestamp || e.eventTime || e.metadata && e.metadata.creationTimestamp;
+    return {
+      type: e.type || "",
+      reason: e.reason || "",
+      kind,
+      name,
+      object: kind + "/" + name,
+      message: e.message || "",
+      count: e.series && e.series.count || e.count || 1,
+      lastSeen: ms(time)
+    };
+  });
+  return events.sort((a, b) => Number(b.type === "Warning") - Number(a.type === "Warning") || b.lastSeen - a.lastSeen);
+}
+var WARNING_WINDOW_MS = 36e5;
+var isRecentWarning = (e, nowMs) => e.type === "Warning" && nowMs - e.lastSeen <= WARNING_WINDOW_MS;
+var warningsLastHour = (events, nowMs) => events.filter((e) => isRecentWarning(e, nowMs)).length;
+
+// src/shared/k8s/detail.js
+function podDetail(jsonText) {
+  let p;
+  try {
+    p = JSON.parse(jsonText);
+  } catch {
+    throw new Error("pod: not JSON");
+  }
+  p = p || {};
+  const meta = p.metadata || {};
+  const spec = p.spec || {};
+  const status = p.status || {};
+  const o = Array.isArray(meta.ownerReferences) ? meta.ownerReferences[0] : null;
+  const statuses = new Map((status.containerStatuses || []).map((s) => [s.name, s]));
+  const containers = (spec.containers || []).map((c) => {
+    const s = statuses.get(c.name);
+    const st = s && s.state || {};
+    const key = ["running", "waiting", "terminated"].find((k) => st[k]);
+    const term = s && s.lastState && s.lastState.terminated;
+    return {
+      name: c.name,
+      image: c.image || "",
+      state: key || "unknown",
+      reason: key && st[key].reason || "",
+      ready: !!(s && s.ready),
+      restarts: s && s.restartCount || 0,
+      lastTermination: term ? { reason: term.reason || "", exitCode: term.exitCode } : null
+    };
+  });
+  return {
+    name: meta.name || "",
+    namespace: meta.namespace || "",
+    owner: o ? { kind: o.kind, name: o.name } : null,
+    node: spec.nodeName || "",
+    ip: status.podIP || "",
+    qos: status.qosClass || "",
+    started: status.startTime || "",
+    conditions: (status.conditions || []).map((c) => ({ type: c.type, status: c.status, reason: c.reason || "" })),
+    containers
+  };
+}
+
+// src/shared/k8s/poll.js
+var HIDDEN_MS = 6e4;
+function dueAction({ shown, wasShown, now, lastFullAt, lastBadgeAt, refreshMs, checkHidden, busy }) {
+  if (busy) return null;
+  if (shown) return !wasShown || now - lastFullAt >= refreshMs ? "full" : null;
+  if (checkHidden) return now - lastBadgeAt >= HIDDEN_MS ? "badge" : null;
+  return wasShown ? "clear" : null;
+}
+
+// src/mods/dock-k8s/sidebar.js
+import { div } from "gpui-kit";
+import { v_flex } from "gpui-base";
+var TABS = [
+  { id: "overview", name: "Overview" },
+  { id: "pods", name: "Pods" },
+  { id: "deployments", name: "Deployments" },
+  { id: "events", name: "Events" }
+];
+function sidebar(page, t) {
+  const warnings = page.rows ? warningsLastHour(page.rows.events, page.now()) : 0;
+  const item = (id, label) => div().id(`k8s-tab-${id}`).h(28).px(10).flex().flex_none().items_center().rounded(7).text_size(12.5).cursor_pointer().when(page.tab === id, (el) => el.bg(t.raised ?? t.selected).text_color(t.foreground)).when(page.tab !== id, (el) => el.text_color(t.muted).hover((s) => s.bg(t.hover))).on_click((_e, cx) => page.showTab(id, cx)).child(label);
+  return v_flex().id("k8s-sidebar").w(168).flex_none().p(12).gap(2).border_r(1).border_color(t.border).children(TABS.map((x) => item(x.id, x.id === "events" && warnings > 0 ? `${x.name} \u25B2${warnings}` : x.name))).child(div().flex_none().h(1).my(6).bg(t.border)).child(item("settings", page.draft.dirty ? "Settings \u2022" : "Settings"));
+}
+
+// src/mods/dock-k8s/settings-tab.js
+import { div as div2 } from "gpui-kit";
+import { h_flex, v_flex as v_flex2, Input } from "gpui-base";
+var WARN = "#d29922";
+var input = (t, state) => Input.new(state).h(34).px(10).rounded(8).border_1().border_color(t.input ?? t.border).bg(t.background).text_size(12.8).text_color(t.foreground);
+function labelled(t, label, hint, body) {
+  return v_flex2().gap(4).child(div2().text_size(12.5).font_semibold().child(label)).child(body).when(Boolean(hint), (el) => el.child(div2().text_size(11.5).text_color(t.dim).child(hint)));
+}
+function conflictBar(page, t) {
+  return h_flex().id("k8s-conflict").flex_none().px(16).py(8).gap(8).items_center().border_b(1).border_color(WARN).child(div2().flex_1().min_w(0).text_size(12.5).text_color(WARN).child("k8s.json changed outside this form")).child(page.button(t, "k8s-conflict-load", "Load file", (cx) => page.run(cx, (cx2) => page.revertDraft(cx2)), { tip: "Drop your unsaved changes and show the file" })).child(page.button(t, "k8s-conflict-keep", "Keep editing", (cx) => {
+    page.conflict = false;
+    cx.notify();
+  }, { tip: "Saving over the changed file is refused until you load it" }));
+}
+function clusterRow(page, t, c) {
+  const where = `${c.context} \xB7 ${c.namespace} \xB7 ${c.kubeconfig || "default kubeconfig"}`;
+  return h_flex().id(`k8s-cluster-${c.id}`).px(10).py(6).gap(8).items_center().rounded(7).border_1().border_color(t.border).child(div2().flex_none().text_size(12.5).font_semibold().child(c.name)).child(div2().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(where)).child(page.button(t, `k8s-cluster-remove-${c.id}`, "Remove", (cx) => page.removeCluster(c.id, cx)));
+}
+function choice(t, id, label, on, onClick) {
+  return h_flex().id(id).px(10).py(6).items_center().rounded(7).cursor_pointer().border_1().text_size(12.5).border_color(on ? t.accent : t.border).when(on, (el) => el.bg(t.raised ?? t.selected)).when(!on, (el) => el.hover((s) => s.bg(t.hover))).on_click((_e, cx) => onClick(cx)).child(label);
+}
+function contextList(page, t, kubeconfig, contexts) {
+  return v_flex2().gap(6).children(contexts.map((name, i) => choice(t, `k8s-add-ctx-${i}`, name, false, (cx) => page.run(cx, (cx2) => page.pickContext(kubeconfig, name, cx2)))));
+}
+function sourceStep(page, t, f) {
+  const busy = page.addBusy;
+  return v_flex2().gap(10).child(labelled(
+    t,
+    "From your kubeconfig",
+    "The contexts kubectl reads by default (~/.kube/config and $KUBECONFIG).",
+    f.contexts.length > 0 ? contextList(page, t, "", f.contexts) : div2().text_size(12).text_color(t.dim).child(busy ? "Asking kubectl\u2026" : "kubectl listed no contexts")
+  )).child(labelled(t, "Or another kubeconfig file", "Choose one, or type its path (macOS's file dialog hides ~/.kube until Cmd+Shift+. is pressed).", v_flex2().gap(6).child(h_flex().gap(8).items_center().child(page.button(t, "k8s-add-file", "Choose file\u2026", (cx) => page.run(cx, (cx2) => page.chooseKubeconfig(cx2)), { enabled: !busy })).child(div2().flex_1().min_w(0).child(input(t, page.inputs.kubeconfigPath))).child(page.button(t, "k8s-add-use", "Use", (cx) => page.run(cx, (cx2) => page.useKubeconfig(page.inputs.kubeconfigPath.value(), cx2)), { enabled: !busy })))));
+}
+function contextStep(page, t, f) {
+  return labelled(t, "Context", `In ${f.kubeconfig}`, contextList(page, t, f.kubeconfig, f.contexts));
+}
+function detailsStep(page, t, f) {
+  return v_flex2().gap(10).child(div2().text_size(11.5).text_color(t.dim).child(`Context ${f.context} \xB7 ${f.kubeconfig || "default kubeconfig"}`)).child(labelled(t, "Name", "How the cluster is shown in the page's header.", input(t, page.inputs.clusterName))).child(labelled(t, "Default namespace", f.namespaces.length > 0 ? "Pick one or type it." : "Type it (this context can't list namespaces).", v_flex2().gap(6).child(input(t, page.inputs.clusterNamespace)).when(f.namespaces.length > 0, (el) => el.child(v_flex2().id("k8s-add-namespaces").max_h(200).overflow_y_scrollbar().gap(4).children(f.namespaces.map((ns, i) => choice(t, `k8s-add-ns-${i}`, ns, f.namespace === ns, (cx) => page.setAddNamespace(ns, cx)))))))).child(h_flex().child(page.button(t, "k8s-add-finish", "Add cluster", (cx) => page.finishAdd(cx), { primary: true })));
+}
+function addBox(page, t) {
+  const f = page.addFlow;
+  const step = f.step === "source" ? sourceStep(page, t, f) : f.step === "context" ? contextStep(page, t, f) : detailsStep(page, t, f);
+  return v_flex2().id("k8s-add-box").gap(10).p(12).rounded(8).border_1().border_color(t.border).child(h_flex().items_center().gap(8).child(div2().flex_1().text_size(12.5).font_semibold().child("Add cluster")).child(page.button(t, "k8s-add-cancel", "Cancel", (cx) => page.cancelAdd(cx)))).child(step).when(Boolean(page.formMessage), (el) => el.child(div2().text_size(12.5).text_color(t.blocked).child(page.formMessage)));
+}
+function clustersSection(page, t) {
+  const clusters = page.draft.clusters;
+  return labelled(t, "Clusters", null, v_flex2().gap(6).when(clusters.length === 0, (el) => el.child(div2().text_size(12).text_color(t.dim).child("No clusters yet"))).children(clusters.map((c) => clusterRow(page, t, c))).child(page.addFlow ? addBox(page, t) : h_flex().child(page.button(t, "k8s-add", "Add cluster\u2026", (cx) => page.run(cx, (cx2) => page.startAdd(cx2))))));
+}
+function toggle(page, t) {
+  const on = page.draft.checkHidden === true;
+  return h_flex().id("k8s-check-hidden").h(30).px(8).gap(6).items_center().rounded(6).text_size(12.5).cursor_pointer().text_color(on ? t.foreground : t.muted).hover((s) => s.bg(t.hover)).on_click((_e, cx) => page.setField("checkHidden", !on, cx)).child(on ? "\u2611 Check pods every 60 s while the page is hidden" : "\u2610 Check pods every 60 s while the page is hidden");
+}
+function settingsTab(page, t) {
+  const first = (page.settings?.clusters ?? []).length === 0;
+  return v_flex2().flex_1().min_w(0).min_h(0).when(page.conflict, (el) => el.child(conflictBar(page, t))).child(v_flex2().id("k8s-settings").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().py(24).px(24).child(v_flex2().w_full().max_w(640).gap(18).child(div2().text_size(18).font_semibold().child(first ? "Set up Kubernetes" : "Settings")).when(Boolean(page.problem), (el) => el.child(div2().text_size(11.5).text_color(WARN).child(page.problem))).child(clustersSection(page, t)).child(labelled(t, "Refresh every (s)", "While the page is shown; at least 3.", input(t, page.inputs.refreshSeconds))).child(labelled(t, "Check while hidden", "Keeps the Pages bar badge current.", toggle(page, t))).child(labelled(t, "kubectl timeout (s)", "Per call.", input(t, page.inputs.timeoutSeconds))).child(labelled(t, "kubectl path", "kubectl from PATH, or a full path.", input(t, page.inputs.kubectl))).child(h_flex().gap(8).items_center().child(page.button(t, "k8s-save", page.saving ? "Saving\u2026" : "Save", (cx) => page.run(cx, (cx2) => page.saveSettings(cx2)), { primary: true, enabled: !page.saving })).child(page.button(t, "k8s-revert", "Revert", (cx) => page.run(cx, (cx2) => page.revertDraft(cx2)), { enabled: page.draft.dirty && !page.saving })).child(page.button(t, "k8s-open-json", "Open k8s.json", (cx) => page.openSettingsFile(cx)))).when(Boolean(page.formMessage) && !page.addFlow, (el) => el.child(div2().text_size(12.5).text_color(t.blocked).child(page.formMessage)))));
+}
+
+// src/mods/dock-k8s/header.js
+import { div as div4 } from "gpui-kit";
+import { h_flex as h_flex3, v_flex as v_flex4, Input as Input2 } from "gpui-base";
+
+// src/shared/fit-height.js
+function fitHeight({ rows = 0, rowH = 0, gap = 0, pad = 0, extra = 0, max = Infinity } = {}) {
+  const n2 = Math.max(0, rows);
+  return Math.min(max, n2 * rowH + Math.max(0, n2 - 1) * gap + pad + extra);
+}
+
+// src/mods/dock-k8s/tables.js
+import { div as div3 } from "gpui-kit";
+import { h_flex as h_flex2, v_flex as v_flex3 } from "gpui-base";
+
+// src/shared/k8s/overview.js
+var FILTERS = {
+  Running: (p) => p.phase === "Running",
+  Pending: (p) => p.phase === "Pending",
+  Failed: (p) => p.phase === "Failed",
+  Succeeded: (p) => p.phase === "Succeeded",
+  notReady: (p) => p.phase === "Running" && p.ready < p.total,
+  crashLooping: (p) => p.status === "CrashLoopBackOff"
+};
+var podFilter = (key) => FILTERS[key] || (() => false);
+function overviewModel(pods, deployments, events, nowMs) {
+  const counts = {};
+  for (const k of Object.keys(FILTERS)) counts[k] = pods.filter(FILTERS[k]).length;
+  return {
+    counts,
+    deploymentsBehind: deployments.filter(deploymentProblem).length,
+    warnings: events.filter((e) => isRecentWarning(e, nowMs)).sort((a, b) => b.lastSeen - a.lastSeen).slice(0, 5)
+  };
+}
+
+// src/shared/k8s/age.js
+function age(createdIso, nowMs) {
+  const t = Date.parse(createdIso);
+  if (!Number.isFinite(t)) return "";
+  const s = Math.max(0, Math.floor((nowMs - t) / 1e3));
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m";
+  const h = Math.floor(m / 60);
+  if (h < 10) return m % 60 ? h + "h" + m % 60 + "m" : h + "h";
+  if (h < 48) return h + "h";
+  return Math.floor(h / 24) + "d";
+}
+
+// src/mods/dock-k8s/tables.js
+var WARN2 = "#d29922";
+var bad = (t) => t.blocked ?? "#e5484d";
+var FILTER_NAMES = { Running: "Running", Pending: "Pending", Failed: "Failed", Succeeded: "Succeeded", notReady: "Not ready", crashLooping: "Crash looping" };
+var has = (page, text) => text.toLowerCase().includes(page.search.trim().toLowerCase());
+var agoOf = (ms2, now) => ms2 ? age(new Date(ms2).toISOString(), now) : "";
+var shownPods = (page) => page.rows.pods.filter((p) => has(page, p.name) && (page.podFilter ? podFilter(page.podFilter)(p) : true));
+var shownDeployments = (page) => page.rows.deployments.filter((d) => has(page, d.name));
+var shownEvents = (page) => page.rows.events.filter((e) => has(page, e.object));
+var cell = (col, text, color) => div3().flex_none().min_w(0).truncate().when(Boolean(col.flex), (el) => el.flex_1()).when(!col.flex, (el) => el.w(col.w)).when(Boolean(col.right), (el) => el.text_right()).when(Boolean(color), (el) => el.text_color(color)).child(text);
+function titles(t, cols) {
+  return h_flex2().h(28).px(12).gap(10).flex_none().items_center().border_b(1).border_color(t.border).text_size(11).text_color(t.dim).children(cols.map((c) => cell(c, c.title)));
+}
+function row(t, id, cols, values, color, { selected = false, onClick = null } = {}) {
+  return h_flex2().id(id).h(28).px(12).gap(10).flex_none().items_center().border_b(1).border_color(t.border).text_size(12.5).text_color(color ?? t.foreground).hover((s) => s.bg(t.hover)).when(selected, (el) => el.bg(t.selected)).when(Boolean(onClick), (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx))).children(cols.map((c, i) => cell(c, values[i])));
+}
+function emptyLine(page, t, kind, loaded, total) {
+  const text = !loaded ? page.busy ? "Loading\u2026" : "" : total === 0 ? `No ${kind} in ${page.namespace}` : `No ${kind} match`;
+  return div3().id(`k8s-${kind}-empty`).px(16).py(12).text_size(12.5).text_color(t.dim).child(text);
+}
+function list(page, t, kind, cols, rows, loaded, total, above) {
+  return v_flex3().id(`k8s-${kind}`).flex_1().min_w(0).min_h(0).when(Boolean(above), (el) => el.child(above)).child(titles(t, cols)).child(v_flex3().flex_1().min_h(0).child(v_flex3().id(`k8s-${kind}-rows`).flex_1().min_h(0).overflow_y_scrollbar().when(rows.length === 0, (el) => el.child(emptyLine(page, t, kind, loaded, total))).children(rows)));
+}
+var POD_COLS = [
+  { title: "NAME", flex: true, get: (p) => p.name },
+  { title: "READY", w: 52, get: (p) => `${p.ready}/${p.total}` },
+  { title: "STATUS", w: 150, get: (p) => p.status },
+  { title: "RESTARTS", w: 64, right: true, get: (p) => String(p.restarts) },
+  { title: "OWNER", w: 96, panel: true, get: (p) => p.owner?.kind ?? "" },
+  { title: "NODE", w: 140, panel: true, get: (p) => p.node },
+  { title: "AGE", w: 56, right: true, get: (p, now) => age(p.created, now) }
+];
+function filterBar(page, t) {
+  if (!page.podFilter) return null;
+  return h_flex2().id("k8s-filter").h(32).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border).child(div3().text_size(12).text_color(t.dim).child("Filtered:")).child(h_flex2().id("k8s-filter-clear").h(22).px(8).gap(6).items_center().rounded(6).bg(t.selected).cursor_pointer().text_size(12).tooltip("Show every pod").on_click((_e, cx) => page.clearPodFilter(cx)).child(FILTER_NAMES[page.podFilter] ?? page.podFilter).child(div3().text_color(t.dim).child("\xD7")));
+}
+function podsTable(page, t) {
+  const now = page.now();
+  const open = page.selected != null;
+  const cols = open ? POD_COLS.filter((c) => !c.panel) : POD_COLS;
+  const rows = shownPods(page).map((p) => {
+    const color = isBad(p.status) ? bad(t) : isProblem(p, page.prevRestarts.get(p.name)) ? WARN2 : null;
+    return row(
+      t,
+      `k8s-pod-${p.name}`,
+      cols,
+      cols.map((c) => c.get(p, now)),
+      color,
+      { selected: p.name === page.selected, onClick: (cx) => page.run(cx, (cx2) => page.openPod(p.name, cx2)) }
+    );
+  });
+  return list(page, t, "pods", cols, rows, page.loaded.pods, page.rows.pods.length, filterBar(page, t));
+}
+var DEPLOY_COLS = [
+  { title: "NAME", flex: true },
+  { title: "READY", w: 64, right: true },
+  { title: "UP-TO-DATE", w: 80, right: true },
+  { title: "AVAILABLE", w: 76, right: true },
+  { title: "AGE", w: 56, right: true }
+];
+function deploymentsTable(page, t) {
+  const now = page.now();
+  const rows = shownDeployments(page).map((d) => row(
+    t,
+    `k8s-deploy-${d.name}`,
+    DEPLOY_COLS,
+    [d.name, `${d.ready}/${d.desired}`, String(d.updated), String(d.available), age(d.created, now)],
+    deploymentProblem(d) ? WARN2 : null
+  ));
+  return list(page, t, "deployments", DEPLOY_COLS, rows, page.loaded.deployments, page.rows.deployments.length);
+}
+var EVENT_COLS = [
+  { title: "TYPE", w: 64 },
+  { title: "REASON", w: 130 },
+  { title: "OBJECT", w: 200 },
+  { title: "MESSAGE", flex: true },
+  { title: "COUNT", w: 52, right: true },
+  { title: "LAST SEEN", w: 72, right: true }
+];
+function eventsTable(page, t) {
+  const now = page.now();
+  const rows = shownEvents(page).map((e, i) => row(
+    t,
+    `k8s-event-${i}`,
+    EVENT_COLS,
+    [e.type, e.reason, e.object, e.message.replace(/\s+/g, " "), String(e.count), agoOf(e.lastSeen, now)],
+    e.type === "Warning" ? WARN2 : null
+  ));
+  return list(page, t, "events", EVENT_COLS, rows, page.loaded.events, page.rows.events.length);
+}
+
+// src/mods/dock-k8s/header.js
+var SCRIM = "#00000033";
+var HEADER_H = 44;
+var SIDEBAR_W = 168;
+var MENU_W = 280;
+var ROW_H = 30;
+var MENU_MAX_H = 320;
+function ageText(page) {
+  if (page.loadedAt === null) return page.busy ? "loading\u2026" : page.error ? "stale" : "";
+  const n2 = Math.max(0, Math.floor((page.now() - page.loadedAt) / 1e3));
+  return page.error ? `stale \xB7 ${n2}s ago` : `${n2}s ago`;
+}
+function countText(page) {
+  if (page.tab === "deployments") return page.loaded.deployments ? `${shownDeployments(page).length} deployments` : "";
+  if (page.tab === "events") return page.loaded.events ? `${shownEvents(page).length} events` : "";
+  return page.loaded.pods ? `${page.tab === "pods" ? shownPods(page).length : page.rows.pods.length} pods` : "";
+}
+function switchButton(page, t, id, which, label) {
+  const open = page.menu === which;
+  return h_flex3().id(id).h(28).px(10).gap(6).flex_none().max_w(220).items_center().rounded(7).border_1().border_color(t.border).text_size(12.5).cursor_pointer().bg(open ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => page.toggleMenu(which, cx)).child(div4().min_w(0).truncate().child(label)).child(div4().flex_none().text_color(t.dim).child("\u25BE"));
+}
+function header(page, t) {
+  const c = page.cluster();
+  const warnings = warningsLastHour(page.rows.events, page.now());
+  const stale = page.error !== null;
+  const top = h_flex3().id("k8s-header").h(HEADER_H).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border).child(switchButton(page, t, "k8s-cluster", "cluster", c?.name ?? "")).child(switchButton(page, t, "k8s-ns", "ns", `ns: ${page.namespace ?? ""}`)).child(h_flex3().id("k8s-search").w(220).h(28).px(8).gap(6).flex_none().items_center().rounded(7).border_1().border_color(t.input ?? t.border).child(div4().flex_none().text_size(12).text_color(t.dim).child("/")).child(Input2.new(page.inputs.search).flex_1().h_full().text_size(12.5).text_color(t.foreground))).child(div4().flex_1()).child(div4().flex_none().text_size(12).text_color(t.muted).child(countText(page))).when(warnings > 0, (el) => el.child(div4().id("k8s-warnings").flex_none().text_size(12).text_color(WARN2).tooltip("Warning events in this namespace in the last hour").child(`\u25B2${warnings}`))).child(div4().flex_none().text_size(12).text_color(stale ? WARN2 : t.dim).child(ageText(page))).child(page.button(t, "k8s-refresh", "\u27F3", (cx) => page.refreshNow(cx), { enabled: !page.busy, tip: page.busy ? "Refreshing\u2026" : "Refresh now" }));
+  return v_flex4().flex_none().child(top).when(stale, (el) => el.child(div4().id("k8s-error").px(12).py(6).flex_none().truncate().border_b(1).border_color(t.border).text_size(12).text_color(page.error?.kind === "timeout" ? WARN2 : bad(t)).child(page.error?.text ?? "")));
+}
+function entry(t, id, label, note, on, onClick) {
+  return h_flex3().id(id).h(ROW_H).px(10).gap(8).flex_none().items_center().rounded(6).cursor_pointer().bg(on ? t.selected : t.popover).hover((s) => s.bg(t.hover)).on_click((_e, cx) => onClick(cx)).child(div4().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(label)).when(Boolean(note), (el) => el.child(div4().flex_none().max_w(140).truncate().text_size(11).text_color(t.dim).child(note)));
+}
+function clusterEntries(page, t) {
+  return page.settings.clusters.map((c, i) => entry(
+    t,
+    `k8s-cluster-${i}`,
+    c.name,
+    c.context,
+    c.id === page.clusterId,
+    (cx) => page.selectCluster(c.id, cx)
+  ));
+}
+function nsEntries(page, t) {
+  return page.namespaces.map((n2, i) => entry(
+    t,
+    `k8s-ns-${i}`,
+    n2,
+    i === 0 ? "default" : "",
+    n2 === page.namespace,
+    (cx) => page.selectNamespace(n2, cx)
+  ));
+}
+function switchMenu(page, t) {
+  const cluster = page.menu === "cluster";
+  const rows = cluster ? clusterEntries(page, t) : nsEntries(page, t);
+  const typed = !cluster && page.nsTyped;
+  const box = v_flex4().id("k8s-menu").absolute().top(HEADER_H - 4).left(cluster ? SIDEBAR_W + 12 : SIDEBAR_W + 160).w(MENU_W).p(6).gap(4).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_lg().text_color(t.foreground).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).when(typed, (el) => el.child(div4().px(4).text_size(11.5).text_color(t.dim).child("This cluster won't list its namespaces: type one")).child(Input2.new(page.inputs.namespace).h(30).px(8).rounded(6).border_1().border_color(t.input ?? t.border).text_size(12.5))).child(v_flex4().flex_none().h(fitHeight({ rows: rows.length, rowH: ROW_H, gap: 1, max: MENU_MAX_H })).min_h(0).child(v_flex4().id("k8s-menu-rows").flex_1().min_h(0).overflow_y_scrollbar().gap(1).children(rows)));
+  return div4().id("k8s-menu-scrim").absolute().inset_0().bg(SCRIM).on_mouse_down("left", (_e, cx) => {
+    cx.stop_propagation();
+    page.toggleMenu(null, cx);
+  }).child(box);
+}
+
+// src/mods/dock-k8s/overview.js
+import { div as div5 } from "gpui-kit";
+import { h_flex as h_flex4, v_flex as v_flex5 } from "gpui-base";
+var KEYS = ["Running", "Pending", "Failed", "Succeeded", "notReady", "crashLooping"];
+var TONE = { Failed: "bad", crashLooping: "bad", Pending: "warn", notReady: "warn" };
+function tile(page, t, key, n2) {
+  const tone = n2 > 0 ? TONE[key] : null;
+  const color = tone === "bad" ? bad(t) : tone === "warn" ? WARN2 : t.foreground;
+  return v_flex5().id(`k8s-overview-${key}`).w(132).flex_none().px(12).py(10).gap(2).rounded(8).border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`Pods: ${FILTER_NAMES[key]}`).on_click((_e, cx) => page.openOverviewFilter(key, cx)).child(div5().text_size(22).font_semibold().text_color(color).child(String(n2))).child(div5().text_size(11.5).text_color(t.dim).child(FILTER_NAMES[key]));
+}
+var heading = (t, text) => div5().text_size(12.5).font_semibold().text_color(t.muted).child(text);
+function overviewTab(page, t) {
+  const now = page.now();
+  const m = overviewModel(page.rows.pods, page.rows.deployments, page.rows.events, now);
+  const loaded = page.loaded.pods;
+  const behind = m.deploymentsBehind;
+  const warnings = m.warnings.map((e, i) => h_flex4().id(`k8s-overview-warning-${i}`).h(26).gap(10).flex_none().items_center().text_size(12.5).child(div5().w(130).flex_none().truncate().text_color(WARN2).child(e.reason)).child(div5().w(200).flex_none().truncate().child(e.object)).child(div5().flex_1().min_w(0).truncate().text_color(t.muted).child(e.message.replace(/\s+/g, " "))).child(div5().w(56).flex_none().text_right().text_color(t.dim).child(agoOf(e.lastSeen, now))));
+  return v_flex5().id("k8s-overview").flex_1().min_w(0).min_h(0).overflow_y_scrollbar().p(16).gap(16).when(!loaded, (el) => el.child(div5().text_size(12.5).text_color(t.dim).child(page.busy ? "Loading\u2026" : ""))).child(v_flex5().gap(8).child(heading(t, `Pods in ${page.namespace}`)).child(h_flex4().gap(8).flex_wrap().children(KEYS.map((k) => tile(page, t, k, m.counts[k]))))).child(h_flex4().id("k8s-overview-deployments").gap(8).items_center().cursor_pointer().tooltip("Show Deployments").on_click((_e, cx) => page.showTab("deployments", cx)).child(div5().text_size(12.5).font_semibold().text_color(behind > 0 ? WARN2 : t.foreground).child(String(behind))).child(div5().text_size(12.5).text_color(t.muted).child(behind === 1 ? "deployment not at desired replicas" : "deployments not at desired replicas"))).child(v_flex5().gap(4).child(heading(t, "Warnings in the last hour")).when(warnings.length === 0, (el) => el.child(div5().text_size(12.5).text_color(t.dim).child(page.loaded.events ? "None" : ""))).children(warnings));
+}
+
+// src/mods/dock-k8s/detail.js
+import { div as div6 } from "gpui-kit";
+import { h_flex as h_flex5, v_flex as v_flex6 } from "gpui-base";
+var PANEL_W = 400;
+var LABEL_W = 116;
+var heading2 = (t, text) => div6().pt(12).pb(4).flex_none().text_size(11).text_color(t.dim).child(text);
+var line = (t, text, color) => div6().flex_none().text_size(12.5).whitespace_normal().text_color(color ?? t.dim).child(text);
+function field(t, label, value, color) {
+  return h_flex5().flex_none().gap(10).items_start().text_size(12.5).child(div6().w(LABEL_W).flex_none().text_color(t.dim).child(label)).child(div6().flex_1().min_w(0).whitespace_normal().text_color(color ?? t.foreground).child(value));
+}
+function startedText(iso, now) {
+  if (!iso) return "";
+  const ago = age(iso, now);
+  const when = iso.replace("T", " ").replace(/Z$/, " UTC");
+  return ago ? `${when} \xB7 ${ago} ago` : when;
+}
+function podFields(m, t, now) {
+  return [
+    field(t, "Owner", m.owner ? `${m.owner.kind} ${m.owner.name}` : "none"),
+    field(t, "Node", m.node),
+    field(t, "IP", m.ip),
+    field(t, "QoS", m.qos),
+    field(t, "Started", startedText(m.started, now))
+  ];
+}
+function conditions(m, t) {
+  if (m.conditions.length === 0) return [line(t, "None")];
+  return m.conditions.map((c) => h_flex5().flex_none().gap(10).items_start().text_size(12.5).child(div6().w(LABEL_W).flex_none().text_color(t.foreground).child(c.type)).child(div6().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN2).child(c.status)).child(div6().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(c.reason)));
+}
+function container(c, t, i) {
+  const warn = c.ready ? null : WARN2;
+  return v_flex6().id(`k8s-detail-container-${i}`).flex_none().gap(2).pt(6).child(div6().flex_none().text_size(12.5).font_semibold().text_color(warn ?? t.foreground).child(c.name)).child(field(t, "Image", c.image)).child(field(t, "State", c.state, warn)).when(Boolean(c.reason), (el) => el.child(field(t, "Reason", c.reason, warn))).child(field(t, "Ready", c.ready ? "yes" : "no", warn)).child(field(t, "Restarts", String(c.restarts), c.restarts > 0 ? WARN2 : null)).when(c.lastTermination !== null, (el) => el.child(field(t, "Last termination", c.lastTermination.reason || "unknown", WARN2)).child(field(t, "Exit code", String(c.lastTermination.exitCode ?? ""), WARN2)));
+}
+function event(e, t, i, now) {
+  const warn = e.type === "Warning";
+  return v_flex6().id(`k8s-detail-event-${i}`).flex_none().gap(2).pt(6).child(h_flex5().flex_none().gap(8).items_center().text_size(12.5).child(div6().flex_1().min_w(0).truncate().text_color(warn ? WARN2 : t.foreground).child(e.reason)).child(div6().flex_none().text_size(11.5).text_color(t.dim).child(`\xD7${e.count} \xB7 ${agoOf(e.lastSeen, now)}`))).child(line(t, e.message.replace(/\s+/g, " ")));
+}
+function eventLines(d, t, now) {
+  if (d.events === null) return d.loading ? [line(t, "Loading\u2026")] : [];
+  if (d.events.length === 0) return [line(t, "No events for this pod")];
+  return d.events.map((e, i) => event(e, t, i, now));
+}
+function detailPanel(page, t) {
+  const d = page.detail ?? { loading: false, model: null, events: null, error: null };
+  const m = d.model;
+  const now = page.now();
+  const top = h_flex5().id("k8s-detail-header").h(40).px(14).gap(8).flex_none().items_center().border_b(1).border_color(t.border).child(div6().min_w(0).truncate().text_size(13).font_semibold().child(page.selected ?? "")).child(div6().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(`\xB7 ${page.namespace ?? ""}`)).child(page.button(t, "k8s-detail-refresh", "\u27F3", (cx) => page.run(cx, (cx2) => page.reloadDetail(cx2)), { tip: d.loading ? "Loading\u2026" : "Load this pod again" })).child(page.button(t, "k8s-detail-close", "\xD7", (cx) => page.closeDetail(cx), { tip: "Close" }));
+  const body = v_flex6().id("k8s-detail-body").flex_1().min_h(0).overflow_y_scrollbar().px(14).pb(14).when(Boolean(d.error), (el) => el.child(div6().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div6().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.children(podFields(m, t, now)).child(heading2(t, "CONDITIONS")).children(conditions(m, t)).child(heading2(t, "CONTAINERS")).children(m.containers.map((c, i) => container(c, t, i))).child(heading2(t, "EVENTS")).children(eventLines(d, t, now)));
+  return v_flex6().id("k8s-detail").w(PANEL_W).flex_none().min_h(0).border_l(1).border_color(t.border).child(top).child(body);
+}
+
+// src/mods/dock-k8s/main.js
+var MOD = "dock-k8s";
+var BADGE_KEY = `dock.page.badge.${MOD}`;
+var VIEW_STORE = "dock-k8s.view";
+var TICK_MS = 3e4;
+var LOOP_MS = 1e3;
+var REFRESH = { overview: ["pods", "deployments", "events"], pods: ["pods", "events"], deployments: ["deployments", "events"], events: ["events"], settings: [] };
+var CALLS = { pods: podsCall, deployments: deploymentsCall, events: (ns) => eventsCall(ns) };
+var PARSE = { pods: parsePods, deployments: parseDeployments, events: parseEvents };
+var emptyRows = () => ({ pods: [], deployments: [], events: [] });
+var noneLoaded = () => ({ pods: false, deployments: false, events: false });
+var FIELDS = Object.keys(K8S_DEFAULTS).filter((k) => k !== "v");
+var NUMBER_FIELDS = ["refreshSeconds", "timeoutSeconds"];
+var TEXT_FIELDS = [...NUMBER_FIELDS, "kubectl"];
+var msg3 = (e) => String(e?.message ?? e);
+var copy = (x) => JSON.parse(JSON.stringify(x));
+var same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+var contextLines = (stdout) => String(stdout ?? "").split("\n").map((l) => l.replace(/\r$/, "").trim()).filter(Boolean);
+var K8s = class extends View {
+  init(_props, cx) {
+    this.tab = "overview";
+    this.settings = null;
+    this.settingsText = null;
+    this.seenText = null;
+    this.problem = null;
+    this.draft = { ...pick(copy(K8S_DEFAULTS)), dirty: false };
+    this.conflict = false;
+    this.formMessage = null;
+    this.saving = false;
+    this.addFlow = null;
+    this.addBusy = false;
+    this.addSeq = 0;
+    this.clusterId = null;
+    this.namespace = null;
+    this.rows = emptyRows();
+    this.loaded = noneLoaded();
+    this.prevRestarts = /* @__PURE__ */ new Map();
+    this.loadedAt = null;
+    this.error = null;
+    this.busy = false;
+    this.busyToken = 0;
+    this.view = null;
+    this.search = "";
+    this.podFilter = null;
+    this.namespaces = [];
+    this.nsTyped = false;
+    this.nsSeq = 0;
+    this.nsFor = null;
+    this.menu = null;
+    this.selected = null;
+    this.detail = null;
+    this.detailSeq = 0;
+    this.wasShown = false;
+    this.lastFullAt = 0;
+    this.lastBadgeAt = 0;
+    this.badgeClearedNoCluster = false;
+    this.inputs = {};
+    for (const key of TEXT_FIELDS) {
+      this.inputs[key] = InputState.new({ placeholder: String(K8S_DEFAULTS[key]) });
+      this.inputs[key].on("change", (_e, cx2) => this.setField(key, this.inputs[key].value(), cx2));
+    }
+    this.inputs.kubeconfigPath = InputState.new({ placeholder: "~/.kube/other.yaml" });
+    this.inputs.kubeconfigPath.on("submit", (_e, cx2) => {
+      const path = this.inputs.kubeconfigPath.value();
+      this.run(cx2, (cx3) => this.useKubeconfig(path, cx3));
+    });
+    this.inputs.clusterName = InputState.new({ placeholder: "Name" });
+    this.inputs.clusterName.on("change", (_e, cx2) => this.setAddField("name", this.inputs.clusterName.value(), cx2));
+    this.inputs.clusterNamespace = InputState.new({ placeholder: "default" });
+    this.inputs.clusterNamespace.on("change", (_e, cx2) => this.setAddField("namespace", this.inputs.clusterNamespace.value(), cx2));
+    this.inputs.search = InputState.new({ placeholder: "Search by name" });
+    this.inputs.search.on("change", (_e, cx2) => this.setSearch(this.inputs.search.value(), cx2));
+    this.inputs.namespace = InputState.new({ placeholder: "Type a namespace, Enter" });
+    this.inputs.namespace.on("submit", (_e, cx2) => this.selectNamespace(this.inputs.namespace.value(), cx2));
+    if (checking()) return;
+    cx.spawn(async (cx2) => {
+      await this.load(cx2);
+      cx2.notify();
+      await this.loadNamespaces(cx2);
+    });
+    cx.timer.every(TICK_MS, (cx2) => cx2.spawn(async (cx3) => this.reloadSettings(cx3)));
+    cx.timer.every(LOOP_MS, (cx2) => this.tick(cx2));
+  }
+  // The clock (tests replace it).
+  now() {
+    return Date.now();
+  }
+  // Runs f(cx) as a task (a click or a key can't await), then redraws. A throw is logged and shown under the form.
+  run(cx, f) {
+    cx.spawn(async (cx2) => {
+      try {
+        await f(cx2);
+      } catch (e) {
+        console.log(`dock-k8s: ${msg3(e)}`);
+        this.formMessage = msg3(e);
+      }
+      cx2.notify();
+    });
+  }
+  io() {
+    return { appHome: slashPath(appHome()), home: slashPath(home()), platform: window()?.platform, readTextFile, writeTextFile, exec };
+  }
+  // Another kind: its rows at once (the rows kept are this namespace's), an Overview filter dropped.
+  showTab(id, cx) {
+    const changed = id !== this.tab;
+    this.tab = id;
+    this.podFilter = null;
+    this.menu = null;
+    if (changed) this.refreshNow(cx);
+    cx.notify();
+  }
+  // The settings; the first-run page (no clusters) opens on Settings.
+  async load(_cx) {
+    const first = this.settings === null;
+    this.applyLoaded(await loadK8sSettings(this.io()));
+    if (first && this.settings.clusters.length === 0) this.tab = "settings";
+  }
+  // A file that doesn't parse after a good load keeps the last good settings and shows why; only the first load falls
+  // back to the defaults.
+  applyLoaded(loaded) {
+    this.settingsText = loaded.settingsText;
+    this.seenText = loaded.settingsText;
+    this.problem = loaded.problem;
+    if (loaded.problem && this.settings !== null) return;
+    this.settings = loaded.settings;
+    this.followClusters();
+    this.resetDraft();
+  }
+  // The shown cluster stays when it is still there; else the one this PC showed last (with the namespace last shown
+  // in it), else the first one (its default namespace).
+  followClusters() {
+    const clusters = this.settings.clusters;
+    if (clusters.some((c2) => c2.id === this.clusterId)) return;
+    const saved = readView();
+    const c = clusters.find((x) => x.id === saved.cluster) ?? clusters[0];
+    this.clusterId = c?.id ?? null;
+    this.namespace = c ? saved.ns[c.id] || c.namespace : null;
+    this.clearView();
+    this.namespaces = c ? [c.namespace] : [];
+  }
+  // The draft and its inputs from the loaded settings.
+  resetDraft() {
+    this.draft = { ...pick(copy(this.settings)), dirty: false };
+    this.conflict = false;
+    for (const key of TEXT_FIELDS) {
+      const text = String(this.draft[key] ?? "");
+      if (this.inputs[key].value() !== text) this.inputs[key].set_value(text);
+    }
+  }
+  // Re-reads k8s.json: a clean draft follows it; a dirty one keeps its edits under the conflict bar (Save stays
+  // checked against the text loaded before, so a Save over the changed file is refused as stale).
+  async reloadSettings(cx) {
+    if (!this.settings || this.saving) return;
+    const text = await readTextFile(k8sPaths(slashPath(appHome())).settingsPath).catch(() => null);
+    if (text === this.settingsText) return;
+    if (this.draft.dirty) {
+      if (text === this.seenText) return;
+      this.seenText = text;
+      this.conflict = true;
+    } else this.applyLoaded(await loadK8sSettings(this.io()));
+    cx.notify();
+  }
+  // ---- the draft ----
+  setField(key, value, cx) {
+    if (!FIELDS.includes(key)) return;
+    if (NUMBER_FIELDS.includes(key)) {
+      const text = String(value ?? "").trim();
+      this.draft[key] = text === "" ? NaN : Number(text);
+    } else this.draft[key] = value;
+    if (TEXT_FIELDS.includes(key) && this.inputs[key].value() !== String(value)) this.inputs[key].set_value(String(value));
+    this.markDirty();
+    this.formMessage = null;
+    cx.notify();
+  }
+  markDirty() {
+    this.draft.dirty = !same(pick(this.draft), pick(this.settings));
+  }
+  // Revert, or the conflict bar's Load file: the unsaved changes go, and the file is read again.
+  async revertDraft(cx) {
+    this.formMessage = null;
+    this.addFlow = null;
+    this.applyLoaded(await loadK8sSettings(this.io()));
+    this.resetDraft();
+    cx.notify();
+  }
+  async saveSettings(cx) {
+    if (this.saving) return;
+    const next = { ...this.settings, ...copy(pick(this.draft)) };
+    const problem = checkK8sSettings(next) ?? (String(next.kubectl ?? "").trim() === "" ? "kubectl path can't be empty" : null);
+    if (problem) {
+      this.formMessage = problem;
+      cx.notify();
+      return;
+    }
+    this.saving = true;
+    this.formMessage = null;
+    cx.notify();
+    try {
+      const s = await saveK8sSettings(this.io(), next, this.settingsText);
+      if (s.ok) {
+        this.settings = next;
+        this.settingsText = s.text;
+        this.seenText = s.text;
+        this.problem = null;
+        this.followClusters();
+        this.resetDraft();
+      } else {
+        if (s.stale) this.conflict = true;
+        this.formMessage = s.error;
+      }
+    } finally {
+      this.saving = false;
+      cx.notify();
+    }
+  }
+  openSettingsFile(cx) {
+    if (this.settingsText === null) {
+      this.formMessage = "k8s.json doesn't exist yet; Save first";
+      cx.notify();
+      return;
+    }
+    const c = openUrlCommand(this.io().platform, k8sPaths(slashPath(appHome())).settingsPath);
+    cx.spawn(async () => {
+      await exec(c.command, c.args).catch(() => null);
+    });
+  }
+  removeCluster(id, cx) {
+    this.draft.clusters = this.draft.clusters.filter((c) => c.id !== id);
+    this.markDirty();
+    this.formMessage = null;
+    cx.notify();
+  }
+  // ---- Add cluster ----
+  // The draft's kubectl and timeout when the draft can be saved, else the saved ones.
+  callSettings() {
+    const d = { ...this.settings, ...pick(this.draft) };
+    return checkK8sSettings(d) === null && String(d.kubectl ?? "").trim() !== "" ? d : this.settings;
+  }
+  // `kubectl config get-contexts -o name` (for `kubeconfig`, or kubectl's default when ""): { ok, contexts } or
+  // { ok: false, error }.
+  async listContexts(kubeconfig) {
+    const s = this.callSettings();
+    const c = { kubectl: s.kubectl, context: "", namespace: "", kubeconfig, timeoutS: s.timeoutSeconds };
+    let r;
+    try {
+      r = await exec(s.kubectl, contextsArgs(kubeconfig), { timeout: (s.timeoutSeconds + 5) * 1e3 });
+    } catch (e) {
+      return { ok: false, error: classifyError(e instanceof Error ? e : new Error(String(e)), c).text };
+    }
+    if (!r || r.code !== 0) return { ok: false, error: r ? classifyError(r, c).text : "kubectl gave no result" };
+    return { ok: true, contexts: contextLines(r.stdout) };
+  }
+  // Add: the box opens at once, then kubectl's default contexts fill it (none when kubectl fails, so Choose file and a
+  // typed path still work).
+  async startAdd(cx) {
+    const seq = ++this.addSeq;
+    this.addFlow = { step: "source", contexts: [] };
+    this.formMessage = null;
+    this.inputs.kubeconfigPath.set_value("");
+    this.addBusy = true;
+    cx.notify();
+    try {
+      const r = await this.listContexts("");
+      if (seq !== this.addSeq) return;
+      this.addFlow = { step: "source", contexts: r.ok ? r.contexts : [] };
+    } finally {
+      if (seq === this.addSeq) this.addBusy = false;
+    }
+  }
+  cancelAdd(cx) {
+    this.addSeq++;
+    this.addFlow = null;
+    this.addBusy = false;
+    this.formMessage = null;
+    cx.notify();
+  }
+  async chooseKubeconfig(cx) {
+    let picked = null;
+    try {
+      picked = await pickFiles({ prompt: "Choose a kubeconfig" });
+    } catch (e) {
+      this.formMessage = `The file dialog failed: ${msg3(e)}`;
+      return;
+    }
+    const path = Array.isArray(picked) ? picked[0] : picked;
+    if (!path) return;
+    await this.useKubeconfig(slashPath(String(path)), cx);
+  }
+  // A kubeconfig typed or picked (a leading ~ is the home folder): its contexts, or why kubectl couldn't read it.
+  async useKubeconfig(path, cx) {
+    let p = String(path ?? "").trim();
+    if (p === "") {
+      this.formMessage = "Type a kubeconfig path, or Choose file\u2026";
+      return;
+    }
+    if (p === "~" || p.startsWith("~/") || p.startsWith("~\\")) p = slashPath(home()) + p.slice(1).replace(/\\/g, "/");
+    const seq = ++this.addSeq;
+    this.formMessage = null;
+    this.addBusy = true;
+    cx.notify();
+    try {
+      const r = await this.listContexts(p);
+      if (seq !== this.addSeq) return;
+      if (!r.ok) this.formMessage = r.error;
+      else if (r.contexts.length === 0) this.formMessage = `${p} has no contexts`;
+      else this.addFlow = { step: "context", kubeconfig: p, contexts: r.contexts };
+    } finally {
+      if (seq === this.addSeq) this.addBusy = false;
+    }
+  }
+  // A context picked: its namespaces from the cluster (none when it may not list them, or doesn't answer: the
+  // namespace is typed then), "default" pre-filled, the name the context's.
+  async pickContext(kubeconfig, context, cx) {
+    const seq = ++this.addSeq;
+    this.formMessage = null;
+    this.addBusy = true;
+    cx.notify();
+    try {
+      const r = await runKubectl(this.io(), this.callSettings(), { kubeconfig, context, namespace: "" }, namespacesCall());
+      if (seq !== this.addSeq) return;
+      const namespaces = r.ok ? parseNamespaces(r.stdout) : [];
+      if (!r.ok && r.error.kind !== "forbidden") this.formMessage = r.error.text;
+      this.addFlow = { step: "details", kubeconfig, context, name: context, namespace: "default", namespaces };
+      this.inputs.clusterName.set_value(context);
+      this.inputs.clusterNamespace.set_value("default");
+    } finally {
+      if (seq === this.addSeq) this.addBusy = false;
+    }
+  }
+  setAddField(key, value, cx) {
+    if (this.addFlow?.step !== "details") return;
+    this.addFlow[key] = value;
+    cx.notify();
+  }
+  setAddNamespace(ns, cx) {
+    if (this.addFlow?.step !== "details") return;
+    this.addFlow.namespace = ns;
+    if (this.inputs.clusterNamespace.value() !== ns) this.inputs.clusterNamespace.set_value(ns);
+    cx.notify();
+  }
+  // The cluster goes into the draft (Save writes it).
+  finishAdd(cx) {
+    const f = this.addFlow;
+    if (f?.step !== "details") return;
+    const name = String(f.name ?? "").trim();
+    const namespace = String(f.namespace ?? "").trim();
+    if (name === "") this.formMessage = "Give the cluster a name";
+    else if (namespace === "") this.formMessage = "Give a default namespace";
+    else if (this.draft.clusters.some((c) => c.name === name)) this.formMessage = `A cluster is already named ${name}`;
+    else {
+      this.draft.clusters = [...this.draft.clusters, { id: newClusterId(this.draft.clusters), name, kubeconfig: f.kubeconfig, context: f.context, namespace }];
+      this.addSeq++;
+      this.addFlow = null;
+      this.formMessage = null;
+      this.markDirty();
+    }
+    cx.notify();
+  }
+  // ---- cluster, namespace, search ----
+  cluster() {
+    return this.settings?.clusters.find((c) => c.id === this.clusterId) ?? null;
+  }
+  viewKey() {
+    return `${this.clusterId}|${this.namespace}|${this.tab}`;
+  }
+  // The rows, errors, detail and Pages badge of the view shown go (another cluster or namespace): the badge never
+  // counts a view that is no longer shown. Called only from handlers and tasks (setShared is a host call).
+  clearView() {
+    this.rows = emptyRows();
+    this.loaded = noneLoaded();
+    this.prevRestarts = /* @__PURE__ */ new Map();
+    this.loadedAt = null;
+    this.error = null;
+    this.dropDetail();
+    setShared2(BADGE_KEY, null);
+  }
+  selectCluster(id, cx) {
+    const c = this.settings?.clusters.find((x) => x.id === id);
+    this.menu = null;
+    if (!c) return cx.notify();
+    const saved = readView();
+    this.clusterId = c.id;
+    this.namespace = saved.ns[c.id] || c.namespace;
+    this.namespaces = [c.namespace];
+    this.nsTyped = false;
+    writeView({ cluster: c.id, ns: { ...saved.ns, [c.id]: this.namespace } });
+    this.clearView();
+    this.refreshNow(cx);
+    cx.spawn(async (cx2) => this.loadNamespaces(cx2));
+    cx.notify();
+  }
+  selectNamespace(ns, cx) {
+    const name = String(ns ?? "").trim();
+    this.menu = null;
+    if (name === "" || !this.cluster()) return cx.notify();
+    this.namespace = name;
+    const saved = readView();
+    writeView({ cluster: this.clusterId, ns: { ...saved.ns, [this.clusterId]: name } });
+    this.clearView();
+    this.refreshNow(cx);
+    cx.notify();
+  }
+  // The namespace switch's list: the cluster's default first, then the others by name. When the cluster won't list
+  // them (Forbidden, or no answer) one is typed instead.
+  async loadNamespaces(cx) {
+    const c = this.cluster();
+    if (!c) return;
+    const seq = ++this.nsSeq;
+    this.nsFor = c.id;
+    const r = await runKubectl(this.io(), this.settings, c, namespacesCall());
+    if (seq !== this.nsSeq || this.clusterId !== c.id) return;
+    const listed = r.ok ? parseNamespaces(r.stdout) : [];
+    this.nsTyped = !r.ok;
+    this.namespaces = [c.namespace, ...listed.filter((n2) => n2 !== c.namespace)];
+    cx?.notify();
+  }
+  setSearch(text, cx) {
+    this.search = String(text ?? "");
+    if (this.inputs.search.value() !== this.search) this.inputs.search.set_value(this.search);
+    cx.notify();
+  }
+  // An Overview count: Pods, filtered to it.
+  openOverviewFilter(key, cx) {
+    this.showTab("pods", cx);
+    this.podFilter = key;
+    cx.notify();
+  }
+  clearPodFilter(cx) {
+    this.podFilter = null;
+    cx.notify();
+  }
+  toggleMenu(which, cx) {
+    this.menu = this.menu === which ? null : which;
+    cx.notify();
+  }
+  // ---- the pod detail ----
+  // The cluster and namespace part of viewKey(): a detail reply is used only while it is the same (the tab may change).
+  placeKey() {
+    return `${this.clusterId}|${this.namespace}`;
+  }
+  // A pod row clicked: the panel opens on it and loads it (a newer click takes over from a load still running).
+  async openPod(name, cx) {
+    if (!this.cluster() || !name) return;
+    this.selected = name;
+    await this.loadDetail(cx);
+  }
+  // The panel's ⟳.
+  async reloadDetail(cx) {
+    if (this.selected) await this.loadDetail(cx);
+  }
+  // The panel's ×.
+  closeDetail(cx) {
+    this.dropDetail();
+    cx.notify();
+  }
+  // The panel closes and a load still running is dropped.
+  dropDetail() {
+    this.selected = null;
+    this.detail = null;
+    this.detailSeq++;
+  }
+  // The selected pod's JSON, then its events, one call after the other. Each reply is used only while the same pod is
+  // selected in the same cluster and namespace and no newer load has started. A failed call or text that doesn't
+  // parse shows in the panel; the table, its rows and its error are not touched. ⟳ keeps the pod shown until the
+  // new one comes.
+  async loadDetail(cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    if (!c || !name) return;
+    const ns = this.namespace;
+    const place = this.placeKey();
+    const seq = ++this.detailSeq;
+    const kept = this.detail?.model?.name === name ? this.detail : null;
+    this.detail = { loading: true, model: kept?.model ?? null, events: kept?.events ?? null, error: null };
+    cx.notify();
+    const current = () => seq === this.detailSeq && this.selected === name && this.placeKey() === place;
+    const at = { ...c, namespace: ns };
+    try {
+      const r = await runKubectl(this.io(), this.settings, at, podCall(ns, name));
+      if (!current()) return;
+      if (!r.ok) {
+        this.detail.error = r.error.text;
+        return;
+      }
+      this.detail.model = podDetail(r.stdout);
+      cx.notify();
+      const e = await runKubectl(this.io(), this.settings, at, eventsCall(ns, name));
+      if (!current()) return;
+      if (!e.ok) {
+        this.detail.error = e.error.text;
+        return;
+      }
+      this.detail.events = parseEvents(e.stdout);
+    } catch (err) {
+      if (current()) this.detail.error = msg3(err);
+    } finally {
+      if (current()) this.detail.loading = false;
+      cx.notify();
+    }
+  }
+  // ---- the refresh loop ----
+  // Every second: what dueAction says (a refresh while shown, the pods-only check while hidden, or the badge cleared
+  // when hidden with the check off); a tick while a run is busy does nothing (it isn't queued). While shown it redraws,
+  // so "N s ago" counts.
+  tick(cx) {
+    if (!this.settings) return;
+    if (!this.cluster()) {
+      if (!this.badgeClearedNoCluster) setShared2(BADGE_KEY, null);
+      this.badgeClearedNoCluster = true;
+      return;
+    }
+    this.badgeClearedNoCluster = false;
+    const shown = pageShown(MOD);
+    if (shown && this.nsFor !== this.clusterId) cx.spawn(async (cx2) => this.loadNamespaces(cx2));
+    if (this.busy) {
+      if (shown) cx.notify();
+      return;
+    }
+    const now = this.now();
+    const action = dueAction({
+      shown,
+      wasShown: this.wasShown,
+      now,
+      lastFullAt: this.lastFullAt,
+      lastBadgeAt: this.lastBadgeAt,
+      refreshMs: this.settings.refreshSeconds * 1e3,
+      checkHidden: this.settings.checkHidden !== false,
+      busy: this.busy
+    });
+    this.wasShown = shown;
+    if (action === "full") {
+      this.lastFullAt = now;
+      cx.spawn(async (cx2) => this.refresh(cx2));
+    } else if (action === "badge") {
+      this.lastBadgeAt = now;
+      cx.spawn(async (cx2) => this.badgeCheck(cx2));
+    } else if (action === "clear") setShared2(BADGE_KEY, null);
+    if (shown) cx.notify();
+  }
+  // A refresh now (a switch, or ⟳): it takes over from one running, whose reply is then dropped.
+  refreshNow(cx) {
+    if (!this.cluster() || this.tab === "settings") return;
+    this.lastFullAt = this.now();
+    cx.spawn(async (cx2) => this.refresh(cx2));
+  }
+  takeBusy() {
+    this.busy = true;
+    return ++this.busyToken;
+  }
+  releaseBusy(token) {
+    if (token === this.busyToken) this.busy = false;
+  }
+  // The shown tab's kinds, one call after another. Each reply is used only while the view it was asked for is still
+  // the one shown. A failed call (or text that doesn't parse) stops the run: the rows it had stay, the error shows.
+  async refresh(cx) {
+    const c = this.cluster();
+    const kinds = REFRESH[this.tab] ?? [];
+    if (!c || kinds.length === 0) return;
+    const ns = this.namespace;
+    const view = this.viewKey();
+    this.view = view;
+    const token = this.takeBusy();
+    cx.notify();
+    try {
+      let error = null;
+      for (const kind of kinds) {
+        const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, CALLS[kind](ns));
+        if (this.view !== view || this.viewKey() !== view) return;
+        if (!r.ok) {
+          error = r.error;
+          break;
+        }
+        let list2;
+        try {
+          list2 = PARSE[kind](r.stdout);
+        } catch (e) {
+          error = { kind: "other", text: msg3(e) };
+          break;
+        }
+        this.applyRows(kind, list2);
+      }
+      this.error = error;
+      if (!error) this.loadedAt = this.now();
+    } finally {
+      this.releaseBusy(token);
+      cx.notify();
+    }
+  }
+  applyRows(kind, list2) {
+    if (kind === "pods") {
+      const before = new Map(this.rows.pods.map((p) => [p.name, p.restarts]));
+      this.prevRestarts = before;
+      this.rows.pods = sortPods(list2, before);
+      setShared2(BADGE_KEY, podBadge(list2));
+    } else this.rows[kind] = list2;
+    this.loaded[kind] = true;
+  }
+  // While hidden: the pods list only, for the Pages badge (the rows aren't touched).
+  async badgeCheck(_cx) {
+    const c = this.cluster();
+    if (!c) return;
+    const ns = this.namespace;
+    const token = this.takeBusy();
+    try {
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, podsCall(ns));
+      if (!r.ok || this.clusterId !== c.id || this.namespace !== ns) return;
+      setShared2(BADGE_KEY, podBadge(parsePods(r.stdout)));
+    } finally {
+      this.releaseBusy(token);
+    }
+  }
+  // ---- drawing ----
+  button(t, id, label, onClick, { primary = false, enabled = true, tip } = {}) {
+    return h_flex6().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
+  }
+  // No cluster yet: what to do first.
+  noClusters(t) {
+    return v_flex7().id("k8s-no-clusters").flex_1().min_w(0).p(24).gap(6).child(div7().text_size(18).font_semibold().child("Kubernetes")).child(div7().text_size(12.5).text_color(t.dim).child("No clusters yet: add one in Settings"));
+  }
+  body(t) {
+    if (this.tab === "pods") return podsTable(this, t);
+    if (this.tab === "deployments") return deploymentsTable(this, t);
+    if (this.tab === "events") return eventsTable(this, t);
+    return overviewTab(this, t);
+  }
+  main(t) {
+    if (this.tab === "settings") return settingsTab(this, t);
+    if (!this.cluster()) return this.noClusters(t);
+    const panel = this.tab === "pods" && this.selected !== null;
+    return v_flex7().id("k8s-main").flex_1().min_w(0).min_h(0).child(header(this, t)).when(!panel, (el) => el.child(this.body(t))).when(panel, (el) => el.child(h_flex6().id("k8s-split").flex_1().min_w(0).min_h(0).child(this.body(t)).child(detailPanel(this, t))));
+  }
+  render() {
+    const t = theme();
+    return div7().id("dock-k8s").relative().flex().flex_row().size_full().min_h(0).bg(t.background).text_color(t.foreground).child(sidebar(this, t)).child(this.main(t)).when(this.menu !== null && this.tab !== "settings" && this.cluster() !== null, (el) => el.child(switchMenu(this, t)));
+  }
+};
+function pick(o) {
+  return Object.fromEntries(FIELDS.map((k) => [k, o[k]]));
+}
+function readView() {
+  try {
+    const v = JSON.parse(localStorage.getItem(VIEW_STORE) ?? "null");
+    if (v && typeof v === "object") return { cluster: typeof v.cluster === "string" ? v.cluster : null, ns: v.ns && typeof v.ns === "object" ? v.ns : {} };
+  } catch {
+  }
+  return { cluster: null, ns: {} };
+}
+function writeView(v) {
+  try {
+    localStorage.setItem(VIEW_STORE, JSON.stringify(v));
+  } catch {
+  }
+}
+export {
+  K8s as default
+};
