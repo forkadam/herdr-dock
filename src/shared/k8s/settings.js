@@ -62,6 +62,12 @@ export function checkK8sSettings(settings) {
   return null;
 }
 
+// A hand-edited k8s.json isn't checked on load, so its numbers are kept in Save's bounds (checkK8sSettings) where
+// they are used: refresh at least 3 s, timeout 1 to 120 s; a missing one is the default.
+const numberOr = (v, d) => (typeof v === "number" && Number.isFinite(v) ? v : d);
+export const refreshSecondsOf = (s) => Math.max(3, numberOr(s?.refreshSeconds, K8S_DEFAULTS.refreshSeconds));
+export const timeoutSecondsOf = (s) => Math.min(120, Math.max(1, numberOr(s?.timeoutSeconds, K8S_DEFAULTS.timeoutSeconds)));
+
 // -> "c<n>", n one more than the highest "c<n>" there (c1 when none): an id is never reused while a higher one is
 // there, so the namespace remembered for an id (main.js) doesn't carry over to another cluster.
 export function newClusterId(clusters) {

@@ -1,5 +1,6 @@
 // kubectl arguments, calls and error kinds for the Kubernetes page. No host or Node imports: io is handed in.
 // Every call goes through kubectlArgs, so --context and --request-timeout are always set.
+import { timeoutSecondsOf } from "./settings.js";
 
 // Output formats; Tasks 3-4 pin the real templates.
 export const PODS_TEMPLATE =
@@ -55,14 +56,16 @@ export function classifyError(failure, c) {
 }
 
 // io.exec(cmd, args, { timeout }) -> { code, stdout, stderr }, or rejects (timeout / program can't start).
+// The timeout is kept within 1 to 120 s (a hand-edited 0 would mean none).
 export async function runKubectl(io, settings, cluster, rest) {
+  const timeoutS = timeoutSecondsOf(settings);
   const c = {
     kubectl: settings.kubectl, context: cluster.context, namespace: cluster.namespace,
-    kubeconfig: cluster.kubeconfig, timeoutS: settings.timeoutSeconds,
+    kubeconfig: cluster.kubeconfig, timeoutS,
   };
   let r;
   try {
-    r = await io.exec(settings.kubectl, kubectlArgs(cluster, rest, settings.timeoutSeconds), { timeout: (settings.timeoutSeconds + 5) * 1000 });
+    r = await io.exec(settings.kubectl, kubectlArgs(cluster, rest, timeoutS), { timeout: (timeoutS + 5) * 1000 });
   } catch (e) {
     return { ok: false, error: classifyError(e instanceof Error ? e : new Error(String(e)), c) };
   }

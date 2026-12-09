@@ -1127,3 +1127,20 @@ test("a hidden check that fails clears the badge", async () => {
   await drain(from);
   assert.equal(herdr.data.shared.get(BADGE), null);
 });
+
+// F7: refreshSeconds 0 and timeoutSeconds 0, written by hand.
+test("hand-edited 0 s refresh and timeout: refreshes 3 s apart, each call with a 1 s timeout", async () => {
+  const { p, log, advance } = await k8sPage(() => null, { refreshSeconds: 0, timeoutSeconds: 0 });
+  p.tab = "pods";
+  show();
+  log.length = 0;
+  const fulls = () => log.filter((l) => l.includes(" get pods ")).length;
+  for (let i = 0; i < 4; i++) {
+    const from = mark();
+    p.tick(cx);
+    await drain(from);
+    advance(1000);
+  }
+  assert.equal(fulls(), 2); // at 0 s and 3 s
+  assert.ok(log.length > 0 && log.every((l) => l.includes("--request-timeout=1s")), log.join("\n"));
+});

@@ -11,7 +11,7 @@ import { appHome, checking, exec, home, pickFiles, readTextFile, setShared, them
 import { pageShown } from "../_page.js";
 import { slashPath } from "../../shared/path.js";
 import { openUrlCommand } from "../../shared/platform.js";
-import { K8S_DEFAULTS, checkK8sSettings, k8sPaths, newClusterId } from "../../shared/k8s/settings.js";
+import { K8S_DEFAULTS, checkK8sSettings, k8sPaths, newClusterId, refreshSecondsOf, timeoutSecondsOf } from "../../shared/k8s/settings.js";
 import { loadK8sSettings, saveK8sSettings } from "../../shared/k8s/store.js";
 import { classifyError, contextsArgs, deploymentsCall, eventsCall, namespacesCall, podCall, podsCall, runKubectl } from "../../shared/k8s/kubectl.js";
 import { parseDeployments, parseNamespaces } from "../../shared/k8s/deployments.js";
@@ -316,10 +316,11 @@ export default class K8s extends View {
   // { ok: false, error }.
   async listContexts(kubeconfig) {
     const s = this.callSettings();
-    const c = { kubectl: s.kubectl, context: "", namespace: "", kubeconfig, timeoutS: s.timeoutSeconds };
+    const timeoutS = timeoutSecondsOf(s);
+    const c = { kubectl: s.kubectl, context: "", namespace: "", kubeconfig, timeoutS };
     let r;
     try {
-      r = await exec(s.kubectl, contextsArgs(kubeconfig), { timeout: (s.timeoutSeconds + 5) * 1000 });
+      r = await exec(s.kubectl, contextsArgs(kubeconfig), { timeout: (timeoutS + 5) * 1000 });
     } catch (e) {
       return { ok: false, error: classifyError(e instanceof Error ? e : new Error(String(e)), c).text };
     }
@@ -666,7 +667,7 @@ export default class K8s extends View {
     const now = this.now();
     const action = dueAction({
       shown, wasShown: this.wasShown, now, lastFullAt: this.lastFullAt, lastBadgeAt: this.lastBadgeAt,
-      refreshMs: this.settings.refreshSeconds * 1000, checkHidden: this.settings.checkHidden !== false, busy: this.busy,
+      refreshMs: refreshSecondsOf(this.settings) * 1000, checkHidden: this.settings.checkHidden !== false, busy: this.busy,
     });
     this.wasShown = shown;
     if (action === "full") {

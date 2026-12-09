@@ -130,3 +130,10 @@ test("a null exec result is other", async () => {
   const r = await runKubectl({ exec: async () => null }, { kubectl: "kubectl", timeoutSeconds: 5 }, cluster(), ["x"]);
   assert.deepEqual(r, { ok: false, error: { kind: "other", text: "kubectl gave no result" } });
 });
+
+test("runKubectl keeps a hand-edited timeout of 0 at 1 s", async () => {
+  const calls = [];
+  const io = { exec: async (cmd, args, opts) => { calls.push([args, opts]); return { code: 0, stdout: "", stderr: "" }; } };
+  await runKubectl(io, { kubectl: "kubectl", timeoutSeconds: 0 }, cluster(), ["get", "ns"]);
+  assert.deepEqual(calls, [[["--context", "ctx", "--request-timeout=1s", "get", "ns"], { timeout: 6000 }]]);
+});

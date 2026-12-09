@@ -604,7 +604,8 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
     context); **Done** puts it back in the same place with the same id, and **Save** writes it. A name already used
     by another cluster is refused.
   - **Refresh every (s)** (at least 3), **Check while hidden**, **kubectl timeout (s)** (1 to 120). Save is refused
-    with the problem shown while a field is wrong.
+    with the problem shown while a field is wrong. A number outside those bounds written into `k8s.json` by hand is
+    used as the nearest bound.
   - Unknown keys in the file are kept on a save. If the file changed on disk while you have unsaved changes, a bar
     offers **Load file** or **Keep editing**, and a save over the changed file is refused. A file that isn't valid
     JSON is shown with its error and never overwritten.

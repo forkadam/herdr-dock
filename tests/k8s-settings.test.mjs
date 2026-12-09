@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { K8S_DEFAULTS, checkK8sSettings, formatK8sSettings, k8sPaths, newClusterId, parseK8sSettings } from "../src/shared/k8s/settings.js";
+import { K8S_DEFAULTS, checkK8sSettings, formatK8sSettings, k8sPaths, newClusterId, parseK8sSettings, refreshSecondsOf, timeoutSecondsOf } from "../src/shared/k8s/settings.js";
 
 const cluster = (o = {}) => ({ id: "c1", name: "dev", kubeconfig: "", context: "ctx", namespace: "default", ...o });
 
@@ -68,4 +68,14 @@ test("newClusterId never reuses an id: the highest number + 1", () => {
   assert.equal(newClusterId([{ id: "c2" }]), "c3");
   assert.equal(newClusterId([{ id: "mine" }, { id: "c1" }]), "c2");
   assert.equal(newClusterId([]), "c1");
+});
+
+test("hand-edited numbers are kept in Save's bounds where they are used", () => {
+  assert.equal(refreshSecondsOf({ refreshSeconds: 0 }), 3);
+  assert.equal(refreshSecondsOf({ refreshSeconds: 10 }), 10);
+  assert.equal(refreshSecondsOf({}), 10);
+  assert.equal(timeoutSecondsOf({ timeoutSeconds: 0 }), 1);
+  assert.equal(timeoutSecondsOf({ timeoutSeconds: 500 }), 120);
+  assert.equal(timeoutSecondsOf({ timeoutSeconds: 15 }), 15);
+  assert.equal(timeoutSecondsOf({}), 15);
 });
