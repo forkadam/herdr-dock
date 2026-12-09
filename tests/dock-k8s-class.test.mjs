@@ -809,3 +809,76 @@ test("a tick doesn't re-fetch the detail; ⟳ reloads it", async () => {
   ]);
   assert.equal(p.detail.model.name, "web-1");
 });
+
+// ---- review fixes ----
+
+const remembered = () => JSON.parse(localStorage.getItem("dock-k8s.view") ?? "null");
+// Every task spawned since mark() has finished (earlier tests leave held ones pending).
+const mark = () => cx.tasks.length;
+const drain = async (from) => { for (let i = 0; i < 5; i++) { await Promise.all(cx.tasks.slice(from)); await settle(); } };
+
+// F1: the namespace is remembered per cluster id; an id that now names another cluster starts fresh.
+test("a removed cluster's id reused for a new one lands on the new cluster's default namespace", async () => {
+  const { p, log, advance } = await k8sPage((verb, _ns, args) => (verb === "namespaces" ? ok(args.includes("dev") ? "team old-only" : "default other") : null));
+  p.selectNamespace("old-only", cx);
+  await cx.last;
+  assert.deepEqual(p.namespaces, ["team", "old-only"]);
+  p.removeCluster("c1", cx);
+  await p.pickContext("", "new-ctx", cx);
+  p.finishAdd(cx);
+  assert.equal(p.draft.clusters[0].id, "c1"); // the only cluster: c1 again
+  await p.saveSettings(cx);
+  assert.equal(p.clusterId, "c1");
+  assert.equal(p.namespace, "default");
+  assert.deepEqual(p.namespaces, ["default"]);
+  assert.equal(p.nsTyped, false);
+  assert.notEqual(remembered()?.ns?.c1, "old-only");
+  show();
+  log.length = 0;
+  advance(11000);
+  const from = mark();
+  p.tick(cx);
+  await drain(from);
+  assert.ok(log.some((l) => l.includes("--context new-ctx") && l.includes(" get namespaces ")), log.join("\n"));
+  assert.ok(log.some((l) => l.includes("--context new-ctx") && l.includes(" get pods -n default ")), log.join("\n"));
+  assert.ok(!log.some((l) => l.includes("old-only")), log.join("\n"));
+  assert.deepEqual(p.namespaces, ["default", "other"]);
+  clearTexts();
+  p.render(cx);
+  assert.ok(!texts().includes("No pods in old-only"));
+});
+
+test("a hand edit that changes the context under the same id resets the namespace", async () => {
+  const { p } = await k8sPage();
+  p.selectNamespace("other", cx);
+  await cx.last;
+  assert.equal(p.namespace, "other");
+  herdr.data.files.set(settingsPath, JSON.stringify({ v: 1, clusters: [{ id: "c1", name: "dev", kubeconfig: "/k/a.yaml", context: "prod", namespace: "team2" }] }));
+  await p.reloadSettings(cx);
+  assert.equal(p.clusterId, "c1");
+  assert.equal(p.namespace, "team2");
+  assert.deepEqual(p.namespaces, ["team2"]);
+  assert.equal(p.nsFor, null);
+  assert.notEqual(remembered()?.ns?.c1, "other");
+});
+
+test("a hand edit that only renames the cluster keeps the namespace", async () => {
+  const { p } = await k8sPage();
+  p.selectNamespace("other", cx);
+  await cx.last;
+  herdr.data.files.set(settingsPath, JSON.stringify({ v: 1, clusters: [{ id: "c1", name: "renamed", kubeconfig: "/k/a.yaml", context: "dev", namespace: "team" }] }));
+  await p.reloadSettings(cx);
+  assert.equal(p.namespace, "other");
+  assert.equal(remembered().ns.c1, "other");
+});
+
+test("a saved Remove forgets the removed cluster's namespace", async () => {
+  const { p } = await k8sPage();
+  p.selectNamespace("other", cx);
+  await cx.last;
+  assert.equal(remembered().ns.c1, "other");
+  p.removeCluster("c1", cx);
+  await p.saveSettings(cx);
+  assert.equal(p.clusterId, null);
+  assert.equal(remembered().ns.c1, undefined);
+});

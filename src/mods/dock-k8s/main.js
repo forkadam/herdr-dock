@@ -63,6 +63,7 @@ export default class K8s extends View {
     this.addBusy = false; // a kubectl call of the Add flow is running
     this.addSeq = 0; // the latest Add step; an older one that finishes later gives way
     this.clusterId = null; // the cluster shown
+    this.target = null; // its kubeconfig and context when it was shown (targetOf): the same id with others is another cluster
     this.namespace = null; // the namespace shown
     // The lists of the cluster and namespace shown, and how the last refresh went.
     this.rows = emptyRows(); // pods (problems first), deployments, events (Warning first)
@@ -168,17 +169,35 @@ export default class K8s extends View {
     this.resetDraft();
   }
 
-  // The shown cluster stays when it is still there; else the one this PC showed last (with the namespace last shown
-  // in it), else the first one (its default namespace).
+  // The shown cluster stays while it is still there with the kubeconfig and context it was shown with; else the one
+  // this PC showed last (with the namespace last shown in it), else the first one (its default namespace). An id whose
+  // kubeconfig or context changed (an Edit, a hand edit, or a removed cluster's id given to a new one) is another
+  // cluster: it starts on its default namespace and the one remembered for it goes. So do the namespaces remembered
+  // for clusters no longer in the file (not when the file couldn't be read: those are the defaults).
   followClusters() {
     const clusters = this.settings.clusters;
-    if (clusters.some((c) => c.id === this.clusterId)) return;
     const saved = readView();
-    const c = clusters.find((x) => x.id === saved.cluster) ?? clusters[0];
+    const ns = { ...saved.ns };
+    if (!this.problem) for (const id of Object.keys(ns)) if (!clusters.some((c) => c.id === id)) delete ns[id];
+    const cur = clusters.find((c) => c.id === this.clusterId) ?? null;
+    const same = cur !== null && targetOf(cur) === this.target;
+    if (cur && !same) delete ns[cur.id];
+    if (Object.keys(ns).length !== Object.keys(saved.ns).length) writeView({ cluster: saved.cluster, ns });
+    if (same) return;
+    const c = cur ?? clusters.find((x) => x.id === saved.cluster) ?? clusters[0] ?? null;
+    this.showCluster(c, c ? ns[c.id] || c.namespace : null);
+  }
+
+  // Cluster c (null: none) in namespace `ns`: the old view goes, and its namespace list (asked again by the tick).
+  showCluster(c, ns) {
     this.clusterId = c?.id ?? null;
-    this.namespace = c ? saved.ns[c.id] || c.namespace : null;
-    this.clearView();
+    this.target = c ? targetOf(c) : null;
+    this.namespace = c ? ns : null;
     this.namespaces = c ? [c.namespace] : [];
+    this.nsTyped = false;
+    this.nsFor = null;
+    this.nsSeq++; // a list still being asked for is for the old one
+    this.clearView();
   }
 
   // The draft and its inputs from the loaded settings.
@@ -428,6 +447,7 @@ export default class K8s extends View {
   // The rows, errors, detail and Pages badge of the view shown go (another cluster or namespace): the badge never
   // counts a view that is no longer shown. Called only from handlers and tasks (setShared is a host call).
   clearView() {
+    this.view = null; // a refresh still running is for the old view (also when its key is the same: another cluster)
     this.rows = emptyRows();
     this.loaded = noneLoaded();
     this.prevRestarts = new Map();
@@ -442,12 +462,8 @@ export default class K8s extends View {
     this.menu = null;
     if (!c) return cx.notify();
     const saved = readView();
-    this.clusterId = c.id;
-    this.namespace = saved.ns[c.id] || c.namespace;
-    this.namespaces = [c.namespace];
-    this.nsTyped = false;
+    this.showCluster(c, saved.ns[c.id] || c.namespace);
     writeView({ cluster: c.id, ns: { ...saved.ns, [c.id]: this.namespace } });
-    this.clearView();
     this.refreshNow(cx);
     cx.spawn(async (cx) => this.loadNamespaces(cx));
     cx.notify();
@@ -721,6 +737,9 @@ export default class K8s extends View {
       .when(this.menu !== null && this.tab !== "settings" && this.cluster() !== null, (el) => el.child(switchMenu(this, t)));
   }
 }
+
+// What a cluster entry points at: the same id with another kubeconfig or context is another cluster.
+const targetOf = (c) => `${c.kubeconfig || ""}\n${c.context}`;
 
 function pick(o) {
   return Object.fromEntries(FIELDS.map((k) => [k, o[k]]));

@@ -63,7 +63,9 @@ test("check: two clusters with the same name are refused", () => {
   assert.match(checkK8sSettings(s), /same name/);
 });
 
-test("newClusterId fills the lowest gap", () => {
-  assert.equal(newClusterId([{ id: "c1" }, { id: "c3" }]), "c2");
+test("newClusterId never reuses an id: the highest number + 1", () => {
+  assert.equal(newClusterId([{ id: "c1" }, { id: "c3" }]), "c4");
+  assert.equal(newClusterId([{ id: "c2" }]), "c3");
+  assert.equal(newClusterId([{ id: "mine" }, { id: "c1" }]), "c2");
   assert.equal(newClusterId([]), "c1");
 });

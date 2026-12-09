@@ -62,10 +62,13 @@ export function checkK8sSettings(settings) {
   return null;
 }
 
-// -> "c<n>", the lowest unused n >= 1
+// -> "c<n>", n one more than the highest "c<n>" there (c1 when none): an id is never reused while a higher one is
+// there, so the namespace remembered for an id (main.js) doesn't carry over to another cluster.
 export function newClusterId(clusters) {
-  const used = new Set((clusters ?? []).map((c) => c.id));
-  let n = 1;
-  while (used.has(`c${n}`)) n++;
-  return `c${n}`;
+  let max = 0;
+  for (const c of clusters ?? []) {
+    const m = /^c(\d+)$/.exec(String(c?.id ?? ""));
+    if (m) max = Math.max(max, Number(m[1]));
+  }
+  return `c${max + 1}`;
 }

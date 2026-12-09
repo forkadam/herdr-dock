@@ -572,7 +572,8 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
 - **One cluster at a time**, with one namespace shown. The header has a cluster menu and a namespace menu (the
   cluster's default namespace to start; the namespaces `kubectl` lists, or type one), the count of the list shown,
   **▲N**, how long ago the rows came, and ⟳ (refresh now). The last cluster, and the namespace last shown for each,
-  are remembered per PC.
+  are remembered per PC. A cluster whose context or kubeconfig changes (Edit, or a hand edit) starts again on its
+  default namespace, and a removed cluster's namespace is forgotten once the removal is saved.
 - **▲N** is the number of Warning events in the namespace whose last-seen time is within the last hour.
 - **Refresh**: only while the page is shown, every `refreshSeconds`, one `kubectl` call after another, one refresh at
   a time (a tick during one does nothing). A reply for a cluster, namespace or tab no longer shown is dropped. When a
