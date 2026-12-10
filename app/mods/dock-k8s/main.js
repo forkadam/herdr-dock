@@ -980,8 +980,13 @@ function startedText(iso, now) {
   const when = iso.replace("T", " ").replace(/Z$/, " UTC");
   return ago ? `${when} \xB7 ${ago} ago` : when;
 }
-function podFields(m, t, now) {
+function statusField(row2, t) {
+  const color = isBad(row2.status) ? bad(t) : row2.ready < row2.total && row2.status !== "Completed" ? WARN : null;
+  return field(t, "Status", `${row2.status} \xB7 ${row2.ready}/${row2.total} ready`, color);
+}
+function podFields(m, t, now, row2) {
   return [
+    ...row2 ? [statusField(row2, t)] : [],
     field(t, "Owner", m.owner ? `${m.owner.kind} ${m.owner.name}` : "none"),
     field(t, "Node", m.node),
     field(t, "IP", m.ip),
@@ -1005,6 +1010,10 @@ function eventLines(d, t, now, what = "pod") {
   if (d.events === null) return d.loading ? [line(t, "Loading\u2026")] : [];
   if (d.events.length === 0) return [line(t, `No events for this ${what}`)];
   return d.events.map((e, i) => event(e, t, i, now));
+}
+function loadedText(page, t, state) {
+  const when = state?.loading ? "Loading\u2026" : state?.loadedAt ? `loaded ${agoOf(state.loadedAt, page.now())} ago` : "";
+  return div8().id("k8s-detail-when").flex_1().min_w(0).truncate().text_right().text_size(11.5).text_color(t.dim).child(when);
 }
 function titleRow(page, t, tip) {
   return h_flex7().id("k8s-detail-header").h(40).px(14).gap(8).flex_none().items_center().border_b(1).border_color(t.border).child(div8().min_w(0).truncate().text_size(13).font_semibold().child(page.selected ?? "")).child(div8().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(`\xB7 ${page.namespace ?? ""}`)).child(page.button(t, "k8s-detail-refresh", "\u27F3", (cx) => page.run(cx, (cx2) => page.reloadDetail(cx2)), { tip })).child(page.button(t, "k8s-detail-close", "\xD7", (cx) => page.closeDetail(cx), { tip: "Close" }));
@@ -1035,7 +1044,7 @@ function deploymentPanel(page, t) {
     "Restart deployment",
     (cx) => page.askRestartDeployment(cx),
     { enabled: !page.acting, tip: `kubectl rollout restart deployment/${m.name}` }
-  ));
+  )).child(loadedText(page, t, d));
   return v_flex8().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border).child(titleRow(page, t, d.loading ? "Loading\u2026" : "Load this deployment again")).when(page.panelMessage != null, (el) => el.child(message(page, t))).when(page.confirm != null, (el) => el.child(confirmBox(page, t))).when(page.confirm == null && m !== null, (el) => el.child(actions())).child(scrollContent("k8s-detail-body", body()));
 }
 function detailPanel(page, t) {
@@ -1044,7 +1053,7 @@ function detailPanel(page, t) {
   const m = d.model;
   const now = page.now();
   const logs = page.panelTab === "logs";
-  const tabs = h_flex7().id("k8s-panel-tabs").h(40).px(14).gap(6).flex_none().items_center().border_b(1).border_color(t.border).child(page.button(t, "k8s-panel-detail", "Detail", (cx) => page.showPanelTab("detail", cx), { primary: !logs })).child(page.button(t, "k8s-panel-logs", "Logs", (cx) => page.showPanelTab("logs", cx), { primary: logs }));
+  const tabs = h_flex7().id("k8s-panel-tabs").h(40).px(14).gap(6).flex_none().items_center().border_b(1).border_color(t.border).child(page.button(t, "k8s-panel-detail", "Detail", (cx) => page.showPanelTab("detail", cx), { primary: !logs })).child(page.button(t, "k8s-panel-logs", "Logs", (cx) => page.showPanelTab("logs", cx), { primary: logs })).child(loadedText(page, t, logs ? page.logs : d));
   const actions = () => h_flex7().id("k8s-panel-actions").flex_none().flex_wrap().px(14).py(8).gap(6).items_center().border_b(1).border_color(t.border).child(page.button(
     t,
     "k8s-restart-pod",
@@ -1059,7 +1068,9 @@ function detailPanel(page, t) {
     { enabled: !page.acting, tip: `kubectl rollout restart deployment/${d.deployment}` }
   )));
   const top = titleRow(page, t, logs ? page.logs?.loading ? "Loading\u2026" : "Load the logs again" : d.loading ? "Loading\u2026" : "Load this pod again");
-  const body = () => v_flex8().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div8().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This pod is gone from the namespace"))).when(Boolean(d.error), (el) => el.child(div8().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div8().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.children(podFields(m, t, now)).child(heading2(t, "CONDITIONS")).children(conditions(m, t)).child(heading2(t, "CONTAINERS")).children(m.containers.map((c, i) => container(page, c, t, i))).child(heading2(t, "EVENTS")).children(eventLines(d, t, now)));
+  const row2 = page.rows.pods.find((p) => p.name === page.selected) ?? null;
+  const next = page.replacementPod();
+  const body = () => v_flex8().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div8().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This pod is gone from the namespace"))).when(next !== null, (el) => el.child(v_flex8().id("k8s-detail-next").flex_none().pt(8).gap(6).items_start().child(line(t, `Newest pod of ${m.owner.kind} ${m.owner.name}:`)).child(page.button(t, "k8s-open-replacement", `Open ${next}`, (cx) => page.run(cx, (cx2) => page.openPod(next, cx2)), { primary: true })))).when(Boolean(d.error), (el) => el.child(div8().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div8().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div8().pt(10).flex_none()).children(podFields(m, t, now, row2)).child(heading2(t, "CONDITIONS")).children(conditions(m, t)).child(heading2(t, "CONTAINERS")).children(m.containers.map((c, i) => container(page, c, t, i))).child(heading2(t, "EVENTS")).children(eventLines(d, t, now)));
   return v_flex8().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border).child(top).child(tabs).when(page.confirm != null, (el) => el.child(confirmBox(page, t))).when(page.confirm == null && m !== null && !logs, (el) => el.child(actions())).when(page.panelMessage != null, (el) => el.child(message(page, t))).when(logs, (el) => el.children(logsTab(page, t))).when(!logs, (el) => el.child(scrollContent("k8s-detail-body", body())));
 }
 
@@ -1068,6 +1079,8 @@ var MOD = "dock-k8s";
 var BADGE_KEY = `dock.page.badge.${MOD}`;
 var VIEW_STORE = "dock-k8s.view";
 var TICK_MS = 3e4;
+var FAST_MS = 2e3;
+var FAST_FOR_MS = 2e4;
 var LOOP_MS = 1e3;
 var REFRESH = { overview: ["pods", "deployments", "events"], pods: ["pods", "events"], deployments: ["deployments", "events"], events: ["events"], settings: [] };
 var CALLS = { pods: podsCall, deployments: deploymentsCall, events: (ns) => eventsCall(ns) };
@@ -1104,6 +1117,7 @@ var K8s = class extends View {
     this.panelMessage = null;
     this.confirm = null;
     this.acting = false;
+    this.fastUntil = 0;
     this.logSeq = 0;
     this.mono = "monospace";
     this.mainW = null;
@@ -1576,6 +1590,7 @@ var K8s = class extends View {
     this.prevRestarts = /* @__PURE__ */ new Map();
     this.loadedAt = null;
     this.error = null;
+    this.fastUntil = 0;
     this.dropDetail();
     setShared2(BADGE_KEY, null);
   }
@@ -1700,7 +1715,7 @@ var K8s = class extends View {
   // Another container's logs: the text shown goes at once (it was the other container's).
   setLogContainer(name, cx) {
     if (!this.logs || this.logs.container === name) return;
-    this.logs = { ...this.logs, container: name, lines: [], cut: false, note: null, error: null };
+    this.logs = { ...this.logs, container: name, lines: [], cut: false, note: null, error: null, loadedAt: null };
     this.logSeq++;
     this.run(cx, (cx2) => this.loadLogs(cx2));
     cx.notify();
@@ -1708,7 +1723,7 @@ var K8s = class extends View {
   // The container's previous run (kubectl logs --previous), or back to the current one.
   toggleLogPrevious(cx) {
     if (!this.logs) return;
-    this.logs = { ...this.logs, previous: !this.logs.previous, lines: [], cut: false, note: null, error: null };
+    this.logs = { ...this.logs, previous: !this.logs.previous, lines: [], cut: false, note: null, error: null, loadedAt: null };
     this.logSeq++;
     this.run(cx, (cx2) => this.loadLogs(cx2));
     cx.notify();
@@ -1735,6 +1750,14 @@ var K8s = class extends View {
     this.panelMessage = null;
     this.confirm = this.confirmFor("restart-deployment", name);
     cx.notify();
+  }
+  // The pod to offer when the selected one is gone: the newest other pod of the same owner (its replacement after
+  // a restart), or null.
+  replacementPod() {
+    const owner = this.detail?.model?.owner;
+    if (this.selectedKind !== "pod" || !this.detail?.gone || !owner) return null;
+    const same2 = this.rows.pods.filter((p) => p.name !== this.selected && p.owner?.kind === owner.kind && p.owner?.name === owner.name);
+    return same2.sort((a, b) => a.created < b.created ? 1 : a.created > b.created ? -1 : 0)[0]?.name ?? null;
   }
   cancelConfirm(cx) {
     if (this.acting) return;
@@ -1777,6 +1800,10 @@ var K8s = class extends View {
     if (this.confirm === k) this.confirm = null;
     this.panelMessage = result;
     this.refreshNow(cx);
+    if (result.ok) {
+      this.fastUntil = this.now() + FAST_FOR_MS;
+      if (this.selected) this.run(cx, (cx2) => this.loadDetail(cx2));
+    }
     cx.notify();
   }
   // ---- terminals: kubectl in a Herdr terminal tab (the page's exec can't stream or take input) ----
@@ -1820,7 +1847,7 @@ var K8s = class extends View {
     const place = this.placeKey();
     const seq = ++this.logSeq;
     const lines = logLinesOf(this.settings);
-    this.logs = { container: container2, previous, loading: true, lines: this.logs?.lines ?? [], cut: this.logs?.cut ?? false, note: null, error: null };
+    this.logs = { container: container2, previous, loading: true, lines: this.logs?.lines ?? [], cut: this.logs?.cut ?? false, note: null, error: null, loadedAt: this.logs?.loadedAt ?? null };
     cx.notify();
     const current = () => seq === this.logSeq && this.selected === name && this.placeKey() === place;
     try {
@@ -1830,11 +1857,13 @@ var K8s = class extends View {
         const text = logText(r.stdout, lines);
         this.logs.lines = text.lines;
         this.logs.cut = text.cut;
+        this.logs.loadedAt = this.now();
         if (text.lines.length > 0) this.logScroll.scroll_to_item(text.lines.length - 1);
       } else if (r.error.kind === "no-logs" || r.error.kind === "no-previous") {
         this.logs.lines = [];
         this.logs.cut = false;
         this.logs.note = r.error.text;
+        this.logs.loadedAt = this.now();
       } else this.logs.error = r.error.text;
     } catch (err) {
       if (current()) this.logs.error = msg3(err);
@@ -1869,7 +1898,16 @@ var K8s = class extends View {
     const place = this.placeKey();
     const seq = ++this.detailSeq;
     const kept = this.detail?.kind !== "deployment" && this.detail?.model?.name === name ? this.detail : null;
-    this.detail = { loading: true, model: kept?.model ?? null, events: kept?.events ?? null, error: null, deployment: kept?.deployment ?? null, rs: kept?.rs ?? null };
+    this.detail = {
+      loading: true,
+      model: kept?.model ?? null,
+      events: kept?.events ?? null,
+      error: null,
+      deployment: kept?.deployment ?? null,
+      rs: kept?.rs ?? null,
+      gone: kept?.gone ?? false,
+      loadedAt: kept?.loadedAt ?? null
+    };
     cx.notify();
     const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === "pod" && this.placeKey() === place;
     const at = { ...c, namespace: ns };
@@ -1881,6 +1919,7 @@ var K8s = class extends View {
         return;
       }
       this.detail.model = podDetail(r.stdout);
+      this.detail.loadedAt = this.now();
       cx.notify();
       if (this.panelTab === "logs" && this.logs === null) this.run(cx, (cx2) => this.loadLogs(cx2));
       const e = await runKubectl(this.io(), this.settings, at, eventsCall(ns, name));
@@ -1913,7 +1952,16 @@ var K8s = class extends View {
     const place = this.placeKey();
     const seq = ++this.detailSeq;
     const kept = this.detail?.kind === "deployment" && this.detail.model?.name === name ? this.detail : null;
-    this.detail = { kind: "deployment", loading: true, model: kept?.model ?? null, pods: kept?.pods ?? null, events: kept?.events ?? null, error: null };
+    this.detail = {
+      kind: "deployment",
+      loading: true,
+      model: kept?.model ?? null,
+      pods: kept?.pods ?? null,
+      events: kept?.events ?? null,
+      error: null,
+      gone: kept?.gone ?? false,
+      loadedAt: kept?.loadedAt ?? null
+    };
     cx.notify();
     const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === "deployment" && this.placeKey() === place;
     const at = { ...c, namespace: ns };
@@ -1925,6 +1973,7 @@ var K8s = class extends View {
         return;
       }
       this.detail.model = deploymentDetail(r.stdout);
+      this.detail.loadedAt = this.now();
       cx.notify();
       if (this.detail.model.selector) {
         const p = await runKubectl(this.io(), this.settings, at, podsBySelectorCall(ns, this.detail.model.selector));
@@ -1962,13 +2011,15 @@ var K8s = class extends View {
       return;
     }
     const now = this.now();
+    const fast = now < this.fastUntil;
+    const refreshMs = refreshSecondsOf(this.settings) * 1e3;
     const action = dueAction({
       shown,
       wasShown: this.wasShown,
       now,
       lastFullAt: this.lastFullAt,
       lastBadgeAt: this.lastBadgeAt,
-      refreshMs: refreshSecondsOf(this.settings) * 1e3,
+      refreshMs: fast ? Math.min(FAST_MS, refreshMs) : refreshMs,
       checkHidden: this.settings.checkHidden !== false,
       busy: this.busy
     });
@@ -1976,6 +2027,7 @@ var K8s = class extends View {
     if (action === "full") {
       this.lastFullAt = now;
       cx.spawn(async (cx2) => this.refresh(cx2));
+      if (fast && this.selected && this.detail && !this.detail.gone && !this.detail.loading) cx.spawn(async (cx2) => this.loadDetail(cx2));
     } else if (action === "badge") {
       this.lastBadgeAt = now;
       cx.spawn(async (cx2) => this.badgeCheck(cx2));
