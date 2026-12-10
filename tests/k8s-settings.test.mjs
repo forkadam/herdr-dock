@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { K8S_DEFAULTS, checkK8sSettings, formatK8sSettings, k8sPaths, newClusterId, parseK8sSettings, refreshSecondsOf, timeoutSecondsOf } from "../src/shared/k8s/settings.js";
+import { K8S_DEFAULTS, checkK8sSettings, formatK8sSettings, k8sPaths, newClusterId, parseK8sSettings, refreshSecondsOf, timeoutSecondsOf, logLinesOf } from "../src/shared/k8s/settings.js";
 
 const cluster = (o = {}) => ({ id: "c1", name: "dev", kubeconfig: "", context: "ctx", namespace: "default", ...o });
 
@@ -78,4 +78,15 @@ test("hand-edited numbers are kept in Save's bounds where they are used", () => 
   assert.equal(timeoutSecondsOf({ timeoutSeconds: 500 }), 120);
   assert.equal(timeoutSecondsOf({ timeoutSeconds: 15 }), 15);
   assert.equal(timeoutSecondsOf({}), 15);
+});
+
+test("log lines: 10 to 5000, refused outside it on Save and kept inside it where used", () => {
+  const base = { ...K8S_DEFAULTS, clusters: [] };
+  assert.equal(checkK8sSettings({ ...base, logLines: 5 }), "Log lines must be 10 to 5000");
+  assert.equal(checkK8sSettings({ ...base, logLines: 5001 }), "Log lines must be 10 to 5000");
+  assert.equal(checkK8sSettings({ ...base, logLines: 10 }), null);
+  assert.equal(logLinesOf({ logLines: 3 }), 10);
+  assert.equal(logLinesOf({ logLines: 99999 }), 5000);
+  assert.equal(logLinesOf({}), 200);
+  assert.equal(logLinesOf({ logLines: 12.7 }), 12);
 });

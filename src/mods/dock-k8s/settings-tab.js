@@ -154,6 +154,7 @@ export function settingsTab(page, t) {
         .when(Boolean(page.problem), (el) => el.child(div().text_size(11.5).text_color(WARN).child(page.problem)))
         .child(clustersSection(page, t))
         .child(labelled(t, "Refresh every (s)", "While the page is shown; at least 3.", input(t, page.inputs.refreshSeconds)))
+        .child(labelled(t, "Log lines", "Lines the Logs tab asks for; 10 to 5000.", input(t, page.inputs.logLines)))
         .child(labelled(t, "Check while hidden", "Keeps the Pages bar badge current.", toggle(page, t)))
         .child(labelled(t, "kubectl timeout (s)", "Per call.", input(t, page.inputs.timeoutSeconds)))
         .child(labelled(t, "kubectl path", "kubectl from PATH, or a full path.", input(t, page.inputs.kubectl)))

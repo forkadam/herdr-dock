@@ -6,7 +6,9 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { age } from "../../shared/k8s/age.js";
-import { PANEL_W, WARN, agoOf, bad, scrollContent } from "./tables.js";
+import { WARN, agoOf, bad, panelWidth, scrollContent } from "./tables.js";
+import { logsTab } from "./logs-tab.js";
+import { confirmBox } from "./confirm.js";
 
 const LABEL_W = 116;
 const CONDITION_W = 180; // "PodReadyToStartContainers" on one line
@@ -47,12 +49,14 @@ function conditions(m, t) {
     .child(div().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(c.reason)));
 }
 
-function container(c, t, i) {
+function container(page, c, t, i) {
   const warn = c.ready ? null : WARN;
   return v_flex().id(`k8s-detail-container-${i}`).flex_none().gap(2).pt(6)
     .child(h_flex().flex_none().gap(8).items_center()
       .child(div().min_w(0).truncate().text_size(12.5).font_semibold().text_color(warn ?? t.foreground).child(c.name))
-      .when(c.kind === "init" || c.kind === "sidecar", (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(c.kind))))
+      .when(c.kind === "init" || c.kind === "sidecar", (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(c.kind)))
+      .child(div().flex_1())
+      .when(c.state === "running", (el) => el.child(page.button(t, `k8s-shell-${c.name}`, "Shell", (cx) => page.openShell(c.name, cx), { tip: `Opens a terminal tab with a shell in ${c.name}` }))))
     .child(field(t, "Image", c.image))
     .child(field(t, "State", c.state, warn))
     .when(Boolean(c.reason), (el) => el.child(field(t, "Reason", c.reason, warn)))
@@ -72,22 +76,101 @@ function event(e, t, i, now) {
     .child(line(t, e.message.replace(/\s+/g, " ")));
 }
 
-function eventLines(d, t, now) {
+function eventLines(d, t, now, what = "pod") {
   if (d.events === null) return d.loading ? [line(t, "Loading…")] : [];
-  if (d.events.length === 0) return [line(t, "No events for this pod")];
+  if (d.events.length === 0) return [line(t, `No events for this ${what}`)];
   return d.events.map((e, i) => event(e, t, i, now));
 }
 
+// The panel's first row: the object's name and namespace, ⟳ and ×.
+function titleRow(page, t, tip) {
+  return h_flex().id("k8s-detail-header").h(40).px(14).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
+    .child(div().min_w(0).truncate().text_size(13).font_semibold().child(page.selected ?? ""))
+    .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(`· ${page.namespace ?? ""}`))
+    .child(page.button(t, "k8s-detail-refresh", "⟳", (cx) => page.run(cx, (cx) => page.reloadDetail(cx)), { tip }))
+    .child(page.button(t, "k8s-detail-close", "×", (cx) => page.closeDetail(cx), { tip: "Close" }));
+}
+
+const message = (page, t) => div().id("k8s-panel-message").flex_none().px(14).py(8).border_b(1).border_color(t.border)
+  .text_size(12).whitespace_normal().text_color(page.panelMessage.ok ? t.foreground : bad(t)).child(page.panelMessage.text);
+
+// One pod of the deployment: its name, ready count and status; a click opens it on Pods.
+function deploymentPod(page, p, t) {
+  const color = p.ready < p.total && p.status !== "Completed" ? WARN : null;
+  return h_flex().id(`k8s-dep-pod-${p.name}`).flex_none().h(26).gap(10).items_center().rounded(5).text_size(12.5).cursor_pointer()
+    .hover((s) => s.bg(t.hover)).tooltip("Open this pod").on_click((_e, cx) => page.openPodFromDeployment(p.name, cx))
+    .child(div().flex_1().min_w(0).truncate().text_color(color ?? t.foreground).child(p.name))
+    .child(div().w(36).flex_none().text_right().text_color(color ?? t.dim).child(`${p.ready}/${p.total}`))
+    .child(div().max_w(130).flex_none().truncate().text_color(color ?? t.dim).child(p.status));
+}
+
+function deploymentPods(page, d, t) {
+  if (d.pods === null) return d.loading ? [line(t, "Loading…")] : [];
+  if (d.pods.length === 0) return [line(t, "No pods match its selector")];
+  return d.pods.map((p) => deploymentPod(page, p, t));
+}
+
+function deploymentConditions(m, t) {
+  if (m.conditions.length === 0) return [line(t, "None")];
+  return m.conditions.map((c) => v_flex().flex_none().gap(2).pb(4)
+    .child(h_flex().flex_none().gap(10).items_start().text_size(12.5)
+      .child(div().w(LABEL_W).flex_none().truncate().text_color(t.foreground).child(c.type))
+      .child(div().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status))
+      .child(div().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(c.reason)))
+    .when(Boolean(c.message), (el) => el.child(line(t, c.message))));
+}
+
+// The deployment's panel, right of the Deployments table: replicas, strategy, images, conditions, its pods (a click
+// opens one on Pods), its events, and Restart behind the confirm.
+function deploymentPanel(page, t) {
+  const d = page.detail ?? { loading: false, model: null, pods: null, events: null, error: null };
+  const m = d.model;
+  const now = page.now();
+  const r = m?.replicas;
+  const body = () => v_flex().px(14).pb(14)
+    .when(Boolean(d.gone), (el) => el.child(div().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This deployment is gone from the namespace")))
+    .when(Boolean(d.error), (el) => el.child(div().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error)))
+    .when(m === null && d.loading, (el) => el.child(div().pt(10).child(line(t, "Loading…"))))
+    .when(m !== null, (el) => el
+      .child(div().pt(10).flex_none())
+      .child(field(t, "Replicas", `${r.ready}/${r.desired} ready · ${r.updated} up to date · ${r.available} available`, r.ready < r.desired ? WARN : null))
+      .child(field(t, "Strategy", m.strategy))
+      .children(m.images.map((image, i) => field(t, i === 0 ? (m.images.length > 1 ? "Images" : "Image") : "", image)))
+      .child(field(t, "Created", startedText(m.created, now)))
+      .child(heading(t, "CONDITIONS"))
+      .children(deploymentConditions(m, t))
+      .child(heading(t, "PODS"))
+      .children(deploymentPods(page, d, t))
+      .child(heading(t, "EVENTS"))
+      .children(eventLines(d, t, now, "deployment")));
+  const actions = () => h_flex().id("k8s-panel-actions").flex_none().px(14).py(8).gap(6).items_center().border_b(1).border_color(t.border)
+    .child(page.button(t, "k8s-restart-deployment", "Restart deployment", (cx) => page.askRestartDeployment(cx),
+      { enabled: !page.acting, tip: `kubectl rollout restart deployment/${m.name}` }));
+  return v_flex().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border)
+    .child(titleRow(page, t, d.loading ? "Loading…" : "Load this deployment again"))
+    .when(page.panelMessage != null, (el) => el.child(message(page, t)))
+    .when(page.confirm != null, (el) => el.child(confirmBox(page, t)))
+    .when(page.confirm == null && m !== null, (el) => el.child(actions()))
+    .child(scrollContent("k8s-detail-body", body()));
+}
+
 export function detailPanel(page, t) {
+  if (page.selectedKind === "deployment") return deploymentPanel(page, t);
   const d = page.detail ?? { loading: false, model: null, events: null, error: null };
   const m = d.model;
   const now = page.now();
-  const top = h_flex().id("k8s-detail-header").h(40).px(14).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
-    .child(div().min_w(0).truncate().text_size(13).font_semibold().child(page.selected ?? ""))
-    .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(`· ${page.namespace ?? ""}`))
-    .child(page.button(t, "k8s-detail-refresh", "⟳", (cx) => page.run(cx, (cx) => page.reloadDetail(cx)), { tip: d.loading ? "Loading…" : "Load this pod again" }))
-    .child(page.button(t, "k8s-detail-close", "×", (cx) => page.closeDetail(cx), { tip: "Close" }));
-  const body = v_flex().px(14).pb(14)
+  const logs = page.panelTab === "logs";
+  const tabs = h_flex().id("k8s-panel-tabs").h(40).px(14).gap(6).flex_none().items_center().border_b(1).border_color(t.border)
+    .child(page.button(t, "k8s-panel-detail", "Detail", (cx) => page.showPanelTab("detail", cx), { primary: !logs }))
+    .child(page.button(t, "k8s-panel-logs", "Logs", (cx) => page.showPanelTab("logs", cx), { primary: logs }));
+  // What the panel can do to the pod: each opens a confirm in place of this row.
+  const actions = () => h_flex().id("k8s-panel-actions").flex_none().flex_wrap().px(14).py(8).gap(6).items_center().border_b(1).border_color(t.border)
+    .child(page.button(t, "k8s-restart-pod", m.owner ? "Restart pod" : "Delete pod", (cx) => page.askRestartPod(cx),
+      { enabled: !page.acting, tip: m.owner ? `Deletes the pod; its ${m.owner.kind} starts a replacement` : "Deletes the pod; nothing starts another" }))
+    .when(Boolean(d.deployment), (el) => el.child(page.button(t, "k8s-restart-deployment", "Restart deployment", (cx) => page.askRestartDeployment(cx),
+      { enabled: !page.acting, tip: `kubectl rollout restart deployment/${d.deployment}` })));
+  const top = titleRow(page, t, logs ? (page.logs?.loading ? "Loading…" : "Load the logs again") : d.loading ? "Loading…" : "Load this pod again");
+  const body = () => v_flex().px(14).pb(14)
     .when(Boolean(d.gone), (el) => el.child(div().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This pod is gone from the namespace")))
     .when(Boolean(d.error), (el) => el.child(div().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error)))
     .when(m === null && d.loading, (el) => el.child(div().pt(10).child(line(t, "Loading…"))))
@@ -96,10 +179,15 @@ export function detailPanel(page, t) {
       .child(heading(t, "CONDITIONS"))
       .children(conditions(m, t))
       .child(heading(t, "CONTAINERS"))
-      .children(m.containers.map((c, i) => container(c, t, i)))
+      .children(m.containers.map((c, i) => container(page, c, t, i)))
       .child(heading(t, "EVENTS"))
       .children(eventLines(d, t, now)));
-  return v_flex().id("k8s-detail").w(PANEL_W).flex_none().min_h(0).border_l(1).border_color(t.border)
+  return v_flex().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border)
     .child(top)
-    .child(scrollContent("k8s-detail-body", body));
+    .child(tabs)
+    .when(page.confirm != null, (el) => el.child(confirmBox(page, t)))
+    .when(page.confirm == null && m !== null && !logs, (el) => el.child(actions()))
+    .when(page.panelMessage != null, (el) => el.child(message(page, t)))
+    .when(logs, (el) => el.children(logsTab(page, t)))
+    .when(!logs, (el) => el.child(scrollContent("k8s-detail-body", body())));
 }

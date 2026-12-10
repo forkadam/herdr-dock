@@ -777,6 +777,7 @@ test("clicking a pod loads its JSON and its events", async () => {
   assert.deepEqual(log, [
     `${FLAGS} get pod web-1 -n team -o json`,
     `${FLAGS} get events -n team --field-selector involvedObject.kind=Pod,involvedObject.name=web-1 -o json`,
+    `${FLAGS} get rs web-66b -n team -o jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}`, // whose ReplicaSet it is
   ]);
   assert.equal(p.detail.loading, false);
   assert.equal(p.detail.error, null);
@@ -1487,4 +1488,649 @@ test("the Events table draws at most 300 rows and says how many there are", asyn
   clearTexts();
   p.render(cx);
   assert.ok(texts().includes("Showing 300 of 320 events; search by name to narrow them"), texts().slice(-8).join(" | "));
+});
+
+// ---- Phase 2, Task 2: Settings → Log lines ----
+test("Log lines: Save writes the number; 5 is refused with the bounds", async () => {
+  const { p } = await page();
+  p.showTab("settings", cx);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Log lines"));
+  assert.ok(texts().includes("Lines the Logs tab asks for; 10 to 5000."));
+  p.setField("logLines", "5", cx);
+  await p.saveSettings(cx);
+  assert.equal(p.formMessage, "Log lines must be 10 to 5000");
+  assert.equal(herdr.data.writes.length, 0);
+  p.setField("logLines", "500", cx);
+  await p.saveSettings(cx);
+  const w = herdr.data.writes.find((x) => x[0] === settingsPath);
+  assert.equal(JSON.parse(w[1]).logLines, 500);
+});
+
+// ---- Phase 2, Task 3: the panel's Logs tab ----
+const { panelWidth } = await import("../src/mods/dock-k8s/tables.js");
+// web-1: an init container that finished, a ready sidecar-less main "proxy", and "app" not ready.
+const POD2_JSON = (name) => JSON.stringify({
+  metadata: { name, namespace: "team", ownerReferences: [{ kind: "ReplicaSet", name: "web-66b" }] },
+  spec: { nodeName: "node-a", initContainers: [{ name: "setup", image: "i" }], containers: [{ name: "proxy", image: "p" }, { name: "app", image: "a" }] },
+  status: {
+    initContainerStatuses: [{ name: "setup", ready: true, restartCount: 0, state: { terminated: { reason: "Completed", exitCode: 0 } } }],
+    containerStatuses: [{ name: "proxy", ready: true, restartCount: 0, state: { running: {} } },
+      { name: "app", ready: false, restartCount: 3, state: { waiting: { reason: "CrashLoopBackOff" } } }],
+  },
+});
+const isLogs = (args) => args.includes("logs");
+const logAnswer = (extra = () => null) => (verb, ns, args) => extra(verb, ns, args)
+  ?? (isLogs(args) ? ok(`line one of ${args[args.indexOf("-c") + 1]}\nline two\n`) : verb === "pod" ? ok(POD2_JSON(args[args.indexOf("pod") + 1])) : detailAnswer(verb, ns, args));
+const logCalls = (log) => log.filter((l) => l.includes(" logs "));
+async function logsPage(extra, open = "web-1") {
+  const r = await podsPage(logAnswer(extra));
+  await r.p.openPod(open, cx);
+  r.log.length = 0;
+  return r;
+}
+
+test("the Logs tab asks for the last logLines lines of the first not-ready container", async () => {
+  const { p, log } = await logsPage();
+  p.render(cx);
+  assert.equal(p.panelTab, "detail");
+  assert.deepEqual(logCalls(log), []); // nothing until the tab is shown
+  handlers()["k8s-panel-logs:on_click"]({}, cx);
+  assert.equal(p.panelTab, "logs");
+  await cx.last;
+  assert.deepEqual(log, [`${FLAGS} logs web-1 -c app -n team --tail 200`]);
+  assert.deepEqual(p.logs.lines, ["line one of app", "line two"]);
+  assert.equal(scrolls().at(-1), 1); // the newest line is brought into view
+  clearTexts();
+  p.render(cx);
+  for (const s of ["line one of app", "line two", "setup (init)", "proxy", "app", "Previous run"]) assert.ok(texts().includes(s), `${s} in ${texts().join(" | ")}`);
+  assert.ok(!texts().includes("Burstable") && !texts().includes("CONDITIONS")); // the Logs tab, not Detail
+  handlers()["k8s-panel-detail:on_click"]({}, cx);
+  assert.equal(p.panelTab, "detail");
+  handlers()["k8s-panel-logs:on_click"]({}, cx); // shown again: the text kept, not asked again
+  await cx.last;
+  assert.equal(logCalls(log).length, 1);
+});
+
+test("the Logs tab asks for the number of lines in Settings", async () => {
+  const r = await k8sPage(logAnswer(), { logLines: 50 });
+  await r.p.openPod("web-1", cx);
+  r.p.showPanelTab("logs", cx);
+  await cx.last;
+  assert.equal(logCalls(r.log).at(-1), `${FLAGS} logs web-1 -c app -n team --tail 50`);
+});
+
+test("changing container or Previous asks again with that flag; ⟳ on Logs loads the logs again", async () => {
+  const { p, log } = await logsPage();
+  p.showPanelTab("logs", cx);
+  await cx.last;
+  p.render(cx);
+  handlers()["k8s-logs-c-proxy:on_click"]({}, cx);
+  assert.deepEqual(p.logs.lines, []); // never the other container's text under this one's name
+  await cx.last;
+  assert.equal(log.at(-1), `${FLAGS} logs web-1 -c proxy -n team --tail 200`);
+  assert.deepEqual(p.logs.lines, ["line one of proxy", "line two"]);
+  p.render(cx);
+  handlers()["k8s-logs-previous:on_click"]({}, cx);
+  await cx.last;
+  assert.equal(log.at(-1), `${FLAGS} logs web-1 -c proxy -n team --tail 200 --previous`);
+  const n = log.length;
+  p.render(cx);
+  handlers()["k8s-detail-refresh:on_click"]({}, cx);
+  await cx.last;
+  assert.deepEqual(log.slice(n), [`${FLAGS} logs web-1 -c proxy -n team --tail 200 --previous`]); // the logs, not the pod
+});
+
+test("previous with no earlier run says so; a container that hasn't started says so", async () => {
+  const none = { code: 1, stdout: "", stderr: 'Error from server (BadRequest): previous terminated container "app" in pod "web-1" not found' };
+  const waiting = { code: 1, stdout: "", stderr: 'Error from server (BadRequest): container "proxy" in pod "web-1" is waiting to start: ContainerCreating' };
+  const { p } = await logsPage((_v, _ns, args) => (isLogs(args) && args.includes("--previous") ? none : isLogs(args) && args.includes("proxy") ? waiting : null));
+  p.showPanelTab("logs", cx);
+  await cx.last;
+  p.toggleLogPrevious(cx);
+  await cx.last;
+  assert.equal(p.logs.note, "No previous run of app");
+  assert.equal(p.logs.error, null);
+  assert.deepEqual(p.logs.lines, []);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("No previous run of app"));
+  assert.ok(!texts().some((x) => x.includes("BadRequest")) && !texts().includes("line two"));
+  p.toggleLogPrevious(cx);
+  await cx.last;
+  p.setLogContainer("proxy", cx);
+  await cx.last;
+  assert.equal(p.logs.note, "proxy hasn't started yet");
+});
+
+test("a failed logs call shows its error in the tab", async () => {
+  const { p } = await logsPage((_v, _ns, args) => (isLogs(args) ? { code: 1, stdout: "", stderr: 'Error from server (Forbidden): pods "web-1" is forbidden: User "u" cannot get resource "pods/log"' } : null));
+  p.showPanelTab("logs", cx);
+  await cx.last;
+  assert.match(p.logs.error, /forbidden/i);
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes(p.logs.error));
+});
+
+test("a late logs reply for another pod is dropped", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { p } = await logsPage((_v, _ns, args) => (isLogs(args) && args.includes("web-1") ? gate.then(() => ok("old pod line\n")) : null));
+  p.showPanelTab("logs", cx);
+  const first = cx.last;
+  await p.openPod("api-1", cx);
+  assert.equal(p.panelTab, "detail"); // another pod opens on Detail
+  assert.equal(p.logs, null);
+  release();
+  await first;
+  assert.equal(p.logs, null);
+  p.showPanelTab("logs", cx);
+  await cx.last;
+  assert.deepEqual(p.logs.lines, ["line one of app", "line two"]);
+});
+
+test("the tick never asks for logs, and log text never reaches the shared state", async () => {
+  const { p, log, advance } = await logsPage();
+  p.showPanelTab("logs", cx);
+  await cx.last;
+  const n = logCalls(log).length;
+  for (let i = 0; i < 3; i++) { advance(11000); p.tick(cx); await cx.last; }
+  assert.equal(logCalls(log).length, n);
+  assert.ok(!JSON.stringify([...herdr.data.shared.entries()]).includes("line one"));
+});
+
+test("Logs shown while the pod still loads: asked once the containers are known", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { p, log } = await podsPage(logAnswer((verb) => (verb === "pod" ? gate.then(() => ok(POD2_JSON("web-1"))) : null)));
+  const opening = p.openPod("web-1", cx);
+  p.showPanelTab("logs", cx);
+  assert.deepEqual(logCalls(log), []);
+  clearTexts();
+  p.render(cx); // draws without a model
+  release();
+  await opening;
+  await cx.last;
+  assert.deepEqual(logCalls(log), [`${FLAGS} logs web-1 -c app -n team --tail 200`]);
+});
+
+test("the panel is 560 wide only where the whole pod table still fits beside it, else 400", async () => {
+  assert.equal(panelWidth(null), 400);
+  assert.equal(panelWidth(1401), 400);
+  assert.equal(panelWidth(1402), 560); // the 7 columns need 842
+  const { p } = await logsPage();
+  p.render(cx);
+  handlers()["k8s-main:on_size_change"]({ width: 1402, height: 900 }, cx);
+  assert.deepEqual(podTitles(p), ["NAME", "READY", "STATUS", "RESTARTS", "OWNER", "NODE", "AGE"]); // 842 left
+  handlers()["k8s-main:on_size_change"]({ width: 1100, height: 900 }, cx);
+  assert.deepEqual(podTitles(p), ["NAME", "READY", "STATUS", "RESTARTS", "OWNER", "AGE"]); // 700 left of a 400 panel: NODE goes
+});
+
+test("commands detail, logs, logs-container and logs-previous drive the panel", async () => {
+  const { p, log } = await logsPage();
+  p.command("logs", cx);
+  await cx.last;
+  assert.equal(p.panelTab, "logs");
+  assert.equal(p.logs.container, "app");
+  p.command("logs-container", cx); // the next one, round again after the last
+  await cx.last;
+  assert.equal(p.logs.container, "setup");
+  p.command("logs-previous", cx);
+  await cx.last;
+  assert.ok(log.at(-1).endsWith("-c setup -n team --tail 200 --previous"));
+  p.command("detail", cx);
+  assert.equal(p.panelTab, "detail");
+  p.command("close", cx);
+  p.command("logs", cx); // no panel: nothing
+  assert.equal(p.panelTab, "detail");
+  assert.equal(p.logs, null);
+});
+
+// ---- Phase 2, Task 4: Follow and Shell in a terminal ----
+const tabRuns = () => herdr.data.runs.filter((r) => r[0] === "tab.new");
+
+test("Follow opens a tab named 'logs <pod>' with -f, the context and the kubeconfig, and no request timeout", async () => {
+  const { p, log } = await logsPage();
+  p.showPanelTab("logs", cx);
+  await cx.last;
+  const n = log.length;
+  p.render(cx);
+  handlers()["k8s-logs-follow:on_click"]({}, cx);
+  assert.deepEqual(tabRuns(), [["tab.new", { name: "logs web-1", argv: ["kubectl", "--kubeconfig", "/k/a.yaml", "--context", "dev", "logs", "-f", "web-1", "-c", "app", "-n", "team", "--tail", "200"] }]]);
+  assert.equal(herdr.data.shared.get("dock.page.active") ?? null, null); // then the terminal is shown (the page was)
+  assert.equal(log.length, n); // the page itself runs nothing
+});
+
+test("Shell opens 'sh <pod>' for that container; on windows the command is plain sh", async () => {
+  const { p } = await logsPage();
+  clearTexts();
+  p.render(cx);
+  assert.ok(Object.keys(handlers()).includes("k8s-shell-proxy:on_click"));
+  handlers()["k8s-shell-proxy:on_click"]({}, cx);
+  assert.deepEqual(tabRuns().at(-1), ["tab.new", { name: "sh web-1", argv: ["kubectl", "--kubeconfig", "/k/a.yaml", "--context", "dev", "exec", "-it", "web-1", "-c", "proxy", "-n", "team", "--", "sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"] }]);
+  const io = p.io.bind(p);
+  p.io = () => ({ ...io(), platform: "windows" });
+  p.openShell("proxy", cx);
+  assert.deepEqual(tabRuns().at(-1)[1].argv.slice(-2), ["--", "sh"]);
+});
+
+test("Shell isn't offered for a container that isn't running", async () => {
+  const { p } = await logsPage();
+  p.render(cx);
+  const ids = Object.keys(handlers());
+  assert.ok(!ids.includes("k8s-shell-app:on_click")); // waiting
+  assert.ok(!ids.includes("k8s-shell-setup:on_click")); // an init container that finished
+});
+
+test("a refused tab says why in the panel", async () => {
+  const { p } = await logsPage();
+  herdr.data.runs = { push() { throw new Error("no space is open"); }, filter: () => [] };
+  p.openShell("proxy", cx);
+  assert.deepEqual(p.panelMessage, { ok: false, text: "Couldn't open the tab: no space is open" });
+  clearTexts();
+  p.render(cx);
+  assert.ok(texts().includes("Couldn't open the tab: no space is open"));
+  await p.openPod("api-1", cx); // another pod: the message goes
+  assert.equal(p.panelMessage, null);
+});
+
+// ---- Phase 2, Task 5: Restart pod, behind a confirm ----
+const isDelete = (args) => args.includes("delete");
+const writes = (log) => log.filter((l) => l.includes(" delete ") || l.includes(" rollout "));
+const BARE_JSON = (name) => JSON.stringify({ metadata: { name, namespace: "team" }, spec: { containers: [{ name: "app", image: "a" }] }, status: { containerStatuses: [{ name: "app", ready: true, restartCount: 0, state: { running: {} } }] } });
+const confirmTexts = (p) => { clearTexts(); p.render(cx); return texts().join(" | "); };
+
+test("Restart pod opens a confirm naming the pod, namespace and cluster, and runs nothing", async () => {
+  const { p, log } = await logsPage();
+  p.render(cx);
+  assert.ok(!Object.keys(handlers()).includes("k8s-confirm-yes:on_click"));
+  handlers()["k8s-restart-pod:on_click"]({}, cx);
+  assert.deepEqual(p.confirm && [p.confirm.action, p.confirm.name, p.confirm.namespace, p.confirm.clusterName], ["restart-pod", "web-1", "team", "dev"]);
+  const shown = confirmTexts(p);
+  for (const s of ["Restart pod web-1?", "Its ReplicaSet starts a replacement.", "Namespace team · cluster dev", "Cancel"]) assert.ok(shown.includes(s), `${s} in ${shown}`);
+  assert.ok(Object.keys(handlers()).includes("k8s-confirm-yes:on_click"));
+  await settle();
+  assert.deepEqual(writes(log), []);
+});
+
+test("the confirm runs one call", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { p, log } = await logsPage((_v, _ns, args) => (isDelete(args) ? gate.then(() => ok('pod "web-1" deleted')) : null));
+  p.askRestartPod(cx);
+  p.render(cx);
+  const yes = handlers()["k8s-confirm-yes:on_click"];
+  yes({}, cx);
+  const first = cx.last;
+  yes({}, cx); // a second press while the first runs
+  p.runConfirm(cx);
+  assert.equal(p.acting, true);
+  assert.ok(confirmTexts(p).includes("Working…"));
+  release();
+  await first;
+  await cx.last;
+  assert.deepEqual(writes(log), [`${FLAGS} delete pod web-1 -n team --wait=false`]);
+  assert.equal(p.confirm, null);
+  assert.equal(p.acting, false);
+  assert.deepEqual(p.panelMessage, { ok: true, text: "Restart asked: a replacement for web-1 is starting" });
+  assert.ok(log.some((l) => l.includes(" get pods "))); // the rows are asked again
+  p.runConfirm(cx); // nothing to confirm any more
+  await settle();
+  assert.equal(writes(log).length, 1);
+});
+
+test("Cancel runs nothing", async () => {
+  const { p, log } = await logsPage();
+  p.askRestartPod(cx);
+  p.render(cx);
+  handlers()["k8s-confirm-no:on_click"]({}, cx);
+  assert.equal(p.confirm, null);
+  await p.runConfirm(cx);
+  assert.deepEqual(writes(log), []);
+});
+
+test("a pod with no controller reads Delete pod and says it won't come back", async () => {
+  const { p, log } = await podsPage((verb, ns, args) => (isDelete(args) ? ok("deleted") : verb === "pod" ? ok(BARE_JSON("web-1")) : detailAnswer(verb, ns, args)));
+  await p.openPod("web-1", cx);
+  const before = confirmTexts(p);
+  assert.ok(before.includes("Delete pod") && !before.includes("Restart pod"));
+  handlers()["k8s-restart-pod:on_click"]({}, cx);
+  const shown = confirmTexts(p);
+  for (const s of ["Delete pod web-1?", "It has no controller, so it won't come back.", "Namespace team · cluster dev"]) assert.ok(shown.includes(s), `${s} in ${shown}`);
+  await p.runConfirm(cx);
+  assert.deepEqual(writes(log), [`${FLAGS} delete pod web-1 -n team --wait=false`]);
+  assert.deepEqual(p.panelMessage, { ok: true, text: "Pod web-1 deleted" });
+});
+
+test("switching pod cancels the confirm; so do the namespace, the cluster, the tab and ×", async () => {
+  const { p, log } = await logsPage();
+  const ask = async () => { if (p.selected !== "web-1") { p.tab = "pods"; await p.openPod("web-1", cx); } p.askRestartPod(cx); assert.ok(p.confirm); };
+  await ask(); await p.openPod("api-1", cx); assert.equal(p.confirm, null);
+  await ask(); p.selectNamespace("other", cx); assert.equal(p.confirm, null);
+  p.selectNamespace("team", cx); await cx.last;
+  await ask(); p.showTab("events", cx); assert.equal(p.confirm, null);
+  await ask(); p.closeDetail(cx); assert.equal(p.confirm, null);
+  await ask(); p.showPanelTab("logs", cx); assert.equal(p.confirm, null);
+  await p.runConfirm(cx);
+  await settle();
+  assert.deepEqual(writes(log), []);
+});
+
+test("a confirm that no longer names what is shown runs nothing", async () => {
+  const { p, log } = await logsPage();
+  p.askRestartPod(cx);
+  p.selected = "api-1"; // as if the selection changed without the confirm closing
+  await p.runConfirm(cx);
+  assert.deepEqual(writes(log), []);
+  assert.equal(p.confirm, null);
+});
+
+test("a refused delete says why", async () => {
+  const refused = { code: 1, stdout: "", stderr: 'Error from server (Forbidden): pods "web-1" is forbidden: User "u" cannot delete resource "pods"' };
+  const { p, log } = await logsPage((_v, _ns, args) => (isDelete(args) ? refused : null));
+  const rows = JSON.stringify(p.rows.pods);
+  p.askRestartPod(cx);
+  await p.runConfirm(cx);
+  await cx.last;
+  assert.equal(p.panelMessage.ok, false);
+  assert.match(p.panelMessage.text, /^no permission: .*cannot delete/);
+  assert.equal(p.confirm, null);
+  assert.equal(JSON.stringify(p.rows.pods), rows);
+  assert.equal(writes(log).length, 1); // not tried again
+  assert.ok(confirmTexts(p).includes(p.panelMessage.text));
+});
+
+test("a pod already gone says so", async () => {
+  const gone = { code: 1, stdout: "", stderr: 'Error from server (NotFound): pods "web-1" not found' };
+  const { p } = await logsPage((_v, _ns, args) => (isDelete(args) ? gone : null));
+  p.askRestartPod(cx);
+  await p.runConfirm(cx);
+  assert.deepEqual(p.panelMessage, { ok: false, text: "web-1 is already gone" });
+});
+
+test("no command runs a write: restart opens the confirm, cancel closes it", async () => {
+  const { p, log } = await logsPage();
+  p.command("restart", cx);
+  assert.equal(p.confirm?.action, "restart-pod");
+  for (const c of ["refresh", "detail", "logs-previous", "logs-container", "next", "prev", "confirm", "yes", "run", "restart-pod", "tab-pods"]) { p.command(c, cx); await cx.last; }
+  p.command("restart", cx);
+  p.command("cancel", cx);
+  assert.equal(p.confirm, null);
+  await settle();
+  assert.deepEqual(writes(log), []);
+});
+
+// ---- Phase 2, Task 6: Restart deployment from a pod ----
+const isRsOwner = (args) => args.includes("rs");
+const rsAnswer = (owner, extra = () => null) => (verb, ns, args) => extra(verb, ns, args) ?? (isRsOwner(args) ? (typeof owner === "string" ? ok(owner) : owner) : null);
+const STS_JSON = (name) => POD2_JSON(name).replace('"kind":"ReplicaSet","name":"web-66b"', '"kind":"StatefulSet","name":"db"');
+
+test("a ReplicaSet-owned pod looks up its Deployment once and offers Restart deployment", async () => {
+  const { p, log } = await podsPage(logAnswer(rsAnswer("Deployment/web")));
+  await p.openPod("web-1", cx);
+  await cx.last;
+  assert.deepEqual(log.filter((l) => l.includes(" get rs ")), [`${FLAGS} get rs web-66b -n team -o jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}`]);
+  assert.equal(p.detail.deployment, "web");
+  p.render(cx);
+  handlers()["k8s-restart-deployment:on_click"]({}, cx);
+  assert.deepEqual([p.confirm.action, p.confirm.name], ["restart-deployment", "web"]);
+  const shown = confirmTexts(p);
+  for (const s of ["Restart deployment web?", "Every pod of it is replaced, one by one.", "Namespace team · cluster dev"]) assert.ok(shown.includes(s), `${s} in ${shown}`);
+});
+
+test("the confirm runs rollout restart deployment/<name> once", async () => {
+  const { p, log } = await podsPage(logAnswer(rsAnswer("Deployment/web", (_v, _ns, args) => (args.includes("rollout") ? ok("deployment.apps/web restarted") : null))));
+  await p.openPod("web-1", cx);
+  await cx.last;
+  p.askRestartDeployment(cx);
+  await p.runConfirm(cx);
+  await p.runConfirm(cx);
+  assert.deepEqual(writes(log), [`${FLAGS} rollout restart deployment/web -n team`]);
+  assert.deepEqual(p.panelMessage, { ok: true, text: "Restart asked: web is rolling out" });
+});
+
+test("a StatefulSet pod, or a ReplicaSet with no owner, isn't offered Restart deployment", async () => {
+  const a = await podsPage(logAnswer(rsAnswer("Deployment/web", (verb) => (verb === "pod" ? ok(STS_JSON("web-1")) : null))));
+  await a.p.openPod("web-1", cx);
+  await cx.last;
+  assert.deepEqual(a.log.filter((l) => l.includes(" get rs ")), []);
+  assert.equal(a.p.detail.deployment, null);
+  a.p.askRestartDeployment(cx);
+  assert.equal(a.p.confirm, null);
+  const b = await podsPage(logAnswer(rsAnswer("/")));
+  await b.p.openPod("web-1", cx);
+  await cx.last;
+  assert.equal(b.p.detail.deployment, null);
+  assert.ok(!confirmTexts(b.p).includes("Restart deployment"));
+});
+
+test("a failed owner lookup hides the button and shows no error", async () => {
+  const { p } = await podsPage(logAnswer(rsAnswer({ code: 1, stdout: "", stderr: 'Error from server (Forbidden): replicasets.apps "web-66b" is forbidden' })));
+  await p.openPod("web-1", cx);
+  await cx.last;
+  assert.equal(p.detail.deployment, null);
+  assert.equal(p.detail.error, null);
+  assert.equal(p.panelMessage, null);
+  assert.ok(!confirmTexts(p).includes("Restart deployment"));
+});
+
+test("⟳ keeps the deployment known while the pod loads again", async () => {
+  const { p, log } = await podsPage(logAnswer(rsAnswer("Deployment/web")));
+  await p.openPod("web-1", cx);
+  await cx.last;
+  const n = log.length;
+  const again = p.reloadDetail(cx);
+  assert.equal(p.detail.deployment, "web");
+  await again;
+  assert.ok(!log.slice(n).some((l) => l.includes(" get rs "))); // not asked again
+});
+
+// ---- Phase 2, Task 7: Deployment detail panel ----
+const DEP_ROW = (name, desired = 2, ready = 2) => [name, desired, ready, desired, ready, "2026-01-01T00:00:00Z"].join("\t");
+const DEP_JSON = (name) => JSON.stringify({
+  metadata: { name, namespace: "team", creationTimestamp: "2026-05-01T00:00:00Z" },
+  spec: { replicas: 2, strategy: { type: "RollingUpdate" }, selector: { matchLabels: { app: name } }, template: { spec: { containers: [{ name: "app", image: `registry.example/${name}:2` }] } } },
+  status: { replicas: 2, readyReplicas: 1, updatedReplicas: 2, availableReplicas: 1, conditions: [{ type: "Available", status: "False", reason: "MinimumReplicasUnavailable", message: "not enough" }] },
+});
+const DEP_EVENT = (name) => ({ type: "Normal", reason: "ScalingReplicaSet", involvedObject: { kind: "Deployment", name }, message: `Scaled up ${name}-66b`, count: 1, lastTimestamp: new Date(T0 - 60000).toISOString() });
+const depAnswer = (extra = () => null) => (verb, ns, args) => extra(verb, ns, args) ?? (
+  verb === "deployment" ? ok(DEP_JSON(args[args.indexOf("deployment") + 1]))
+    : verb === "deployments" ? ok([DEP_ROW("api"), DEP_ROW("web", 2, 1)].join("\n") + "\n")
+      : verb === "pods" && args.includes("-l") ? ok(pods(POD("web-1"), POD("web-2", CRASH)))
+        : verb === "events" && args.includes("involvedObject.kind=Deployment,involvedObject.name=web") ? ok(EVENTS(DEP_EVENT("web")))
+          : args.includes("rollout") ? ok("restarted") : detailAnswer(verb, ns, args));
+async function depsPage(extra) {
+  const r = await k8sPage(depAnswer(extra));
+  r.p.tab = "deployments";
+  show();
+  r.p.tick(cx);
+  await cx.last;
+  r.log.length = 0;
+  return r;
+}
+
+test("clicking a deployment loads it, its pods by selector and its events", async () => {
+  const { p, log } = await depsPage();
+  p.render(cx);
+  handlers()["k8s-deploy-web:on_click"]({}, cx);
+  assert.deepEqual([p.selected, p.selectedKind], ["web", "deployment"]);
+  await cx.last;
+  assert.deepEqual(log, [
+    `${FLAGS} get deployment web -n team -o json`,
+    `${FLAGS} get pods -n team -l app=web -o jsonpath=${(await import("../src/shared/k8s/kubectl.js")).PODS_TEMPLATE}`,
+    `${FLAGS} get events -n team --field-selector involvedObject.kind=Deployment,involvedObject.name=web -o json`,
+  ]);
+  assert.equal(p.detail.loading, false);
+  clearBgs();
+  const shown = confirmTexts(p);
+  for (const s of ["web", "1/2 ready", "RollingUpdate", "registry.example/web:2", "Available", "MinimumReplicasUnavailable", "not enough", "web-1", "web-2", "CrashLoopBackOff", "ScalingReplicaSet", "Scaled up web-66b", "Restart deployment"]) {
+    assert.ok(texts().includes(s) || shown.includes(s), `${s} in ${shown}`);
+  }
+  assert.equal(bgs()["k8s-deploy-web"], "selected");
+  const ids = Object.keys(handlers());
+  assert.ok(!ids.includes("k8s-panel-logs:on_click") || p.selectedKind === "deployment"); // (handlers pile up across renders)
+  p.showPanelTab("logs", cx); // a deployment has no Logs tab
+  assert.equal(p.panelTab, "detail");
+});
+
+test("Restart on the deployment panel uses the same confirm, and runs once", async () => {
+  const { p, log } = await depsPage();
+  await p.openDeployment("web", cx);
+  p.render(cx);
+  handlers()["k8s-restart-deployment:on_click"]({}, cx);
+  assert.deepEqual([p.confirm.action, p.confirm.name, p.confirm.namespace, p.confirm.clusterName], ["restart-deployment", "web", "team", "dev"]);
+  assert.ok(confirmTexts(p).includes("Restart deployment web?"));
+  await p.runConfirm(cx);
+  await p.runConfirm(cx);
+  assert.deepEqual(writes(log), [`${FLAGS} rollout restart deployment/web -n team`]);
+  assert.deepEqual(p.panelMessage, { ok: true, text: "Restart asked: web is rolling out" });
+  p.command("restart", cx); // the command opens the same confirm
+  assert.equal(p.confirm?.action, "restart-deployment");
+  await p.openDeployment("api", cx); // another deployment: the confirm goes
+  assert.equal(p.confirm, null);
+});
+
+test("a pod in the deployment panel opens the Pods tab on it", async () => {
+  const { p } = await depsPage();
+  await p.openDeployment("web", cx);
+  p.render(cx);
+  const from = mark();
+  handlers()["k8s-dep-pod-web-2:on_click"]({}, cx);
+  await drain(from);
+  assert.deepEqual([p.tab, p.selected, p.selectedKind], ["pods", "web-2", "pod"]);
+  assert.equal(p.detail.model.name, "web-2");
+});
+
+test("next and prev step deployments; the pod panel isn't drawn on Deployments", async () => {
+  const { p } = await depsPage();
+  p.command("next", cx);
+  await cx.last;
+  assert.deepEqual([p.selected, p.selectedKind], [p.rows.deployments[0].name, "deployment"]);
+  p.command("next", cx);
+  await cx.last;
+  assert.equal(p.selected, p.rows.deployments[1].name);
+  p.command("prev", cx);
+  await cx.last;
+  assert.equal(p.selected, p.rows.deployments[0].name);
+  p.command("close", cx);
+  assert.equal(p.selected, null);
+  p.tab = "pods";
+  await p.openPod("web-1", cx);
+  p.showTab("deployments", cx);
+  clearTexts();
+  p.render(cx);
+  assert.ok(!texts().includes("CONTAINERS")); // the pod's panel waits on Pods
+});
+
+test("a narrow page keeps NAME and READY beside the deployment panel; a wide one keeps every column", async () => {
+  const { p } = await depsPage();
+  const titles = () => { clearTexts(); p.render(cx); return ["NAME", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"].filter((x) => texts().includes(x)); };
+  p.render(cx);
+  handlers()["k8s-main:on_size_change"]({ width: 680, height: 900 }, cx);
+  assert.equal(titles().length, 5);
+  await p.openDeployment("web", cx);
+  assert.deepEqual(titles(), ["NAME", "READY"]);
+  handlers()["k8s-main:on_size_change"]({ width: 1400, height: 900 }, cx);
+  assert.equal(titles().length, 5);
+});
+
+test("a deployment gone from the list says so; a failed load shows in the panel", async () => {
+  let gone = false;
+  const { p, advance } = await depsPage((verb) => (verb === "deployments" && gone ? ok(DEP_ROW("api") + "\n") : null));
+  await p.openDeployment("web", cx);
+  gone = true;
+  advance(11000); p.tick(cx); await cx.last;
+  assert.ok(confirmTexts(p).includes("This deployment is gone from the namespace"));
+  const bad = await depsPage((verb) => (verb === "deployment" ? { code: 1, stdout: "", stderr: 'Error from server (NotFound): deployments.apps "web" not found' } : null));
+  await bad.p.openDeployment("web", cx);
+  assert.equal(bad.p.detail.error, "web is already gone");
+  assert.ok(confirmTexts(bad.p).includes("web is already gone"));
+});
+
+// ---- Phase 2, final review fixes ----
+test("a confirm runs nothing once the namespace or the cluster's context under it has changed", async () => {
+  const a = await logsPage();
+  a.p.askRestartPod(cx);
+  a.p.namespace = "other"; // as if the namespace changed without the confirm closing
+  await a.p.runConfirm(cx);
+  assert.deepEqual(writes(a.log), []);
+  assert.equal(a.p.confirm, null);
+  const b = await logsPage();
+  b.p.askRestartPod(cx);
+  b.p.settings.clusters[0].context = "prod"; // the same cluster id now points somewhere else
+  await b.p.runConfirm(cx);
+  assert.deepEqual(writes(b.log), []);
+  assert.equal(b.p.confirm, null);
+});
+
+test("while the confirmed call is out, Cancel and another Restart do nothing", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { p, log } = await logsPage(rsAnswer("Deployment/web", (_v, _ns, args) => (isDelete(args) ? gate.then(() => ok("deleted")) : null)));
+  await p.openPod("web-1", cx);
+  p.askRestartPod(cx);
+  const k = p.confirm;
+  const running = p.runConfirm(cx);
+  p.cancelConfirm(cx);
+  assert.equal(p.confirm, k); // still shown, "Working…"
+  p.askRestartPod(cx);
+  p.askRestartDeployment(cx);
+  assert.equal(p.confirm, k);
+  release();
+  await running;
+  assert.equal(p.confirm, null);
+  assert.deepEqual(writes(log), [`${FLAGS} delete pod web-1 -n team --wait=false`]);
+});
+
+test("a late logs reply never lands under another pod's name", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { p } = await logsPage((_v, _ns, args) => (isLogs(args) && args.includes("web-1") ? gate.then(() => ok("old pod line\n")) : null));
+  p.showPanelTab("logs", cx);
+  const first = cx.last;
+  await p.openPod("api-1", cx);
+  p.showPanelTab("logs", cx);
+  await cx.last;
+  assert.deepEqual(p.logs.lines, ["line one of app", "line two"]); // api-1's
+  release();
+  await first;
+  assert.deepEqual(p.logs.lines, ["line one of app", "line two"]);
+});
+
+test("a reply for the container shown before never lands under the newly chosen one", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { p } = await logsPage((_v, _ns, args) => (isLogs(args) && args.includes("app") ? gate.then(() => ok("app line\n")) : null));
+  p.showPanelTab("logs", cx);
+  const first = cx.last;
+  const run = p.run;
+  p.run = () => {}; // the new container's load hasn't started yet (Herdr may start a task later)
+  p.setLogContainer("proxy", cx);
+  p.run = run;
+  release();
+  await first;
+  assert.equal(p.logs.container, "proxy");
+  assert.deepEqual(p.logs.lines, []);
+});
+
+test("the Logs tab says 'Last N lines' when kubectl gave as many as were asked", async () => {
+  const ten = Array.from({ length: 10 }, (_, i) => `l${i}`).join("\n") + "\n";
+  const r = await k8sPage(logAnswer((_v, _ns, args) => (isLogs(args) && args.includes("app") ? ok(ten) : null)), { logLines: 10 });
+  r.p.tab = "pods";
+  await r.p.openPod("web-1", cx);
+  r.p.showPanelTab("logs", cx);
+  await cx.last;
+  assert.ok(confirmTexts(r.p).includes("Last 10 lines"));
+  r.p.setLogContainer("proxy", cx); // two lines: the whole log
+  await cx.last;
+  const shown = confirmTexts(r.p);
+  assert.ok(shown.includes("2 lines") && !shown.includes("Last "), shown);
+});
+
+test("a pod that is gone when its panel loads is named", async () => {
+  const { p } = await podsPage((verb) => (verb === "pod" ? { code: 1, stdout: "", stderr: 'Error from server (NotFound): pods "web-1" not found' } : null));
+  await p.openPod("web-1", cx);
+  assert.equal(p.detail.error, "web-1 is already gone");
 });

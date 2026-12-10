@@ -94,7 +94,6 @@ const POD_SMALL_COLS = [
   { title: "NAME", flex: true, min: 120, get: (p) => p.name },
   { title: "STATUS", w: 110, get: (p) => p.status },
 ];
-export const PANEL_W = 400; // the detail panel (detail.js)
 const POD_DROP = ["NODE", "OWNER", "AGE", "RESTARTS", "READY"]; // first to go first
 const colsWidth = (cols) => 24 + 10 * (cols.length - 1) + cols.reduce((n, c) => n + (c.flex ? c.min : c.w), 0); // px(12), gap(10)
 
@@ -109,6 +108,9 @@ function fitCols(all, drop, width, small = null) {
   }
   return colsWidth(cols) <= width ? cols : small ?? cols;
 }
+// The detail panel's width (detail.js): wider (its log lines read better) only where the whole pod table still fits
+// beside it.
+export const panelWidth = (mainW) => (mainW !== null && mainW - 560 >= colsWidth(POD_COLS) ? 560 : 400);
 export const podCols = (width) => fitCols(POD_COLS, POD_DROP, width, POD_SMALL_COLS);
 
 function filterBar(page, t) {
@@ -123,27 +125,35 @@ function filterBar(page, t) {
 
 export function podsTable(page, t) {
   const now = page.now();
-  const open = page.selected != null;
+  const open = page.selected != null && page.selectedKind !== "deployment";
   // The table's width: the page's main area (measured by main.js; before that the panel is taken to leave little).
-  const cols = podCols(page.mainW === null ? (open ? 0 : null) : page.mainW - (open ? PANEL_W : 0));
+  const cols = podCols(page.mainW === null ? (open ? 0 : null) : page.mainW - (open ? panelWidth(page.mainW) : 0));
   const rows = shownPods(page).map((p) => {
     const color = isBad(p.status) ? bad(t) : isProblem(p, page.prevRestarts.get(p.name)) ? WARN : null;
     return row(t, `k8s-pod-${p.name}`, cols, cols.map((c) => c.get(p, now)), color,
-      { selected: p.name === page.selected, onClick: (cx) => page.run(cx, (cx) => page.openPod(p.name, cx)) });
+      { selected: open && p.name === page.selected, onClick: (cx) => page.run(cx, (cx) => page.openPod(p.name, cx)) });
   });
   return list(page, t, "pods", cols, rows, page.loaded.pods, page.rows.pods.length, filterBar(page, t), page.podScroll ?? null);
 }
 
 const DEPLOY_COLS = [
-  { title: "NAME", flex: true }, { title: "READY", w: 64, right: true }, { title: "UP-TO-DATE", w: 80, right: true },
-  { title: "AVAILABLE", w: 76, right: true }, { title: "AGE", w: 56, right: true },
+  { title: "NAME", flex: true, min: 200, get: (d) => d.name },
+  { title: "READY", w: 64, right: true, get: (d) => `${d.ready}/${d.desired}` },
+  { title: "UP-TO-DATE", w: 80, right: true, get: (d) => String(d.updated) },
+  { title: "AVAILABLE", w: 76, right: true, get: (d) => String(d.available) },
+  { title: "AGE", w: 56, right: true, get: (d, now) => age(d.created, now) },
 ];
+// Beside its panel on a narrow page (the panel shows the rest).
+const DEPLOY_SMALL_COLS = [{ title: "NAME", flex: true, min: 120, get: (d) => d.name }, DEPLOY_COLS[1]];
+const DEPLOY_DROP = ["AGE", "AVAILABLE", "UP-TO-DATE"];
 
 export function deploymentsTable(page, t) {
   const now = page.now();
-  const rows = shownDeployments(page).map((d) => row(t, `k8s-deploy-${d.name}`, DEPLOY_COLS,
-    [d.name, `${d.ready}/${d.desired}`, String(d.updated), String(d.available), age(d.created, now)], deploymentProblem(d) ? WARN : null));
-  return list(page, t, "deployments", DEPLOY_COLS, rows, page.loaded.deployments, page.rows.deployments.length);
+  const open = page.selected != null && page.selectedKind === "deployment";
+  const cols = fitCols(DEPLOY_COLS, DEPLOY_DROP, page.mainW === null ? (open ? 0 : null) : page.mainW - (open ? panelWidth(page.mainW) : 0), DEPLOY_SMALL_COLS);
+  const rows = shownDeployments(page).map((d) => row(t, `k8s-deploy-${d.name}`, cols, cols.map((c) => c.get(d, now)), deploymentProblem(d) ? WARN : null,
+    { selected: open && d.name === page.selected, onClick: (cx) => page.run(cx, (cx) => page.openDeployment(d.name, cx)) }));
+  return list(page, t, "deployments", cols, rows, page.loaded.deployments, page.rows.deployments.length, null, page.depScroll ?? null);
 }
 
 const EVENT_COLS = [

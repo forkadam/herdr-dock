@@ -23,15 +23,41 @@ export const contextsArgs = (kubeconfig) => ["config", "get-contexts", "-o", "na
 export const podsCall = (ns) => ["get", "pods", "-n", ns, "-o", "jsonpath=" + PODS_TEMPLATE];
 export const deploymentsCall = (ns) => ["get", "deployments", "-n", ns, "-o", "jsonpath=" + DEPLOYMENTS_TEMPLATE];
 export const namespacesCall = () => ["get", "namespaces", "-o", "jsonpath=" + NAMESPACES_TEMPLATE];
-export const eventsCall = (ns, podName) => [
+// The namespace's events, or one object's (`name`, of `kind`).
+export const eventsCall = (ns, name, kind = "Pod") => [
   "get", "events", "-n", ns,
-  ...(podName ? ["--field-selector", `involvedObject.kind=Pod,involvedObject.name=${podName}`] : []),
+  ...(name ? ["--field-selector", `involvedObject.kind=${kind},involvedObject.name=${name}`] : []),
   "-o", "json",
 ];
 export const podCall = (ns, name) => ["get", "pod", name, "-n", ns, "-o", "json"];
 
+// Phase 2. The page's only writes are deletePodCall and rolloutRestartCall.
+export const logsCall = (ns, pod, container, lines, previous) => [
+  "logs", pod, "-c", container, "-n", ns, "--tail", String(lines), ...(previous ? ["--previous"] : []),
+];
+export const deletePodCall = (ns, name) => ["delete", "pod", name, "-n", ns, "--wait=false"];
+export const rsOwnerCall = (ns, rs) => [
+  "get", "rs", rs, "-n", ns, "-o", "jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}",
+];
+export const rolloutRestartCall = (ns, deployment) => ["rollout", "restart", "deployment/" + deployment, "-n", ns];
+export const deploymentCall = (ns, name) => ["get", "deployment", name, "-n", ns, "-o", "json"];
+export const podsBySelectorCall = (ns, selector) => ["get", "pods", "-n", ns, "-l", selector, "-o", "jsonpath=" + PODS_TEMPLATE];
+
+// A Herdr terminal's command: kubectl with the cluster's own flags, and no --request-timeout (it would cut `logs -f`).
+export const terminalArgv = (settings, cluster, rest) => [
+  settings.kubectl, ...(cluster.kubeconfig ? ["--kubeconfig", cluster.kubeconfig] : []), "--context", cluster.context, ...rest,
+];
+export const followRest = (ns, pod, container, lines) => ["logs", "-f", pod, "-c", container, "-n", ns, "--tail", String(lines)];
+// bash when the container has it, else sh. Windows runs a terminal's argv through PowerShell, whose quoting has
+// broken such an argument before: plain sh there.
+export const shellRest = (ns, pod, container, platform) => [
+  "exec", "-it", pod, "-c", container, "-n", ns, "--",
+  ...(platform === "windows" ? ["sh"] : ["sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"]),
+];
+
 // -> { kind, text }. `failure` is { code, stdout, stderr } from a finished kubectl, or the Error exec rejected with.
-// c = { kubectl, context, namespace, kubeconfig, timeoutS }
+// c = { kubectl, context, namespace, kubeconfig, timeoutS, container?, object? } (the last two: what a logs call or a
+// write is about, named in its message)
 export function classifyError(failure, c) {
   const timeout = { kind: "timeout", text: `cluster didn't answer in ${c.timeoutS} s` };
   if (failure instanceof Error) {
@@ -53,16 +79,20 @@ export function classifyError(failure, c) {
     return { kind: "no-namespace", text: `${c.namespace} doesn't exist on this cluster; pick another` };
   }
   if (/deadline exceeded|Client\.Timeout|i\/o timeout/.test(stderr)) return timeout;
+  if (/previous terminated container .* not found/.test(stderr)) return { kind: "no-previous", text: `No previous run of ${c.container ?? "this container"}` };
+  if (/is waiting to start|ContainerCreating|PodInitializing/.test(stderr)) return { kind: "no-logs", text: `${c.container ?? "The container"} hasn't started yet` };
+  if (/\(NotFound\)/.test(stderr)) return { kind: "not-found", text: `${c.object ?? "It"} is already gone` };
   return { kind: "other", text: first || `kubectl exit ${failure?.code}` };
 }
 
 // io.exec(cmd, args, { timeout }) -> { code, stdout, stderr }, or rejects (timeout / program can't start).
 // The timeout is kept within 1 to 120 s (a hand-edited 0 would mean none).
-export async function runKubectl(io, settings, cluster, rest) {
+// `about`: { container?, object? } for the error's text.
+export async function runKubectl(io, settings, cluster, rest, about = {}) {
   const timeoutS = timeoutSecondsOf(settings);
   const c = {
     kubectl: settings.kubectl, context: cluster.context, namespace: cluster.namespace,
-    kubeconfig: cluster.kubeconfig, timeoutS,
+    kubeconfig: cluster.kubeconfig, timeoutS, ...about,
   };
   let r;
   try {

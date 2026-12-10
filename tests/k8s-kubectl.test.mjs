@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   kubectlArgs, contextsArgs, podsCall, deploymentsCall, namespacesCall, eventsCall, podCall, runKubectl, classifyError,
+  logsCall, deletePodCall, rsOwnerCall, rolloutRestartCall, deploymentCall, podsBySelectorCall, terminalArgv, followRest, shellRest,
   PODS_TEMPLATE, DEPLOYMENTS_TEMPLATE, NAMESPACES_TEMPLATE,
 } from "../src/shared/k8s/kubectl.js";
 
@@ -141,4 +142,45 @@ test("runKubectl keeps a hand-edited timeout of 0 at 1 s", async () => {
 test("classifies no-kubeconfig from Windows' wording too", () => {
   assert.equal(classifyError(fail("error: CreateFile C:/k/cfg: The system cannot find the file specified."), ctx({ kubeconfig: "C:/k/cfg" })).kind, "no-kubeconfig");
   assert.equal(classifyError(fail("error: open C:/k/cfg: The system cannot find the path specified."), ctx({ kubeconfig: "C:/k/cfg" })).kind, "no-kubeconfig");
+});
+
+// ---- Phase 2 ----
+test("Phase 2 calls build their rest arrays", () => {
+  assert.deepEqual(logsCall("ns1", "p", "api", 200, false), ["logs", "p", "-c", "api", "-n", "ns1", "--tail", "200"]);
+  assert.deepEqual(logsCall("ns1", "p", "api", 50, true), ["logs", "p", "-c", "api", "-n", "ns1", "--tail", "50", "--previous"]);
+  assert.deepEqual(deletePodCall("ns1", "p"), ["delete", "pod", "p", "-n", "ns1", "--wait=false"]);
+  assert.deepEqual(rsOwnerCall("ns1", "rs-1"), ["get", "rs", "rs-1", "-n", "ns1", "-o", "jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}"]);
+  assert.deepEqual(rolloutRestartCall("ns1", "web"), ["rollout", "restart", "deployment/web", "-n", "ns1"]);
+  assert.deepEqual(deploymentCall("ns1", "web"), ["get", "deployment", "web", "-n", "ns1", "-o", "json"]);
+  assert.deepEqual(podsBySelectorCall("ns1", "app=web,tier=a"), ["get", "pods", "-n", "ns1", "-l", "app=web,tier=a", "-o", "jsonpath=" + PODS_TEMPLATE]);
+  assert.deepEqual(eventsCall("ns1", "web", "Deployment"), ["get", "events", "-n", "ns1", "--field-selector", "involvedObject.kind=Deployment,involvedObject.name=web", "-o", "json"]);
+  assert.deepEqual(eventsCall("ns1", "p"), ["get", "events", "-n", "ns1", "--field-selector", "involvedObject.kind=Pod,involvedObject.name=p", "-o", "json"]);
+});
+
+test("a terminal's argv carries the kubeconfig and context, and no request timeout", () => {
+  const s = { kubectl: "/opt/kubectl" };
+  assert.deepEqual(terminalArgv(s, cluster(), ["logs", "p"]), ["/opt/kubectl", "--context", "ctx", "logs", "p"]);
+  const a = terminalArgv(s, cluster({ kubeconfig: "/k/cfg" }), followRest("ns1", "p", "api", 200));
+  assert.deepEqual(a, ["/opt/kubectl", "--kubeconfig", "/k/cfg", "--context", "ctx", "logs", "-f", "p", "-c", "api", "-n", "ns1", "--tail", "200"]);
+  assert.ok(!a.some((x) => x.startsWith("--request-timeout")));
+});
+
+test("the shell command picks bash when the container has it; plain sh on windows", () => {
+  assert.deepEqual(shellRest("ns1", "p", "api", "macos"), ["exec", "-it", "p", "-c", "api", "-n", "ns1", "--", "sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"]);
+  assert.deepEqual(shellRest("ns1", "p", "api", "windows"), ["exec", "-it", "p", "-c", "api", "-n", "ns1", "--", "sh"]);
+});
+
+test("classifies logs errors", () => {
+  const c = ctx({ container: "api", object: "p" });
+  assert.deepEqual(classifyError(fail('Error from server (BadRequest): container "api" in pod "p" is waiting to start: ContainerCreating'), c), { kind: "no-logs", text: "api hasn't started yet" });
+  assert.deepEqual(classifyError(fail('Error from server (BadRequest): previous terminated container "api" in pod "p" not found'), c), { kind: "no-previous", text: "No previous run of api" });
+  assert.deepEqual(classifyError(fail('Error from server (NotFound): pods "p" not found'), c), { kind: "not-found", text: "p is already gone" });
+  assert.deepEqual(classifyError(fail('Error from server (NotFound): deployments.apps "web" not found'), ctx({ object: "web" })), { kind: "not-found", text: "web is already gone" });
+  assert.equal(classifyError(fail('Error from server (NotFound): namespaces "ns1" not found'), c).kind, "no-namespace"); // still its own kind
+});
+
+test("runKubectl hands what the call is about to the error", async () => {
+  const io = { exec: async () => fail('Error from server (NotFound): pods "p" not found') };
+  const r = await runKubectl(io, { kubectl: "kubectl", timeoutSeconds: 15 }, cluster(), ["delete", "pod", "p"], { object: "p" });
+  assert.deepEqual(r, { ok: false, error: { kind: "not-found", text: "p is already gone" } });
 });

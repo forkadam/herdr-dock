@@ -7,22 +7,24 @@
 // right: the pod's JSON then its events, loaded on the click and on the panel's ⟳ (never on the tick).
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, ScrollHandle } from "gpui-base";
-import { appHome, checking, exec, home, nextCommand, pickFiles, readTextFile, setShared, theme, window, writeTextFile } from "herdr";
-import { pageShown } from "../_page.js";
+import { appHome, checking, exec, home, nextCommand, pickFiles, readTextFile, run, setShared, theme, window, writeTextFile } from "herdr";
+import { pageShown, showTerminal } from "../_page.js";
 import { slashPath } from "../../shared/path.js";
 import { openUrlCommand } from "../../shared/platform.js";
-import { K8S_DEFAULTS, checkK8sSettings, k8sPaths, newClusterId, refreshSecondsOf, timeoutSecondsOf } from "../../shared/k8s/settings.js";
+import { K8S_DEFAULTS, checkK8sSettings, k8sPaths, newClusterId, logLinesOf, refreshSecondsOf, timeoutSecondsOf } from "../../shared/k8s/settings.js";
 import { loadK8sSettings, saveK8sSettings } from "../../shared/k8s/store.js";
-import { classifyError, contextsArgs, deploymentsCall, eventsCall, namespacesCall, podCall, podsCall, runKubectl } from "../../shared/k8s/kubectl.js";
+import { classifyError, contextsArgs, deletePodCall, deploymentCall, deploymentsCall, eventsCall, followRest, logsCall, namespacesCall, podCall, podsBySelectorCall, podsCall, rolloutRestartCall, rsOwnerCall, runKubectl, shellRest, terminalArgv } from "../../shared/k8s/kubectl.js";
 import { parseDeployments, parseNamespaces } from "../../shared/k8s/deployments.js";
 import { parsePods, podBadge, sortPods } from "../../shared/k8s/pods.js";
 import { parseEvents } from "../../shared/k8s/events.js";
 import { podDetail } from "../../shared/k8s/detail.js";
+import { logText } from "../../shared/k8s/logs.js";
+import { deploymentDetail } from "../../shared/k8s/deployment-detail.js";
 import { dueAction } from "../../shared/k8s/poll.js";
 import { TABS, sidebar } from "./sidebar.js";
 import { settingsTab } from "./settings-tab.js";
 import { header, switchMenu } from "./header.js";
-import { deploymentsTable, eventsTable, podsTable, shownPods } from "./tables.js";
+import { deploymentsTable, eventsTable, podsTable, shownDeployments, shownPods } from "./tables.js";
 import { overviewTab } from "./overview.js";
 import { detailPanel } from "./detail.js";
 
@@ -38,7 +40,7 @@ const PARSE = { pods: parsePods, deployments: parseDeployments, events: parseEve
 const emptyRows = () => ({ pods: [], deployments: [], events: [] });
 const noneLoaded = () => ({ pods: false, deployments: false, events: false });
 const FIELDS = Object.keys(K8S_DEFAULTS).filter((k) => k !== "v"); // the draft's fields
-const NUMBER_FIELDS = ["refreshSeconds", "timeoutSeconds"]; // typed in a text box
+const NUMBER_FIELDS = ["refreshSeconds", "logLines", "timeoutSeconds"]; // typed in a text box
 const TEXT_FIELDS = [...NUMBER_FIELDS, "kubectl"]; // each has an input
 const msg = (e) => String(e?.message ?? e);
 const copy = (x) => JSON.parse(JSON.stringify(x)); // no structuredClone in Herdr
@@ -65,6 +67,21 @@ export default class K8s extends View {
     this.addSeq = 0; // the latest Add step; an older one that finishes later gives way
     this.saveMessage = null; // why Save did nothing (the Add box is open), shown under Save
     this.authPaused = false; // signed out: the automatic refresh and badge check wait for ⟳ or a switch
+    this.selectedKind = "pod"; // what `selected` names: "pod" (its panel is drawn on Pods) | "deployment" (on Deployments)
+    this.panelTab = "detail"; // the panel's tab: "detail" | "logs" (a pod's; another row opens on Detail)
+    // The Logs tab's text: null before it is first shown for the pod, else { container, previous, loading, lines, cut,
+    // note (why there is nothing to show), error }. Loaded when the tab is shown, on a container or Previous change and
+    // on the panel's ⟳; never on the refresh tick. It stays in this view: never in the shared state, a file or a toast.
+    this.logs = null;
+    this.panelMessage = null; // { ok, text }: how the panel's last action went (a tab that couldn't open, a restart)
+    // A write waiting for its yes, drawn in the panel (confirm.js): { action: "restart-pod" | "restart-deployment",
+    // name, namespace, clusterId, clusterName, target, owned, ownerKind }. The page's writes run only from
+    // runConfirm, once each: never from the tick, a command or a key. Another pod, namespace, cluster or tab, the
+    // panel's other tab and × all drop it.
+    this.confirm = null;
+    this.acting = false; // the confirmed write is running
+    this.logSeq = 0; // the latest logs load; an older one that answers later is dropped
+    this.mono = "monospace"; // the theme's code face, read in render
     this.mainW = null; // the main area's width, measured when drawn: the pod table keeps the columns that fit
     this.clusterId = null; // the cluster shown
     this.target = null; // its kubeconfig and context when it was shown (targetOf): the same id with others is another cluster
@@ -95,6 +112,8 @@ export default class K8s extends View {
     this.badgeClearedNoCluster = false; // the tick cleared the badge for having no cluster
     // Host calls: made here and in event handlers, never in render.
     this.podScroll = ScrollHandle.new(); // the pod table's position: `next` and `prev` bring the pod into view
+    this.depScroll = ScrollHandle.new(); // the deployment table's, as podScroll
+    this.logScroll = ScrollHandle.new(); // the Logs tab's position: a load brings the newest line into view
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
       this.inputs[key] = InputState.new({ placeholder: String(K8S_DEFAULTS[key]) });
@@ -132,21 +151,37 @@ export default class K8s extends View {
   }
 
   // Commands (`herdr-app do dock-k8s.<name>`; keys.json can bind them): tab-<overview|pods|deployments|events|settings>,
-  // next / prev (on Pods: the next or previous pod in the table, its panel open), close (the panel), refresh.
+  // next / prev (on Pods or Deployments: the next or previous row of the table, its panel open), close (the panel),
+  // refresh; with a pod's panel open: detail / logs (its tabs), logs-container (the next container's logs),
+  // logs-previous (toggles the previous run); restart (opens the panel's Restart confirm: the pod's, or the
+  // deployment's on its panel; nothing here answers it yes), cancel (closes it).
   command(c, cx) {
     if (c.startsWith("tab-")) {
       const id = c.slice(4);
       if (id === "settings" || TABS.some((x) => x.id === id)) this.showTab(id, cx);
     } else if (c === "next" || c === "prev") {
-      if (this.tab !== "pods") return;
-      const order = shownPods(this).map((x) => x.name);
+      if (this.tab !== "pods" && this.tab !== "deployments") return;
+      const dep = this.tab === "deployments";
+      const order = (dep ? shownDeployments(this) : shownPods(this)).map((x) => x.name);
       if (order.length === 0) return;
-      const i = order.indexOf(this.selected);
+      const i = this.selectedKind === (dep ? "deployment" : "pod") ? order.indexOf(this.selected) : -1;
       const j = i < 0 ? (c === "next" ? 0 : order.length - 1) : Math.min(order.length - 1, Math.max(0, i + (c === "next" ? 1 : -1)));
-      if (order[j] === this.selected) return;
-      this.podScroll.scroll_to_item(j); // the rows are the scroll area's children, in this order
-      this.run(cx, (cx) => this.openPod(order[j], cx));
-    } else if (c === "close") this.closeDetail(cx);
+      if (i >= 0 && j === i) return;
+      (dep ? this.depScroll : this.podScroll).scroll_to_item(j); // the rows are the scroll area's children, in this order
+      this.run(cx, (cx) => (dep ? this.openDeployment(order[j], cx) : this.openPod(order[j], cx)));
+    } else if (c === "detail" || c === "logs") this.showPanelTab(c, cx);
+    else if (c === "logs-container") {
+      const names = (this.detail?.model?.containers ?? []).map((x) => x.name);
+      if (this.panelTab !== "logs" || !this.logs || names.length === 0) return;
+      this.setLogContainer(names[(names.indexOf(this.logs.container) + 1) % names.length], cx);
+    } else if (c === "logs-previous") {
+      if (this.panelTab === "logs" && this.logs) this.toggleLogPrevious(cx);
+    } else if (c === "restart") {
+      if (this.selectedKind === "deployment") this.askRestartDeployment(cx);
+      else this.askRestartPod(cx);
+    }
+    else if (c === "cancel") this.cancelConfirm(cx);
+    else if (c === "close") this.closeDetail(cx);
     else if (c === "refresh") this.refreshNow(cx);
   }
 
@@ -178,6 +213,7 @@ export default class K8s extends View {
     this.tab = id;
     this.podFilter = null;
     this.menu = null;
+    this.confirm = null;
     if (changed) this.refreshNow(cx);
     cx.notify();
   }
@@ -638,13 +674,213 @@ export default class K8s extends View {
   // A pod row clicked: the panel opens on it and loads it (a newer click takes over from a load still running).
   async openPod(name, cx) {
     if (!this.cluster() || !name) return;
+    if (name !== this.selected || this.selectedKind !== "pod") this.dropPanelState(); // another pod opens on Detail
     this.selected = name;
+    this.selectedKind = "pod";
     await this.loadDetail(cx);
   }
 
-  // The panel's ⟳.
+  // A deployment row clicked: its panel, beside the Deployments table.
+  async openDeployment(name, cx) {
+    if (!this.cluster() || !name) return;
+    if (name !== this.selected || this.selectedKind !== "deployment") this.dropPanelState();
+    this.selected = name;
+    this.selectedKind = "deployment";
+    await this.loadDetail(cx);
+  }
+
+  // A pod in the deployment's panel: the Pods tab, with that pod's panel.
+  openPodFromDeployment(name, cx) {
+    this.showTab("pods", cx);
+    this.run(cx, (cx) => this.openPod(name, cx));
+  }
+
+  // What belongs to the object the panel showed: its logs, its confirm and how its last action went.
+  dropPanelState() {
+    this.dropLogs();
+    this.panelMessage = null;
+    this.confirm = null;
+  }
+
+  // The panel's ⟳: the tab shown loads again.
   async reloadDetail(cx) {
-    if (this.selected) await this.loadDetail(cx);
+    if (!this.selected) return;
+    if (this.panelTab === "logs") await this.loadLogs(cx);
+    else await this.loadDetail(cx);
+  }
+
+  // ---- the panel's Logs tab ----
+
+  // The panel goes back to Detail with no log text; a logs load still running is dropped.
+  dropLogs() {
+    this.panelTab = "detail";
+    this.logs = null;
+    this.logSeq++;
+  }
+
+  // The panel's Detail or Logs tab. Logs loads the first time it is shown for the pod (the text is kept after that).
+  showPanelTab(tab, cx) {
+    if (!this.selected || (tab === "logs" && this.selectedKind !== "pod")) return; // a deployment has no Logs tab
+    if (tab !== this.panelTab) this.confirm = null;
+    this.panelTab = tab;
+    if (tab === "logs" && this.logs === null) this.run(cx, (cx) => this.loadLogs(cx));
+    cx.notify();
+  }
+
+  // Another container's logs: the text shown goes at once (it was the other container's).
+  setLogContainer(name, cx) {
+    if (!this.logs || this.logs.container === name) return;
+    this.logs = { ...this.logs, container: name, lines: [], cut: false, note: null, error: null };
+    this.logSeq++; // a reply still coming is the other container's
+    this.run(cx, (cx) => this.loadLogs(cx));
+    cx.notify();
+  }
+
+  // The container's previous run (kubectl logs --previous), or back to the current one.
+  toggleLogPrevious(cx) {
+    if (!this.logs) return;
+    this.logs = { ...this.logs, previous: !this.logs.previous, lines: [], cut: false, note: null, error: null };
+    this.logSeq++; // a reply still coming is the other run's
+    this.run(cx, (cx) => this.loadLogs(cx));
+    cx.notify();
+  }
+
+  // ---- writes, each behind a confirm in the panel ----
+
+  // What a confirm names: the object, and the namespace and cluster shown now.
+  confirmFor(action, name, more = {}) {
+    const c = this.cluster();
+    return { action, name, namespace: this.namespace, clusterId: c.id, clusterName: c.name, target: targetOf(c), ...more };
+  }
+
+  // "Restart pod" (the pod is deleted and its controller starts another), or "Delete pod" for one with no controller.
+  askRestartPod(cx) {
+    const m = this.detail?.model;
+    if (!this.cluster() || !this.selected || this.selectedKind !== "pod" || this.acting || m?.name !== this.selected) return;
+    this.panelMessage = null;
+    this.confirm = this.confirmFor("restart-pod", this.selected, { owned: m.owner !== null, ownerKind: m.owner?.kind ?? "" });
+    cx.notify();
+  }
+
+  // "Restart deployment", on the deployment's own panel or on a pod whose ReplicaSet belongs to one: kubectl rollout
+  // restart.
+  askRestartDeployment(cx) {
+    const name = this.selectedKind === "deployment" ? (this.detail?.model?.name === this.selected ? this.selected : null) : this.detail?.deployment;
+    if (!this.cluster() || !this.selected || this.acting || !name) return;
+    this.panelMessage = null;
+    this.confirm = this.confirmFor("restart-deployment", name);
+    cx.notify();
+  }
+
+  cancelConfirm(cx) {
+    if (this.acting) return; // the call is out; its answer closes the confirm
+    this.confirm = null;
+    cx.notify();
+  }
+
+  // Whether the confirm still names what is shown: the same cluster (and kubeconfig and context), namespace and object.
+  confirmHolds(k) {
+    const c = this.cluster();
+    if (!c || c.id !== k.clusterId || targetOf(c) !== k.target || this.namespace !== k.namespace) return false;
+    if (k.action === "restart-pod") return this.selectedKind === "pod" && this.selected === k.name;
+    return this.selectedKind === "deployment" ? this.selected === k.name : this.detail?.deployment === k.name;
+  }
+
+  // The confirm's own button: one kubectl call, never repeated. A press while it runs, or with nothing to confirm,
+  // does nothing; a confirm that no longer names what is shown is dropped unrun. Then the panel says how it went
+  // and the rows are asked again, once.
+  async runConfirm(cx) {
+    const k = this.confirm;
+    if (!k || this.acting) return;
+    if (!this.confirmHolds(k)) { this.confirm = null; cx.notify(); return; }
+    const c = this.cluster();
+    this.acting = true;
+    this.panelMessage = null;
+    cx.notify();
+    let result;
+    try {
+      const pod = k.action === "restart-pod";
+      const call = pod ? deletePodCall(k.namespace, k.name) : rolloutRestartCall(k.namespace, k.name);
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: k.namespace }, call, { object: k.name });
+      const done = !pod ? `Restart asked: ${k.name} is rolling out` : k.owned ? `Restart asked: a replacement for ${k.name} is starting` : `Pod ${k.name} deleted`;
+      result = r.ok ? { ok: true, text: done } : { ok: false, text: r.error.text };
+    } catch (err) {
+      result = { ok: false, text: msg(err) };
+    }
+    this.acting = false;
+    if (this.confirm === k) this.confirm = null;
+    this.panelMessage = result; // it names the object, so it reads right on whatever panel is open now
+    this.refreshNow(cx);
+    cx.notify();
+  }
+
+  // ---- terminals: kubectl in a Herdr terminal tab (the page's exec can't stream or take input) ----
+
+  // A new tab in the focused space running kubectl for the cluster and namespace shown, then the terminal is shown.
+  // A refusal is said in the panel.
+  openTab(name, rest, cx) {
+    const c = this.cluster();
+    if (!c) return;
+    this.panelMessage = null;
+    try {
+      run("tab.new", { name, argv: terminalArgv(this.settings, c, rest) });
+      showTerminal();
+    } catch (e) {
+      this.panelMessage = { ok: false, text: `Couldn't open the tab: ${msg(e)}` };
+    }
+    cx.notify();
+  }
+
+  // "Follow in terminal": `kubectl logs -f` of the Logs tab's container, starting from the last lines.
+  followLogs(cx) {
+    if (!this.selected || !this.logs) return;
+    this.openTab(`logs ${this.selected}`, followRest(this.namespace, this.selected, this.logs.container, logLinesOf(this.settings)), cx);
+  }
+
+  // "Shell": a shell in the container (bash when it has one).
+  openShell(container, cx) {
+    if (!this.selected) return;
+    this.openTab(`sh ${this.selected}`, shellRest(this.namespace, this.selected, container, this.io().platform), cx);
+  }
+
+  // The last `logLines` lines of the chosen container (at first: the first one not ready, else the first main one).
+  // Before the pod's containers are known there is nothing to ask; loadDetail calls this once they are. The reply
+  // is used only while the same pod, cluster and namespace are shown and no newer load has started. A container with
+  // nothing to give (not started, no previous run) is a plain note, not an error.
+  async loadLogs(cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    if (!c || !name) return;
+    const containers = this.detail?.model?.name === name ? this.detail.model.containers : [];
+    const container = this.logs?.container ?? (containers.find((x) => !x.ready) ?? containers.find((x) => x.kind === "main") ?? containers[0])?.name;
+    if (!container) return;
+    const previous = this.logs?.previous ?? false;
+    const ns = this.namespace;
+    const place = this.placeKey();
+    const seq = ++this.logSeq;
+    const lines = logLinesOf(this.settings);
+    this.logs = { container, previous, loading: true, lines: this.logs?.lines ?? [], cut: this.logs?.cut ?? false, note: null, error: null };
+    cx.notify();
+    const current = () => seq === this.logSeq && this.selected === name && this.placeKey() === place;
+    try {
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, logsCall(ns, name, container, lines, previous), { container, object: name });
+      if (!current()) return;
+      if (r.ok) {
+        const text = logText(r.stdout, lines);
+        this.logs.lines = text.lines;
+        this.logs.cut = text.cut;
+        if (text.lines.length > 0) this.logScroll.scroll_to_item(text.lines.length - 1); // the rows are the scroll area's children
+      } else if (r.error.kind === "no-logs" || r.error.kind === "no-previous") {
+        this.logs.lines = [];
+        this.logs.cut = false;
+        this.logs.note = r.error.text;
+      } else this.logs.error = r.error.text;
+    } catch (err) {
+      if (current()) this.logs.error = msg(err);
+    } finally {
+      if (current()) this.logs.loading = false;
+      cx.notify();
+    }
   }
 
   // The panel's ×.
@@ -657,7 +893,9 @@ export default class K8s extends View {
   dropDetail() {
     this.selected = null;
     this.detail = null;
+    this.selectedKind = "pod";
     this.detailSeq++;
+    this.dropPanelState();
   }
 
   // The selected pod's JSON, then its events, one call after the other. Each reply is used only while the same pod is
@@ -665,27 +903,79 @@ export default class K8s extends View {
   // parse shows in the panel; the table, its rows and its error are not touched. ⟳ keeps the pod shown until the
   // new one comes.
   async loadDetail(cx) {
+    if (this.selectedKind === "deployment") return this.loadDeployment(cx);
     const c = this.cluster();
     const name = this.selected;
     if (!c || !name) return;
     const ns = this.namespace;
     const place = this.placeKey();
     const seq = ++this.detailSeq;
-    const kept = this.detail?.model?.name === name ? this.detail : null;
-    this.detail = { loading: true, model: kept?.model ?? null, events: kept?.events ?? null, error: null };
+    const kept = this.detail?.kind !== "deployment" && this.detail?.model?.name === name ? this.detail : null;
+    // deployment: the Deployment behind the pod's ReplicaSet (null: none, or not known); rs: the ReplicaSet whose
+    // owner was asked (once per pod: ⟳ doesn't ask again unless that lookup failed).
+    this.detail = { loading: true, model: kept?.model ?? null, events: kept?.events ?? null, error: null, deployment: kept?.deployment ?? null, rs: kept?.rs ?? null };
     cx.notify();
-    const current = () => seq === this.detailSeq && this.selected === name && this.placeKey() === place;
+    const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === "pod" && this.placeKey() === place;
     const at = { ...c, namespace: ns };
     try {
-      const r = await runKubectl(this.io(), this.settings, at, podCall(ns, name));
+      const r = await runKubectl(this.io(), this.settings, at, podCall(ns, name), { object: name });
       if (!current()) return;
       if (!r.ok) { this.detail.error = r.error.text; return; }
       this.detail.model = podDetail(r.stdout);
       cx.notify();
+      if (this.panelTab === "logs" && this.logs === null) this.run(cx, (cx) => this.loadLogs(cx)); // Logs was shown before the containers were known
       const e = await runKubectl(this.io(), this.settings, at, eventsCall(ns, name));
       if (!current()) return;
-      if (!e.ok) { this.detail.error = e.error.text; return; }
-      this.detail.events = parseEvents(e.stdout);
+      if (!e.ok) this.detail.error = e.error.text;
+      else this.detail.events = parseEvents(e.stdout);
+      // Whose ReplicaSet it is, for "Restart deployment". A lookup that fails just leaves the button out.
+      const owner = this.detail.model.owner;
+      if (owner?.kind !== "ReplicaSet") this.detail.deployment = null;
+      else if (this.detail.rs !== owner.name) {
+        const o = await runKubectl(this.io(), this.settings, at, rsOwnerCall(ns, owner.name));
+        if (!current()) return;
+        const found = o.ok ? /^Deployment\/(.+)$/.exec(o.stdout.trim()) : null;
+        this.detail.deployment = found ? found[1] : null;
+        if (o.ok) this.detail.rs = owner.name;
+      }
+    } catch (err) {
+      if (current()) this.detail.error = msg(err);
+    } finally {
+      if (current()) this.detail.loading = false;
+      cx.notify();
+    }
+  }
+
+  // The selected deployment's JSON, then its pods (by its selector) and its events, one call after the other, under
+  // loadDetail's rules: a reply is used only while the same deployment is selected in the same cluster and namespace.
+  async loadDeployment(cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    if (!c || !name) return;
+    const ns = this.namespace;
+    const place = this.placeKey();
+    const seq = ++this.detailSeq;
+    const kept = this.detail?.kind === "deployment" && this.detail.model?.name === name ? this.detail : null;
+    this.detail = { kind: "deployment", loading: true, model: kept?.model ?? null, pods: kept?.pods ?? null, events: kept?.events ?? null, error: null };
+    cx.notify();
+    const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === "deployment" && this.placeKey() === place;
+    const at = { ...c, namespace: ns };
+    try {
+      const r = await runKubectl(this.io(), this.settings, at, deploymentCall(ns, name), { object: name });
+      if (!current()) return;
+      if (!r.ok) { this.detail.error = r.error.text; return; }
+      this.detail.model = deploymentDetail(r.stdout);
+      cx.notify();
+      if (this.detail.model.selector) {
+        const p = await runKubectl(this.io(), this.settings, at, podsBySelectorCall(ns, this.detail.model.selector));
+        if (!current()) return;
+        if (!p.ok) this.detail.error = p.error.text;
+        else this.detail.pods = sortPods(parsePods(p.stdout), new Map());
+      } else this.detail.pods = [];
+      const e = await runKubectl(this.io(), this.settings, at, eventsCall(ns, name, "Deployment"));
+      if (!current()) return;
+      if (!e.ok) this.detail.error = e.error.text;
+      else this.detail.events = parseEvents(e.stdout);
     } catch (err) {
       if (current()) this.detail.error = msg(err);
     } finally {
@@ -790,9 +1080,12 @@ export default class K8s extends View {
       const before = new Map(this.rows.pods.map((p) => [p.name, p.restarts]));
       this.prevRestarts = before;
       this.rows.pods = sortPods(list, before);
-      if (this.selected && this.detail) this.detail.gone = !list.some((p) => p.name === this.selected); // the panel says so
+      if (this.selected && this.detail && this.selectedKind === "pod") this.detail.gone = !list.some((p) => p.name === this.selected); // the panel says so
       setShared(BADGE_KEY, podBadge(list));
-    } else this.rows[kind] = list;
+    } else {
+      this.rows[kind] = list;
+      if (kind === "deployments" && this.selected && this.detail && this.selectedKind === "deployment") this.detail.gone = !list.some((d) => d.name === this.selected);
+    }
     this.loaded[kind] = true;
   }
 
@@ -847,7 +1140,8 @@ export default class K8s extends View {
   main(t) {
     if (this.tab === "settings") return settingsTab(this, t);
     if (!this.cluster()) return this.noClusters(t);
-    const panel = this.tab === "pods" && this.selected !== null; // the table narrows beside it
+    // The panel of the row selected, on its own tab (the table narrows beside it).
+    const panel = this.selected !== null && this.tab === (this.selectedKind === "deployment" ? "deployments" : "pods");
     return v_flex().id("k8s-main").flex_1().min_w(0).min_h(0)
       .on_size_change((size, cx) => { if (Math.abs((size?.width ?? 0) - (this.mainW ?? 0)) > 2) { this.mainW = size.width; cx.notify(); } })
       .child(header(this, t))
@@ -859,8 +1153,9 @@ export default class K8s extends View {
         .child(detailPanel(this, t))));
   }
 
-  render() {
+  render(cx) {
     const t = theme();
+    try { this.mono = cx?.theme?.()?.typography?.mono || "monospace"; } catch { this.mono = "monospace"; }
     return div().id("dock-k8s").relative().flex().flex_row().size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .child(sidebar(this, t))
       .child(this.main(t))

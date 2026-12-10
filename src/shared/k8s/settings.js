@@ -48,6 +48,8 @@ export function checkK8sSettings(settings) {
   if (!Number.isFinite(refresh) || refresh < 3) return "Refresh must be at least 3 seconds";
   const timeout = settings.timeoutSeconds;
   if (!Number.isFinite(timeout) || timeout < 1 || timeout > 120) return "Timeout must be between 1 and 120 seconds";
+  const lines = settings.logLines;
+  if (!Number.isFinite(lines) || lines < 10 || lines > 5000) return "Log lines must be 10 to 5000";
   const seen = new Set();
   const clusters = Array.isArray(settings.clusters) ? settings.clusters : [];
   for (let i = 0; i < clusters.length; i++) {
@@ -63,9 +65,10 @@ export function checkK8sSettings(settings) {
 }
 
 // A hand-edited k8s.json isn't checked on load, so its numbers are kept in Save's bounds (checkK8sSettings) where
-// they are used: refresh at least 3 s, timeout 1 to 120 s; a missing one is the default.
+// they are used: refresh at least 3 s, timeout 1 to 120 s, log lines 10 to 5000; a missing one is the default.
 const numberOr = (v, d) => (typeof v === "number" && Number.isFinite(v) ? v : d);
 export const refreshSecondsOf = (s) => Math.max(3, numberOr(s?.refreshSeconds, K8S_DEFAULTS.refreshSeconds));
+export const logLinesOf = (s) => Math.min(5000, Math.max(10, Math.floor(numberOr(s?.logLines, K8S_DEFAULTS.logLines))));
 export const timeoutSecondsOf = (s) => Math.min(120, Math.max(1, numberOr(s?.timeoutSeconds, K8S_DEFAULTS.timeoutSeconds)));
 
 // -> "c<n>", n one more than the highest "c<n>" there (c1 when none): an id is never reused while a higher one is
