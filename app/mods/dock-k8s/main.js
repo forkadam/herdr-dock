@@ -1,7 +1,7 @@
 // src/mods/dock-k8s/main.js
-import { View, div as div7 } from "gpui-kit";
-import { h_flex as h_flex6, v_flex as v_flex7, InputState, ScrollHandle } from "gpui-base";
-import { appHome, checking, exec, home, nextCommand, pickFiles, readTextFile, setShared as setShared2, theme, window, writeTextFile } from "herdr";
+import { View, div as div9 } from "gpui-kit";
+import { h_flex as h_flex8, v_flex as v_flex9, InputState, ScrollHandle } from "gpui-base";
+import { appHome, checking, exec, home, nextCommand, pickFiles, readTextFile, run, setShared as setShared2, theme, window, writeTextFile } from "herdr";
 
 // src/mods/_page.js
 import { setShared, shared } from "herdr";
@@ -10,6 +10,9 @@ import { setShared, shared } from "herdr";
 var PAGE_KEY = "dock.page.active";
 
 // src/mods/_page.js
+function showTerminal() {
+  if ((shared(PAGE_KEY) ?? null) !== null) setShared(PAGE_KEY, null);
+}
 var pageShown = (myMod) => shared(PAGE_KEY) === myMod;
 
 // src/shared/path.js
@@ -70,6 +73,8 @@ function checkK8sSettings(settings) {
   if (!Number.isFinite(refresh) || refresh < 3) return "Refresh must be at least 3 seconds";
   const timeout = settings.timeoutSeconds;
   if (!Number.isFinite(timeout) || timeout < 1 || timeout > 120) return "Timeout must be between 1 and 120 seconds";
+  const lines = settings.logLines;
+  if (!Number.isFinite(lines) || lines < 10 || lines > 5e3) return "Log lines must be 10 to 5000";
   const seen = /* @__PURE__ */ new Set();
   const clusters = Array.isArray(settings.clusters) ? settings.clusters : [];
   for (let i = 0; i < clusters.length; i++) {
@@ -85,6 +90,7 @@ function checkK8sSettings(settings) {
 }
 var numberOr = (v, d) => typeof v === "number" && Number.isFinite(v) ? v : d;
 var refreshSecondsOf = (s) => Math.max(3, numberOr(s?.refreshSeconds, K8S_DEFAULTS.refreshSeconds));
+var logLinesOf = (s) => Math.min(5e3, Math.max(10, Math.floor(numberOr(s?.logLines, K8S_DEFAULTS.logLines))));
 var timeoutSecondsOf = (s) => Math.min(120, Math.max(1, numberOr(s?.timeoutSeconds, K8S_DEFAULTS.timeoutSeconds)));
 function newClusterId(clusters) {
   let max = 0;
@@ -203,16 +209,59 @@ var contextsArgs = (kubeconfig) => ["config", "get-contexts", "-o", "name", ...k
 var podsCall = (ns) => ["get", "pods", "-n", ns, "-o", "jsonpath=" + PODS_TEMPLATE];
 var deploymentsCall = (ns) => ["get", "deployments", "-n", ns, "-o", "jsonpath=" + DEPLOYMENTS_TEMPLATE];
 var namespacesCall = () => ["get", "namespaces", "-o", "jsonpath=" + NAMESPACES_TEMPLATE];
-var eventsCall = (ns, podName) => [
+var eventsCall = (ns, name, kind = "Pod") => [
   "get",
   "events",
   "-n",
   ns,
-  ...podName ? ["--field-selector", `involvedObject.kind=Pod,involvedObject.name=${podName}`] : [],
+  ...name ? ["--field-selector", `involvedObject.kind=${kind},involvedObject.name=${name}`] : [],
   "-o",
   "json"
 ];
 var podCall = (ns, name) => ["get", "pod", name, "-n", ns, "-o", "json"];
+var logsCall = (ns, pod, container2, lines, previous) => [
+  "logs",
+  pod,
+  "-c",
+  container2,
+  "-n",
+  ns,
+  "--tail",
+  String(lines),
+  ...previous ? ["--previous"] : []
+];
+var deletePodCall = (ns, name) => ["delete", "pod", name, "-n", ns, "--wait=false"];
+var rsOwnerCall = (ns, rs) => [
+  "get",
+  "rs",
+  rs,
+  "-n",
+  ns,
+  "-o",
+  "jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}"
+];
+var rolloutRestartCall = (ns, deployment) => ["rollout", "restart", "deployment/" + deployment, "-n", ns];
+var deploymentCall = (ns, name) => ["get", "deployment", name, "-n", ns, "-o", "json"];
+var podsBySelectorCall = (ns, selector) => ["get", "pods", "-n", ns, "-l", selector, "-o", "jsonpath=" + PODS_TEMPLATE];
+var terminalArgv = (settings, cluster, rest) => [
+  settings.kubectl,
+  ...cluster.kubeconfig ? ["--kubeconfig", cluster.kubeconfig] : [],
+  "--context",
+  cluster.context,
+  ...rest
+];
+var followRest = (ns, pod, container2, lines) => ["logs", "-f", pod, "-c", container2, "-n", ns, "--tail", String(lines)];
+var shellRest = (ns, pod, container2, platform) => [
+  "exec",
+  "-it",
+  pod,
+  "-c",
+  container2,
+  "-n",
+  ns,
+  "--",
+  ...platform === "windows" ? ["sh"] : ["sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"]
+];
 function classifyError(failure, c) {
   const timeout = { kind: "timeout", text: `cluster didn't answer in ${c.timeoutS} s` };
   if (failure instanceof Error) {
@@ -231,16 +280,20 @@ function classifyError(failure, c) {
     return { kind: "no-namespace", text: `${c.namespace} doesn't exist on this cluster; pick another` };
   }
   if (/deadline exceeded|Client\.Timeout|i\/o timeout/.test(stderr)) return timeout;
+  if (/previous terminated container .* not found/.test(stderr)) return { kind: "no-previous", text: `No previous run of ${c.container ?? "this container"}` };
+  if (/is waiting to start|ContainerCreating|PodInitializing/.test(stderr)) return { kind: "no-logs", text: `${c.container ?? "The container"} hasn't started yet` };
+  if (/\(NotFound\)/.test(stderr)) return { kind: "not-found", text: `${c.object ?? "It"} is already gone` };
   return { kind: "other", text: first || `kubectl exit ${failure?.code}` };
 }
-async function runKubectl(io, settings, cluster, rest) {
+async function runKubectl(io, settings, cluster, rest, about = {}) {
   const timeoutS = timeoutSecondsOf(settings);
   const c = {
     kubectl: settings.kubectl,
     context: cluster.context,
     namespace: cluster.namespace,
     kubeconfig: cluster.kubeconfig,
-    timeoutS
+    timeoutS,
+    ...about
   };
   let r;
   try {
@@ -317,7 +370,7 @@ function parsePods(stdout) {
     };
     const st = podState(pod);
     pod.status = st.status;
-    pod.restarts = [...containers, ...init.filter((c) => c.restartable || st.initializing)].reduce((n2, c) => n2 + c.restarts, 0);
+    pod.restarts = [...containers, ...init.filter((c) => c.restartable || st.initializing)].reduce((n3, c) => n3 + c.restarts, 0);
     pods.push(pod);
   }
   return pods;
@@ -454,6 +507,68 @@ function podDetail(jsonText) {
   };
 }
 
+// src/shared/k8s/logs.js
+var LOG_MAX_BYTES = 262144;
+var LOG_MAX_LINE = 2e3;
+function logText(stdout, lines) {
+  const all = String(stdout ?? "").replace(/\r/g, "").split("\n");
+  if (all.at(-1) === "") all.pop();
+  let cut = all.length >= lines;
+  const kept = [];
+  let size = 0;
+  for (let i = all.length - 1; i >= 0 && kept.length < lines; i--) {
+    let line2 = all[i];
+    if (line2.length > LOG_MAX_LINE) {
+      line2 = line2.slice(0, LOG_MAX_LINE) + "\u2026";
+      cut = true;
+    }
+    if (size + line2.length + 1 > LOG_MAX_BYTES) {
+      cut = true;
+      break;
+    }
+    size += line2.length + 1;
+    kept.push(line2);
+  }
+  return { lines: kept.reverse(), cut };
+}
+
+// src/shared/k8s/deployment-detail.js
+function selectorText(sel) {
+  const s = sel || {};
+  const parts = Object.entries(s.matchLabels || {}).map(([k, v]) => `${k}=${v}`);
+  for (const e of s.matchExpressions || []) {
+    const values = (e.values || []).join(",");
+    if (e.operator === "In") parts.push(`${e.key} in (${values})`);
+    else if (e.operator === "NotIn") parts.push(`${e.key} notin (${values})`);
+    else if (e.operator === "Exists") parts.push(e.key);
+    else if (e.operator === "DoesNotExist") parts.push(`!${e.key}`);
+  }
+  return parts.join(",");
+}
+var n2 = (v) => typeof v === "number" ? v : 0;
+function deploymentDetail(jsonText) {
+  let d;
+  try {
+    d = JSON.parse(jsonText);
+  } catch {
+    throw new Error("deployment: not JSON");
+  }
+  d = d || {};
+  const meta = d.metadata || {};
+  const spec = d.spec || {};
+  const status = d.status || {};
+  return {
+    name: meta.name || "",
+    namespace: meta.namespace || "",
+    replicas: { desired: n2(spec.replicas), ready: n2(status.readyReplicas), updated: n2(status.updatedReplicas), available: n2(status.availableReplicas) },
+    strategy: spec.strategy && spec.strategy.type || "",
+    selector: selectorText(spec.selector),
+    images: (((spec.template || {}).spec || {}).containers || []).map((c) => c.image || ""),
+    conditions: (status.conditions || []).map((c) => ({ type: c.type, status: c.status, reason: c.reason || "", message: c.message || "" })),
+    created: meta.creationTimestamp || ""
+  };
+}
+
 // src/shared/k8s/poll.js
 var HIDDEN_MS = 6e4;
 function dueAction({ shown, wasShown, now, lastFullAt, lastBadgeAt, refreshMs, checkHidden, busy }) {
@@ -562,9 +677,8 @@ var POD_SMALL_COLS = [
   { title: "NAME", flex: true, min: 120, get: (p) => p.name },
   { title: "STATUS", w: 110, get: (p) => p.status }
 ];
-var PANEL_W = 400;
 var POD_DROP = ["NODE", "OWNER", "AGE", "RESTARTS", "READY"];
-var colsWidth = (cols) => 24 + 10 * (cols.length - 1) + cols.reduce((n2, c) => n2 + (c.flex ? c.min : c.w), 0);
+var colsWidth = (cols) => 24 + 10 * (cols.length - 1) + cols.reduce((n3, c) => n3 + (c.flex ? c.min : c.w), 0);
 function fitCols(all, drop, width, small = null) {
   if (width === null) return all;
   let cols = all;
@@ -574,6 +688,7 @@ function fitCols(all, drop, width, small = null) {
   }
   return colsWidth(cols) <= width ? cols : small ?? cols;
 }
+var panelWidth = (mainW) => mainW !== null && mainW - 560 >= colsWidth(POD_COLS) ? 560 : 400;
 var podCols = (width) => fitCols(POD_COLS, POD_DROP, width, POD_SMALL_COLS);
 function filterBar(page, t) {
   if (!page.podFilter) return null;
@@ -581,8 +696,8 @@ function filterBar(page, t) {
 }
 function podsTable(page, t) {
   const now = page.now();
-  const open = page.selected != null;
-  const cols = podCols(page.mainW === null ? open ? 0 : null : page.mainW - (open ? PANEL_W : 0));
+  const open = page.selected != null && page.selectedKind !== "deployment";
+  const cols = podCols(page.mainW === null ? open ? 0 : null : page.mainW - (open ? panelWidth(page.mainW) : 0));
   const rows = shownPods(page).map((p) => {
     const color = isBad(p.status) ? bad(t) : isProblem(p, page.prevRestarts.get(p.name)) ? WARN : null;
     return row(
@@ -591,28 +706,33 @@ function podsTable(page, t) {
       cols,
       cols.map((c) => c.get(p, now)),
       color,
-      { selected: p.name === page.selected, onClick: (cx) => page.run(cx, (cx2) => page.openPod(p.name, cx2)) }
+      { selected: open && p.name === page.selected, onClick: (cx) => page.run(cx, (cx2) => page.openPod(p.name, cx2)) }
     );
   });
   return list(page, t, "pods", cols, rows, page.loaded.pods, page.rows.pods.length, filterBar(page, t), page.podScroll ?? null);
 }
 var DEPLOY_COLS = [
-  { title: "NAME", flex: true },
-  { title: "READY", w: 64, right: true },
-  { title: "UP-TO-DATE", w: 80, right: true },
-  { title: "AVAILABLE", w: 76, right: true },
-  { title: "AGE", w: 56, right: true }
+  { title: "NAME", flex: true, min: 200, get: (d) => d.name },
+  { title: "READY", w: 64, right: true, get: (d) => `${d.ready}/${d.desired}` },
+  { title: "UP-TO-DATE", w: 80, right: true, get: (d) => String(d.updated) },
+  { title: "AVAILABLE", w: 76, right: true, get: (d) => String(d.available) },
+  { title: "AGE", w: 56, right: true, get: (d, now) => age(d.created, now) }
 ];
+var DEPLOY_SMALL_COLS = [{ title: "NAME", flex: true, min: 120, get: (d) => d.name }, DEPLOY_COLS[1]];
+var DEPLOY_DROP = ["AGE", "AVAILABLE", "UP-TO-DATE"];
 function deploymentsTable(page, t) {
   const now = page.now();
+  const open = page.selected != null && page.selectedKind === "deployment";
+  const cols = fitCols(DEPLOY_COLS, DEPLOY_DROP, page.mainW === null ? open ? 0 : null : page.mainW - (open ? panelWidth(page.mainW) : 0), DEPLOY_SMALL_COLS);
   const rows = shownDeployments(page).map((d) => row(
     t,
     `k8s-deploy-${d.name}`,
-    DEPLOY_COLS,
-    [d.name, `${d.ready}/${d.desired}`, String(d.updated), String(d.available), age(d.created, now)],
-    deploymentProblem(d) ? WARN : null
+    cols,
+    cols.map((c) => c.get(d, now)),
+    deploymentProblem(d) ? WARN : null,
+    { selected: open && d.name === page.selected, onClick: (cx) => page.run(cx, (cx2) => page.openDeployment(d.name, cx2)) }
   ));
-  return list(page, t, "deployments", DEPLOY_COLS, rows, page.loaded.deployments, page.rows.deployments.length);
+  return list(page, t, "deployments", cols, rows, page.loaded.deployments, page.rows.deployments.length, null, page.depScroll ?? null);
 }
 var EVENT_COLS = [
   { title: "TYPE", w: 64, get: (e) => e.type },
@@ -699,7 +819,7 @@ function toggle(page, t) {
 }
 function settingsTab(page, t) {
   const first = (page.settings?.clusters ?? []).length === 0;
-  return v_flex3().flex_1().min_w(0).min_h(0).when(page.conflict, (el) => el.child(conflictBar(page, t))).child(scrollContent("k8s-settings", v_flex3().py(24).px(24).child(v_flex3().w_full().max_w(640).gap(18).child(div3().text_size(18).font_semibold().child(first ? "Set up Kubernetes" : "Settings")).when(Boolean(page.problem), (el) => el.child(div3().text_size(11.5).text_color(WARN).child(page.problem))).child(clustersSection(page, t)).child(labelled(t, "Refresh every (s)", "While the page is shown; at least 3.", input(t, page.inputs.refreshSeconds))).child(labelled(t, "Check while hidden", "Keeps the Pages bar badge current.", toggle(page, t))).child(labelled(t, "kubectl timeout (s)", "Per call.", input(t, page.inputs.timeoutSeconds))).child(labelled(t, "kubectl path", "kubectl from PATH, or a full path.", input(t, page.inputs.kubectl))).child(h_flex2().gap(8).items_center().child(page.button(t, "k8s-save", page.saving ? "Saving\u2026" : "Save", (cx) => page.run(cx, (cx2) => page.saveSettings(cx2)), { primary: true, enabled: !page.saving })).child(page.button(t, "k8s-revert", "Revert", (cx) => page.run(cx, (cx2) => page.revertDraft(cx2)), { enabled: page.draft.dirty && !page.saving })).child(page.button(t, "k8s-open-json", "Open k8s.json", (cx) => page.openSettingsFile(cx)))).when(Boolean(page.saveMessage), (el) => el.child(div3().text_size(12.5).text_color(t.blocked).child(page.saveMessage))).when(Boolean(page.formMessage) && !page.addFlow, (el) => el.child(div3().text_size(12.5).text_color(t.blocked).child(page.formMessage))))));
+  return v_flex3().flex_1().min_w(0).min_h(0).when(page.conflict, (el) => el.child(conflictBar(page, t))).child(scrollContent("k8s-settings", v_flex3().py(24).px(24).child(v_flex3().w_full().max_w(640).gap(18).child(div3().text_size(18).font_semibold().child(first ? "Set up Kubernetes" : "Settings")).when(Boolean(page.problem), (el) => el.child(div3().text_size(11.5).text_color(WARN).child(page.problem))).child(clustersSection(page, t)).child(labelled(t, "Refresh every (s)", "While the page is shown; at least 3.", input(t, page.inputs.refreshSeconds))).child(labelled(t, "Log lines", "Lines the Logs tab asks for; 10 to 5000.", input(t, page.inputs.logLines))).child(labelled(t, "Check while hidden", "Keeps the Pages bar badge current.", toggle(page, t))).child(labelled(t, "kubectl timeout (s)", "Per call.", input(t, page.inputs.timeoutSeconds))).child(labelled(t, "kubectl path", "kubectl from PATH, or a full path.", input(t, page.inputs.kubectl))).child(h_flex2().gap(8).items_center().child(page.button(t, "k8s-save", page.saving ? "Saving\u2026" : "Save", (cx) => page.run(cx, (cx2) => page.saveSettings(cx2)), { primary: true, enabled: !page.saving })).child(page.button(t, "k8s-revert", "Revert", (cx) => page.run(cx, (cx2) => page.revertDraft(cx2)), { enabled: page.draft.dirty && !page.saving })).child(page.button(t, "k8s-open-json", "Open k8s.json", (cx) => page.openSettingsFile(cx)))).when(Boolean(page.saveMessage), (el) => el.child(div3().text_size(12.5).text_color(t.blocked).child(page.saveMessage))).when(Boolean(page.formMessage) && !page.addFlow, (el) => el.child(div3().text_size(12.5).text_color(t.blocked).child(page.formMessage))))));
 }
 
 // src/mods/dock-k8s/header.js
@@ -708,8 +828,8 @@ import { h_flex as h_flex3, v_flex as v_flex4, Input as Input2 } from "gpui-base
 
 // src/shared/fit-height.js
 function fitHeight({ rows = 0, rowH = 0, gap = 0, pad = 0, extra = 0, max = Infinity } = {}) {
-  const n2 = Math.max(0, rows);
-  return Math.min(max, n2 * rowH + Math.max(0, n2 - 1) * gap + pad + extra);
+  const n3 = Math.max(0, rows);
+  return Math.min(max, n3 * rowH + Math.max(0, n3 - 1) * gap + pad + extra);
 }
 
 // src/mods/dock-k8s/header.js
@@ -722,8 +842,8 @@ var MENU_MAX_H = 320;
 var isStale2 = (page) => page.error !== null && !page.error.partial;
 function ageText(page) {
   if (page.loadedAt === null) return page.busy ? "loading\u2026" : page.error ? "stale" : "";
-  const n2 = Math.max(0, Math.floor((page.now() - page.loadedAt) / 1e3));
-  return isStale2(page) ? `stale \xB7 ${n2}s ago` : `${n2}s ago`;
+  const n3 = Math.max(0, Math.floor((page.now() - page.loadedAt) / 1e3));
+  return isStale2(page) ? `stale \xB7 ${n3}s ago` : `${n3}s ago`;
 }
 function countText(page) {
   if (page.tab === "deployments") return page.loaded.deployments ? `${shownDeployments(page).length} deployments` : "";
@@ -742,8 +862,8 @@ function header(page, t) {
   const top = h_flex3().id("k8s-header").h(HEADER_H).px(12).gap(8).flex_none().items_center().border_b(1).border_color(t.border).child(switchButton(page, t, "k8s-cluster", "cluster", c?.name ?? "", 1)).child(switchButton(page, t, "k8s-ns", "ns", `ns: ${page.namespace ?? ""}`, 0)).child(h_flex3().id("k8s-search").w(220).min_w(80).h(28).px(8).gap(6).flex_shrink(4).items_center().rounded(7).border_1().border_color(t.input ?? t.border).child(div4().flex_none().text_size(12).text_color(t.dim).child("/")).child(Input2.new(page.inputs.search).flex_1().h_full().text_size(12.5).text_color(t.foreground))).child(div4().flex_1()).child(div4().flex_none().text_size(12).text_color(t.muted).child(countText(page))).when(warnings > 0, (el) => el.child(div4().id("k8s-warnings").flex_none().text_size(12).text_color(WARN).tooltip("Warning events in this namespace in the last hour").child(`\u25B2${warnings}`))).child(div4().flex_none().text_size(12).text_color(stale ? WARN : t.dim).child(ageText(page))).child(page.button(t, "k8s-refresh", "\u27F3", (cx) => page.refreshNow(cx), { enabled: !page.busy, tip: page.busy ? "Refreshing\u2026" : "Refresh now" }));
   return v_flex4().flex_none().child(top).when(failed, (el) => el.child(div4().id("k8s-error").px(12).py(6).flex_none().truncate().border_b(1).border_color(t.border).text_size(12).text_color(page.error?.kind === "timeout" ? WARN : bad(t)).child(page.error?.text ?? "")));
 }
-function entry(t, id, label, note, on, onClick) {
-  return h_flex3().id(id).h(ROW_H).px(10).gap(8).flex_none().items_center().rounded(6).cursor_pointer().bg(on ? t.selected : t.popover).hover((s) => s.bg(t.hover)).on_click((_e, cx) => onClick(cx)).child(div4().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(label)).when(Boolean(note), (el) => el.child(div4().flex_none().max_w(140).truncate().text_size(11).text_color(t.dim).child(note)));
+function entry(t, id, label, note2, on, onClick) {
+  return h_flex3().id(id).h(ROW_H).px(10).gap(8).flex_none().items_center().rounded(6).cursor_pointer().bg(on ? t.selected : t.popover).hover((s) => s.bg(t.hover)).on_click((_e, cx) => onClick(cx)).child(div4().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(label)).when(Boolean(note2), (el) => el.child(div4().flex_none().max_w(140).truncate().text_size(11).text_color(t.dim).child(note2)));
 }
 function clusterEntries(page, t) {
   return page.settings.clusters.map((c, i) => entry(
@@ -756,13 +876,13 @@ function clusterEntries(page, t) {
   ));
 }
 function nsEntries(page, t) {
-  return page.namespaces.map((n2, i) => entry(
+  return page.namespaces.map((n3, i) => entry(
     t,
     `k8s-ns-${i}`,
-    n2,
+    n3,
     i === 0 ? "default" : "",
-    n2 === page.namespace,
-    (cx) => page.selectNamespace(n2, cx)
+    n3 === page.namespace,
+    (cx) => page.selectNamespace(n3, cx)
   ));
 }
 function switchMenu(page, t) {
@@ -781,10 +901,10 @@ import { div as div5 } from "gpui-kit";
 import { h_flex as h_flex4, v_flex as v_flex5 } from "gpui-base";
 var KEYS = ["Running", "Pending", "Failed", "Succeeded", "notReady", "crashLooping"];
 var TONE = { Failed: "bad", crashLooping: "bad", Pending: "warn", notReady: "warn" };
-function tile(page, t, key, n2) {
-  const tone = n2 > 0 ? TONE[key] : null;
+function tile(page, t, key, n3) {
+  const tone = n3 > 0 ? TONE[key] : null;
   const color = tone === "bad" ? bad(t) : tone === "warn" ? WARN : t.foreground;
-  return v_flex5().id(`k8s-overview-${key}`).w(132).flex_none().px(12).py(10).gap(2).rounded(8).border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`Pods: ${FILTER_NAMES[key]}`).on_click((_e, cx) => page.openOverviewFilter(key, cx)).child(div5().text_size(22).font_semibold().text_color(color).child(String(n2))).child(div5().text_size(11.5).text_color(t.dim).child(FILTER_NAMES[key]));
+  return v_flex5().id(`k8s-overview-${key}`).w(132).flex_none().px(12).py(10).gap(2).rounded(8).border_1().border_color(t.border).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(`Pods: ${FILTER_NAMES[key]}`).on_click((_e, cx) => page.openOverviewFilter(key, cx)).child(div5().text_size(22).font_semibold().text_color(color).child(String(n3))).child(div5().text_size(11.5).text_color(t.dim).child(FILTER_NAMES[key]));
 }
 var heading = (t, text) => div5().text_size(12.5).font_semibold().text_color(t.muted).child(text);
 function overviewTab(page, t) {
@@ -797,14 +917,62 @@ function overviewTab(page, t) {
 }
 
 // src/mods/dock-k8s/detail.js
+import { div as div8 } from "gpui-kit";
+import { h_flex as h_flex7, v_flex as v_flex8 } from "gpui-base";
+
+// src/mods/dock-k8s/logs-tab.js
 import { div as div6 } from "gpui-kit";
 import { h_flex as h_flex5, v_flex as v_flex6 } from "gpui-base";
+var note = (t, id, text, color) => div6().id(id).flex_none().px(14).py(10).text_size(12.5).whitespace_normal().text_color(color ?? t.dim).child(text);
+function logsTab(page, t) {
+  const l = page.logs;
+  const d = page.detail;
+  if (!l) return [note(t, "k8s-logs-wait", d?.error ?? "Loading\u2026", d?.error ? bad(t) : null), div6().flex_1()];
+  const containers = d?.model?.containers ?? [];
+  const chips = h_flex5().id("k8s-logs-containers").flex_wrap().gap(6).items_center().children(containers.map((c) => page.button(
+    t,
+    `k8s-logs-c-${c.name}`,
+    c.kind === "main" ? c.name : `${c.name} (${c.kind})`,
+    (cx) => page.setLogContainer(c.name, cx),
+    { primary: c.name === l.container }
+  )));
+  const count = l.loading ? "Loading\u2026" : l.cut ? `Last ${l.lines.length} lines` : l.lines.length === 1 ? "1 line" : `${l.lines.length} lines`;
+  const bar = v_flex6().id("k8s-logs-bar").flex_none().px(14).py(8).gap(8).border_b(1).border_color(t.border).child(chips).child(h_flex5().gap(8).items_center().child(page.button(
+    t,
+    "k8s-logs-previous",
+    "Previous run",
+    (cx) => page.toggleLogPrevious(cx),
+    { primary: l.previous, tip: l.previous ? "Showing the run before the last restart; press for the current one" : "Show the run before the last restart" }
+  )).child(page.button(t, "k8s-logs-follow", "Follow in terminal", (cx) => page.followLogs(cx), { tip: `Opens a terminal tab running kubectl logs -f for ${l.container}` })).child(div6().flex_1().min_w(0).truncate().text_right().text_size(11.5).text_color(t.dim).child(count)));
+  const out = [bar];
+  if (l.error) out.push(note(t, "k8s-logs-error", l.error, bad(t)));
+  if (l.note) out.push(note(t, "k8s-logs-note", l.note));
+  else if (!l.loading && !l.error && l.lines.length === 0) out.push(note(t, "k8s-logs-note", "No output"));
+  out.push(scrollArea("k8s-logs", v_flex6().py(6).font_family(page.mono).text_size(11.5).children(l.lines.map((line2) => div6().flex_none().px(14).whitespace_normal().child(line2 === "" ? " " : line2))), page.logScroll));
+  return out;
+}
+
+// src/mods/dock-k8s/confirm.js
+import { div as div7 } from "gpui-kit";
+import { h_flex as h_flex6, v_flex as v_flex7 } from "gpui-base";
+function wording(c) {
+  if (c.action === "restart-deployment") return { verb: "Restart deployment", why: "Every pod of it is replaced, one by one." };
+  if (c.owned) return { verb: "Restart pod", why: `Its ${c.ownerKind} starts a replacement.` };
+  return { verb: "Delete pod", why: "It has no controller, so it won't come back." };
+}
+function confirmBox(page, t) {
+  const c = page.confirm;
+  const { verb, why } = wording(c);
+  return v_flex7().id("k8s-confirm").flex_none().px(14).py(10).gap(6).border_b(1).border_color(t.border).bg(t.hover).child(div7().flex_none().text_size(12.5).font_semibold().whitespace_normal().text_color(WARN).child(`${verb} ${c.name}?`)).child(div7().flex_none().text_size(12).whitespace_normal().child(why)).child(div7().flex_none().text_size(12).whitespace_normal().text_color(t.dim).child(`Namespace ${c.namespace} \xB7 cluster ${c.clusterName}`)).child(h_flex6().flex_none().pt(2).gap(8).items_center().child(page.button(t, "k8s-confirm-yes", page.acting ? "Working\u2026" : verb, (cx) => page.run(cx, (cx2) => page.runConfirm(cx2)), { primary: true, enabled: !page.acting })).child(page.button(t, "k8s-confirm-no", "Cancel", (cx) => page.cancelConfirm(cx), { enabled: !page.acting })));
+}
+
+// src/mods/dock-k8s/detail.js
 var LABEL_W = 116;
 var CONDITION_W = 180;
-var heading2 = (t, text) => div6().pt(12).pb(4).flex_none().text_size(11).text_color(t.dim).child(text);
-var line = (t, text, color) => div6().flex_none().text_size(12.5).whitespace_normal().text_color(color ?? t.dim).child(text);
+var heading2 = (t, text) => div8().pt(12).pb(4).flex_none().text_size(11).text_color(t.dim).child(text);
+var line = (t, text, color) => div8().flex_none().text_size(12.5).whitespace_normal().text_color(color ?? t.dim).child(text);
 function field(t, label, value, color) {
-  return h_flex5().flex_none().gap(10).items_start().text_size(12.5).child(div6().w(LABEL_W).flex_none().text_color(t.dim).child(label)).child(div6().flex_1().min_w(0).whitespace_normal().text_color(color ?? t.foreground).child(value));
+  return h_flex7().flex_none().gap(10).items_start().text_size(12.5).child(div8().w(LABEL_W).flex_none().text_color(t.dim).child(label)).child(div8().flex_1().min_w(0).whitespace_normal().text_color(color ?? t.foreground).child(value));
 }
 function startedText(iso, now) {
   if (!iso) return "";
@@ -823,28 +991,76 @@ function podFields(m, t, now) {
 }
 function conditions(m, t) {
   if (m.conditions.length === 0) return [line(t, "None")];
-  return m.conditions.map((c) => h_flex5().flex_none().gap(10).items_start().text_size(12.5).child(div6().w(CONDITION_W).flex_none().truncate().text_color(t.foreground).child(c.type)).child(div6().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status)).child(div6().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(c.reason)));
+  return m.conditions.map((c) => h_flex7().flex_none().gap(10).items_start().text_size(12.5).child(div8().w(CONDITION_W).flex_none().truncate().text_color(t.foreground).child(c.type)).child(div8().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status)).child(div8().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(c.reason)));
 }
-function container(c, t, i) {
+function container(page, c, t, i) {
   const warn = c.ready ? null : WARN;
-  return v_flex6().id(`k8s-detail-container-${i}`).flex_none().gap(2).pt(6).child(h_flex5().flex_none().gap(8).items_center().child(div6().min_w(0).truncate().text_size(12.5).font_semibold().text_color(warn ?? t.foreground).child(c.name)).when(c.kind === "init" || c.kind === "sidecar", (el) => el.child(div6().flex_none().text_size(11).text_color(t.dim).child(c.kind)))).child(field(t, "Image", c.image)).child(field(t, "State", c.state, warn)).when(Boolean(c.reason), (el) => el.child(field(t, "Reason", c.reason, warn))).child(field(t, "Ready", c.ready ? "yes" : "no", warn)).child(field(t, "Restarts", String(c.restarts), c.restarts > 0 ? WARN : null)).when(c.lastTermination !== null, (el) => el.child(field(t, "Last termination", c.lastTermination.reason || "unknown", WARN)).child(field(t, "Exit code", String(c.lastTermination.exitCode ?? ""), WARN)));
+  return v_flex8().id(`k8s-detail-container-${i}`).flex_none().gap(2).pt(6).child(h_flex7().flex_none().gap(8).items_center().child(div8().min_w(0).truncate().text_size(12.5).font_semibold().text_color(warn ?? t.foreground).child(c.name)).when(c.kind === "init" || c.kind === "sidecar", (el) => el.child(div8().flex_none().text_size(11).text_color(t.dim).child(c.kind))).child(div8().flex_1()).when(c.state === "running", (el) => el.child(page.button(t, `k8s-shell-${c.name}`, "Shell", (cx) => page.openShell(c.name, cx), { tip: `Opens a terminal tab with a shell in ${c.name}` })))).child(field(t, "Image", c.image)).child(field(t, "State", c.state, warn)).when(Boolean(c.reason), (el) => el.child(field(t, "Reason", c.reason, warn))).child(field(t, "Ready", c.ready ? "yes" : "no", warn)).child(field(t, "Restarts", String(c.restarts), c.restarts > 0 ? WARN : null)).when(c.lastTermination !== null, (el) => el.child(field(t, "Last termination", c.lastTermination.reason || "unknown", WARN)).child(field(t, "Exit code", String(c.lastTermination.exitCode ?? ""), WARN)));
 }
 function event(e, t, i, now) {
   const warn = e.type === "Warning";
-  return v_flex6().id(`k8s-detail-event-${i}`).flex_none().gap(2).pt(6).child(h_flex5().flex_none().gap(8).items_center().text_size(12.5).child(div6().flex_1().min_w(0).truncate().text_color(warn ? WARN : t.foreground).child(e.reason)).child(div6().flex_none().text_size(11.5).text_color(t.dim).child(`\xD7${e.count} \xB7 ${agoOf(e.lastSeen, now)}`))).child(line(t, e.message.replace(/\s+/g, " ")));
+  return v_flex8().id(`k8s-detail-event-${i}`).flex_none().gap(2).pt(6).child(h_flex7().flex_none().gap(8).items_center().text_size(12.5).child(div8().flex_1().min_w(0).truncate().text_color(warn ? WARN : t.foreground).child(e.reason)).child(div8().flex_none().text_size(11.5).text_color(t.dim).child(`\xD7${e.count} \xB7 ${agoOf(e.lastSeen, now)}`))).child(line(t, e.message.replace(/\s+/g, " ")));
 }
-function eventLines(d, t, now) {
+function eventLines(d, t, now, what = "pod") {
   if (d.events === null) return d.loading ? [line(t, "Loading\u2026")] : [];
-  if (d.events.length === 0) return [line(t, "No events for this pod")];
+  if (d.events.length === 0) return [line(t, `No events for this ${what}`)];
   return d.events.map((e, i) => event(e, t, i, now));
 }
+function titleRow(page, t, tip) {
+  return h_flex7().id("k8s-detail-header").h(40).px(14).gap(8).flex_none().items_center().border_b(1).border_color(t.border).child(div8().min_w(0).truncate().text_size(13).font_semibold().child(page.selected ?? "")).child(div8().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(`\xB7 ${page.namespace ?? ""}`)).child(page.button(t, "k8s-detail-refresh", "\u27F3", (cx) => page.run(cx, (cx2) => page.reloadDetail(cx2)), { tip })).child(page.button(t, "k8s-detail-close", "\xD7", (cx) => page.closeDetail(cx), { tip: "Close" }));
+}
+var message = (page, t) => div8().id("k8s-panel-message").flex_none().px(14).py(8).border_b(1).border_color(t.border).text_size(12).whitespace_normal().text_color(page.panelMessage.ok ? t.foreground : bad(t)).child(page.panelMessage.text);
+function deploymentPod(page, p, t) {
+  const color = p.ready < p.total && p.status !== "Completed" ? WARN : null;
+  return h_flex7().id(`k8s-dep-pod-${p.name}`).flex_none().h(26).gap(10).items_center().rounded(5).text_size(12.5).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Open this pod").on_click((_e, cx) => page.openPodFromDeployment(p.name, cx)).child(div8().flex_1().min_w(0).truncate().text_color(color ?? t.foreground).child(p.name)).child(div8().w(36).flex_none().text_right().text_color(color ?? t.dim).child(`${p.ready}/${p.total}`)).child(div8().max_w(130).flex_none().truncate().text_color(color ?? t.dim).child(p.status));
+}
+function deploymentPods(page, d, t) {
+  if (d.pods === null) return d.loading ? [line(t, "Loading\u2026")] : [];
+  if (d.pods.length === 0) return [line(t, "No pods match its selector")];
+  return d.pods.map((p) => deploymentPod(page, p, t));
+}
+function deploymentConditions(m, t) {
+  if (m.conditions.length === 0) return [line(t, "None")];
+  return m.conditions.map((c) => v_flex8().flex_none().gap(2).pb(4).child(h_flex7().flex_none().gap(10).items_start().text_size(12.5).child(div8().w(LABEL_W).flex_none().truncate().text_color(t.foreground).child(c.type)).child(div8().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status)).child(div8().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(c.reason))).when(Boolean(c.message), (el) => el.child(line(t, c.message))));
+}
+function deploymentPanel(page, t) {
+  const d = page.detail ?? { loading: false, model: null, pods: null, events: null, error: null };
+  const m = d.model;
+  const now = page.now();
+  const r = m?.replicas;
+  const body = () => v_flex8().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div8().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This deployment is gone from the namespace"))).when(Boolean(d.error), (el) => el.child(div8().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div8().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div8().pt(10).flex_none()).child(field(t, "Replicas", `${r.ready}/${r.desired} ready \xB7 ${r.updated} up to date \xB7 ${r.available} available`, r.ready < r.desired ? WARN : null)).child(field(t, "Strategy", m.strategy)).children(m.images.map((image, i) => field(t, i === 0 ? m.images.length > 1 ? "Images" : "Image" : "", image))).child(field(t, "Created", startedText(m.created, now))).child(heading2(t, "CONDITIONS")).children(deploymentConditions(m, t)).child(heading2(t, "PODS")).children(deploymentPods(page, d, t)).child(heading2(t, "EVENTS")).children(eventLines(d, t, now, "deployment")));
+  const actions = () => h_flex7().id("k8s-panel-actions").flex_none().px(14).py(8).gap(6).items_center().border_b(1).border_color(t.border).child(page.button(
+    t,
+    "k8s-restart-deployment",
+    "Restart deployment",
+    (cx) => page.askRestartDeployment(cx),
+    { enabled: !page.acting, tip: `kubectl rollout restart deployment/${m.name}` }
+  ));
+  return v_flex8().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border).child(titleRow(page, t, d.loading ? "Loading\u2026" : "Load this deployment again")).when(page.panelMessage != null, (el) => el.child(message(page, t))).when(page.confirm != null, (el) => el.child(confirmBox(page, t))).when(page.confirm == null && m !== null, (el) => el.child(actions())).child(scrollContent("k8s-detail-body", body()));
+}
 function detailPanel(page, t) {
+  if (page.selectedKind === "deployment") return deploymentPanel(page, t);
   const d = page.detail ?? { loading: false, model: null, events: null, error: null };
   const m = d.model;
   const now = page.now();
-  const top = h_flex5().id("k8s-detail-header").h(40).px(14).gap(8).flex_none().items_center().border_b(1).border_color(t.border).child(div6().min_w(0).truncate().text_size(13).font_semibold().child(page.selected ?? "")).child(div6().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(`\xB7 ${page.namespace ?? ""}`)).child(page.button(t, "k8s-detail-refresh", "\u27F3", (cx) => page.run(cx, (cx2) => page.reloadDetail(cx2)), { tip: d.loading ? "Loading\u2026" : "Load this pod again" })).child(page.button(t, "k8s-detail-close", "\xD7", (cx) => page.closeDetail(cx), { tip: "Close" }));
-  const body = v_flex6().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div6().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This pod is gone from the namespace"))).when(Boolean(d.error), (el) => el.child(div6().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div6().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.children(podFields(m, t, now)).child(heading2(t, "CONDITIONS")).children(conditions(m, t)).child(heading2(t, "CONTAINERS")).children(m.containers.map((c, i) => container(c, t, i))).child(heading2(t, "EVENTS")).children(eventLines(d, t, now)));
-  return v_flex6().id("k8s-detail").w(PANEL_W).flex_none().min_h(0).border_l(1).border_color(t.border).child(top).child(scrollContent("k8s-detail-body", body));
+  const logs = page.panelTab === "logs";
+  const tabs = h_flex7().id("k8s-panel-tabs").h(40).px(14).gap(6).flex_none().items_center().border_b(1).border_color(t.border).child(page.button(t, "k8s-panel-detail", "Detail", (cx) => page.showPanelTab("detail", cx), { primary: !logs })).child(page.button(t, "k8s-panel-logs", "Logs", (cx) => page.showPanelTab("logs", cx), { primary: logs }));
+  const actions = () => h_flex7().id("k8s-panel-actions").flex_none().flex_wrap().px(14).py(8).gap(6).items_center().border_b(1).border_color(t.border).child(page.button(
+    t,
+    "k8s-restart-pod",
+    m.owner ? "Restart pod" : "Delete pod",
+    (cx) => page.askRestartPod(cx),
+    { enabled: !page.acting, tip: m.owner ? `Deletes the pod; its ${m.owner.kind} starts a replacement` : "Deletes the pod; nothing starts another" }
+  )).when(Boolean(d.deployment), (el) => el.child(page.button(
+    t,
+    "k8s-restart-deployment",
+    "Restart deployment",
+    (cx) => page.askRestartDeployment(cx),
+    { enabled: !page.acting, tip: `kubectl rollout restart deployment/${d.deployment}` }
+  )));
+  const top = titleRow(page, t, logs ? page.logs?.loading ? "Loading\u2026" : "Load the logs again" : d.loading ? "Loading\u2026" : "Load this pod again");
+  const body = () => v_flex8().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div8().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This pod is gone from the namespace"))).when(Boolean(d.error), (el) => el.child(div8().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div8().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.children(podFields(m, t, now)).child(heading2(t, "CONDITIONS")).children(conditions(m, t)).child(heading2(t, "CONTAINERS")).children(m.containers.map((c, i) => container(page, c, t, i))).child(heading2(t, "EVENTS")).children(eventLines(d, t, now)));
+  return v_flex8().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border).child(top).child(tabs).when(page.confirm != null, (el) => el.child(confirmBox(page, t))).when(page.confirm == null && m !== null && !logs, (el) => el.child(actions())).when(page.panelMessage != null, (el) => el.child(message(page, t))).when(logs, (el) => el.children(logsTab(page, t))).when(!logs, (el) => el.child(scrollContent("k8s-detail-body", body())));
 }
 
 // src/mods/dock-k8s/main.js
@@ -859,7 +1075,7 @@ var PARSE = { pods: parsePods, deployments: parseDeployments, events: parseEvent
 var emptyRows = () => ({ pods: [], deployments: [], events: [] });
 var noneLoaded = () => ({ pods: false, deployments: false, events: false });
 var FIELDS = Object.keys(K8S_DEFAULTS).filter((k) => k !== "v");
-var NUMBER_FIELDS = ["refreshSeconds", "timeoutSeconds"];
+var NUMBER_FIELDS = ["refreshSeconds", "logLines", "timeoutSeconds"];
 var TEXT_FIELDS = [...NUMBER_FIELDS, "kubectl"];
 var msg3 = (e) => String(e?.message ?? e);
 var copy = (x) => JSON.parse(JSON.stringify(x));
@@ -882,6 +1098,14 @@ var K8s = class extends View {
     this.addSeq = 0;
     this.saveMessage = null;
     this.authPaused = false;
+    this.selectedKind = "pod";
+    this.panelTab = "detail";
+    this.logs = null;
+    this.panelMessage = null;
+    this.confirm = null;
+    this.acting = false;
+    this.logSeq = 0;
+    this.mono = "monospace";
     this.mainW = null;
     this.clusterId = null;
     this.target = null;
@@ -910,6 +1134,8 @@ var K8s = class extends View {
     this.lastBadgeAt = 0;
     this.badgeClearedNoCluster = false;
     this.podScroll = ScrollHandle.new();
+    this.depScroll = ScrollHandle.new();
+    this.logScroll = ScrollHandle.new();
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
       this.inputs[key] = InputState.new({ placeholder: String(K8S_DEFAULTS[key]) });
@@ -949,21 +1175,36 @@ var K8s = class extends View {
     });
   }
   // Commands (`herdr-app do dock-k8s.<name>`; keys.json can bind them): tab-<overview|pods|deployments|events|settings>,
-  // next / prev (on Pods: the next or previous pod in the table, its panel open), close (the panel), refresh.
+  // next / prev (on Pods or Deployments: the next or previous row of the table, its panel open), close (the panel),
+  // refresh; with a pod's panel open: detail / logs (its tabs), logs-container (the next container's logs),
+  // logs-previous (toggles the previous run); restart (opens the panel's Restart confirm: the pod's, or the
+  // deployment's on its panel; nothing here answers it yes), cancel (closes it).
   command(c, cx) {
     if (c.startsWith("tab-")) {
       const id = c.slice(4);
       if (id === "settings" || TABS.some((x) => x.id === id)) this.showTab(id, cx);
     } else if (c === "next" || c === "prev") {
-      if (this.tab !== "pods") return;
-      const order = shownPods(this).map((x) => x.name);
+      if (this.tab !== "pods" && this.tab !== "deployments") return;
+      const dep = this.tab === "deployments";
+      const order = (dep ? shownDeployments(this) : shownPods(this)).map((x) => x.name);
       if (order.length === 0) return;
-      const i = order.indexOf(this.selected);
+      const i = this.selectedKind === (dep ? "deployment" : "pod") ? order.indexOf(this.selected) : -1;
       const j = i < 0 ? c === "next" ? 0 : order.length - 1 : Math.min(order.length - 1, Math.max(0, i + (c === "next" ? 1 : -1)));
-      if (order[j] === this.selected) return;
-      this.podScroll.scroll_to_item(j);
-      this.run(cx, (cx2) => this.openPod(order[j], cx2));
-    } else if (c === "close") this.closeDetail(cx);
+      if (i >= 0 && j === i) return;
+      (dep ? this.depScroll : this.podScroll).scroll_to_item(j);
+      this.run(cx, (cx2) => dep ? this.openDeployment(order[j], cx2) : this.openPod(order[j], cx2));
+    } else if (c === "detail" || c === "logs") this.showPanelTab(c, cx);
+    else if (c === "logs-container") {
+      const names = (this.detail?.model?.containers ?? []).map((x) => x.name);
+      if (this.panelTab !== "logs" || !this.logs || names.length === 0) return;
+      this.setLogContainer(names[(names.indexOf(this.logs.container) + 1) % names.length], cx);
+    } else if (c === "logs-previous") {
+      if (this.panelTab === "logs" && this.logs) this.toggleLogPrevious(cx);
+    } else if (c === "restart") {
+      if (this.selectedKind === "deployment") this.askRestartDeployment(cx);
+      else this.askRestartPod(cx);
+    } else if (c === "cancel") this.cancelConfirm(cx);
+    else if (c === "close") this.closeDetail(cx);
     else if (c === "refresh") this.refreshNow(cx);
   }
   // The clock (tests replace it).
@@ -991,6 +1232,7 @@ var K8s = class extends View {
     this.tab = id;
     this.podFilter = null;
     this.menu = null;
+    this.confirm = null;
     if (changed) this.refreshNow(cx);
     cx.notify();
   }
@@ -1374,7 +1616,7 @@ var K8s = class extends View {
     this.nsTyped = forbidden;
     this.nsFailed = !r.ok && !forbidden;
     const listed = r.ok ? parseNamespaces(r.stdout) : this.namespace ? [this.namespace] : [];
-    this.namespaces = [c.namespace, ...listed.filter((n2) => n2 !== c.namespace)];
+    this.namespaces = [c.namespace, ...listed.filter((n3) => n3 !== c.namespace)];
     cx?.notify();
   }
   // A namespace list that failed (not Forbidden) is asked again, once at a time (the mark is set again if it fails).
@@ -1410,12 +1652,196 @@ var K8s = class extends View {
   // A pod row clicked: the panel opens on it and loads it (a newer click takes over from a load still running).
   async openPod(name, cx) {
     if (!this.cluster() || !name) return;
+    if (name !== this.selected || this.selectedKind !== "pod") this.dropPanelState();
     this.selected = name;
+    this.selectedKind = "pod";
     await this.loadDetail(cx);
   }
-  // The panel's ⟳.
+  // A deployment row clicked: its panel, beside the Deployments table.
+  async openDeployment(name, cx) {
+    if (!this.cluster() || !name) return;
+    if (name !== this.selected || this.selectedKind !== "deployment") this.dropPanelState();
+    this.selected = name;
+    this.selectedKind = "deployment";
+    await this.loadDetail(cx);
+  }
+  // A pod in the deployment's panel: the Pods tab, with that pod's panel.
+  openPodFromDeployment(name, cx) {
+    this.showTab("pods", cx);
+    this.run(cx, (cx2) => this.openPod(name, cx2));
+  }
+  // What belongs to the object the panel showed: its logs, its confirm and how its last action went.
+  dropPanelState() {
+    this.dropLogs();
+    this.panelMessage = null;
+    this.confirm = null;
+  }
+  // The panel's ⟳: the tab shown loads again.
   async reloadDetail(cx) {
-    if (this.selected) await this.loadDetail(cx);
+    if (!this.selected) return;
+    if (this.panelTab === "logs") await this.loadLogs(cx);
+    else await this.loadDetail(cx);
+  }
+  // ---- the panel's Logs tab ----
+  // The panel goes back to Detail with no log text; a logs load still running is dropped.
+  dropLogs() {
+    this.panelTab = "detail";
+    this.logs = null;
+    this.logSeq++;
+  }
+  // The panel's Detail or Logs tab. Logs loads the first time it is shown for the pod (the text is kept after that).
+  showPanelTab(tab, cx) {
+    if (!this.selected || tab === "logs" && this.selectedKind !== "pod") return;
+    if (tab !== this.panelTab) this.confirm = null;
+    this.panelTab = tab;
+    if (tab === "logs" && this.logs === null) this.run(cx, (cx2) => this.loadLogs(cx2));
+    cx.notify();
+  }
+  // Another container's logs: the text shown goes at once (it was the other container's).
+  setLogContainer(name, cx) {
+    if (!this.logs || this.logs.container === name) return;
+    this.logs = { ...this.logs, container: name, lines: [], cut: false, note: null, error: null };
+    this.logSeq++;
+    this.run(cx, (cx2) => this.loadLogs(cx2));
+    cx.notify();
+  }
+  // The container's previous run (kubectl logs --previous), or back to the current one.
+  toggleLogPrevious(cx) {
+    if (!this.logs) return;
+    this.logs = { ...this.logs, previous: !this.logs.previous, lines: [], cut: false, note: null, error: null };
+    this.logSeq++;
+    this.run(cx, (cx2) => this.loadLogs(cx2));
+    cx.notify();
+  }
+  // ---- writes, each behind a confirm in the panel ----
+  // What a confirm names: the object, and the namespace and cluster shown now.
+  confirmFor(action, name, more = {}) {
+    const c = this.cluster();
+    return { action, name, namespace: this.namespace, clusterId: c.id, clusterName: c.name, target: targetOf(c), ...more };
+  }
+  // "Restart pod" (the pod is deleted and its controller starts another), or "Delete pod" for one with no controller.
+  askRestartPod(cx) {
+    const m = this.detail?.model;
+    if (!this.cluster() || !this.selected || this.selectedKind !== "pod" || this.acting || m?.name !== this.selected) return;
+    this.panelMessage = null;
+    this.confirm = this.confirmFor("restart-pod", this.selected, { owned: m.owner !== null, ownerKind: m.owner?.kind ?? "" });
+    cx.notify();
+  }
+  // "Restart deployment", on the deployment's own panel or on a pod whose ReplicaSet belongs to one: kubectl rollout
+  // restart.
+  askRestartDeployment(cx) {
+    const name = this.selectedKind === "deployment" ? this.detail?.model?.name === this.selected ? this.selected : null : this.detail?.deployment;
+    if (!this.cluster() || !this.selected || this.acting || !name) return;
+    this.panelMessage = null;
+    this.confirm = this.confirmFor("restart-deployment", name);
+    cx.notify();
+  }
+  cancelConfirm(cx) {
+    if (this.acting) return;
+    this.confirm = null;
+    cx.notify();
+  }
+  // Whether the confirm still names what is shown: the same cluster (and kubeconfig and context), namespace and object.
+  confirmHolds(k) {
+    const c = this.cluster();
+    if (!c || c.id !== k.clusterId || targetOf(c) !== k.target || this.namespace !== k.namespace) return false;
+    if (k.action === "restart-pod") return this.selectedKind === "pod" && this.selected === k.name;
+    return this.selectedKind === "deployment" ? this.selected === k.name : this.detail?.deployment === k.name;
+  }
+  // The confirm's own button: one kubectl call, never repeated. A press while it runs, or with nothing to confirm,
+  // does nothing; a confirm that no longer names what is shown is dropped unrun. Then the panel says how it went
+  // and the rows are asked again, once.
+  async runConfirm(cx) {
+    const k = this.confirm;
+    if (!k || this.acting) return;
+    if (!this.confirmHolds(k)) {
+      this.confirm = null;
+      cx.notify();
+      return;
+    }
+    const c = this.cluster();
+    this.acting = true;
+    this.panelMessage = null;
+    cx.notify();
+    let result;
+    try {
+      const pod = k.action === "restart-pod";
+      const call = pod ? deletePodCall(k.namespace, k.name) : rolloutRestartCall(k.namespace, k.name);
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: k.namespace }, call, { object: k.name });
+      const done = !pod ? `Restart asked: ${k.name} is rolling out` : k.owned ? `Restart asked: a replacement for ${k.name} is starting` : `Pod ${k.name} deleted`;
+      result = r.ok ? { ok: true, text: done } : { ok: false, text: r.error.text };
+    } catch (err) {
+      result = { ok: false, text: msg3(err) };
+    }
+    this.acting = false;
+    if (this.confirm === k) this.confirm = null;
+    this.panelMessage = result;
+    this.refreshNow(cx);
+    cx.notify();
+  }
+  // ---- terminals: kubectl in a Herdr terminal tab (the page's exec can't stream or take input) ----
+  // A new tab in the focused space running kubectl for the cluster and namespace shown, then the terminal is shown.
+  // A refusal is said in the panel.
+  openTab(name, rest, cx) {
+    const c = this.cluster();
+    if (!c) return;
+    this.panelMessage = null;
+    try {
+      run("tab.new", { name, argv: terminalArgv(this.settings, c, rest) });
+      showTerminal();
+    } catch (e) {
+      this.panelMessage = { ok: false, text: `Couldn't open the tab: ${msg3(e)}` };
+    }
+    cx.notify();
+  }
+  // "Follow in terminal": `kubectl logs -f` of the Logs tab's container, starting from the last lines.
+  followLogs(cx) {
+    if (!this.selected || !this.logs) return;
+    this.openTab(`logs ${this.selected}`, followRest(this.namespace, this.selected, this.logs.container, logLinesOf(this.settings)), cx);
+  }
+  // "Shell": a shell in the container (bash when it has one).
+  openShell(container2, cx) {
+    if (!this.selected) return;
+    this.openTab(`sh ${this.selected}`, shellRest(this.namespace, this.selected, container2, this.io().platform), cx);
+  }
+  // The last `logLines` lines of the chosen container (at first: the first one not ready, else the first main one).
+  // Before the pod's containers are known there is nothing to ask; loadDetail calls this once they are. The reply
+  // is used only while the same pod, cluster and namespace are shown and no newer load has started. A container with
+  // nothing to give (not started, no previous run) is a plain note, not an error.
+  async loadLogs(cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    if (!c || !name) return;
+    const containers = this.detail?.model?.name === name ? this.detail.model.containers : [];
+    const container2 = this.logs?.container ?? (containers.find((x) => !x.ready) ?? containers.find((x) => x.kind === "main") ?? containers[0])?.name;
+    if (!container2) return;
+    const previous = this.logs?.previous ?? false;
+    const ns = this.namespace;
+    const place = this.placeKey();
+    const seq = ++this.logSeq;
+    const lines = logLinesOf(this.settings);
+    this.logs = { container: container2, previous, loading: true, lines: this.logs?.lines ?? [], cut: this.logs?.cut ?? false, note: null, error: null };
+    cx.notify();
+    const current = () => seq === this.logSeq && this.selected === name && this.placeKey() === place;
+    try {
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, logsCall(ns, name, container2, lines, previous), { container: container2, object: name });
+      if (!current()) return;
+      if (r.ok) {
+        const text = logText(r.stdout, lines);
+        this.logs.lines = text.lines;
+        this.logs.cut = text.cut;
+        if (text.lines.length > 0) this.logScroll.scroll_to_item(text.lines.length - 1);
+      } else if (r.error.kind === "no-logs" || r.error.kind === "no-previous") {
+        this.logs.lines = [];
+        this.logs.cut = false;
+        this.logs.note = r.error.text;
+      } else this.logs.error = r.error.text;
+    } catch (err) {
+      if (current()) this.logs.error = msg3(err);
+    } finally {
+      if (current()) this.logs.loading = false;
+      cx.notify();
+    }
   }
   // The panel's ×.
   closeDetail(cx) {
@@ -1426,26 +1852,29 @@ var K8s = class extends View {
   dropDetail() {
     this.selected = null;
     this.detail = null;
+    this.selectedKind = "pod";
     this.detailSeq++;
+    this.dropPanelState();
   }
   // The selected pod's JSON, then its events, one call after the other. Each reply is used only while the same pod is
   // selected in the same cluster and namespace and no newer load has started. A failed call or text that doesn't
   // parse shows in the panel; the table, its rows and its error are not touched. ⟳ keeps the pod shown until the
   // new one comes.
   async loadDetail(cx) {
+    if (this.selectedKind === "deployment") return this.loadDeployment(cx);
     const c = this.cluster();
     const name = this.selected;
     if (!c || !name) return;
     const ns = this.namespace;
     const place = this.placeKey();
     const seq = ++this.detailSeq;
-    const kept = this.detail?.model?.name === name ? this.detail : null;
-    this.detail = { loading: true, model: kept?.model ?? null, events: kept?.events ?? null, error: null };
+    const kept = this.detail?.kind !== "deployment" && this.detail?.model?.name === name ? this.detail : null;
+    this.detail = { loading: true, model: kept?.model ?? null, events: kept?.events ?? null, error: null, deployment: kept?.deployment ?? null, rs: kept?.rs ?? null };
     cx.notify();
-    const current = () => seq === this.detailSeq && this.selected === name && this.placeKey() === place;
+    const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === "pod" && this.placeKey() === place;
     const at = { ...c, namespace: ns };
     try {
-      const r = await runKubectl(this.io(), this.settings, at, podCall(ns, name));
+      const r = await runKubectl(this.io(), this.settings, at, podCall(ns, name), { object: name });
       if (!current()) return;
       if (!r.ok) {
         this.detail.error = r.error.text;
@@ -1453,13 +1882,60 @@ var K8s = class extends View {
       }
       this.detail.model = podDetail(r.stdout);
       cx.notify();
+      if (this.panelTab === "logs" && this.logs === null) this.run(cx, (cx2) => this.loadLogs(cx2));
       const e = await runKubectl(this.io(), this.settings, at, eventsCall(ns, name));
       if (!current()) return;
-      if (!e.ok) {
-        this.detail.error = e.error.text;
+      if (!e.ok) this.detail.error = e.error.text;
+      else this.detail.events = parseEvents(e.stdout);
+      const owner = this.detail.model.owner;
+      if (owner?.kind !== "ReplicaSet") this.detail.deployment = null;
+      else if (this.detail.rs !== owner.name) {
+        const o = await runKubectl(this.io(), this.settings, at, rsOwnerCall(ns, owner.name));
+        if (!current()) return;
+        const found = o.ok ? /^Deployment\/(.+)$/.exec(o.stdout.trim()) : null;
+        this.detail.deployment = found ? found[1] : null;
+        if (o.ok) this.detail.rs = owner.name;
+      }
+    } catch (err) {
+      if (current()) this.detail.error = msg3(err);
+    } finally {
+      if (current()) this.detail.loading = false;
+      cx.notify();
+    }
+  }
+  // The selected deployment's JSON, then its pods (by its selector) and its events, one call after the other, under
+  // loadDetail's rules: a reply is used only while the same deployment is selected in the same cluster and namespace.
+  async loadDeployment(cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    if (!c || !name) return;
+    const ns = this.namespace;
+    const place = this.placeKey();
+    const seq = ++this.detailSeq;
+    const kept = this.detail?.kind === "deployment" && this.detail.model?.name === name ? this.detail : null;
+    this.detail = { kind: "deployment", loading: true, model: kept?.model ?? null, pods: kept?.pods ?? null, events: kept?.events ?? null, error: null };
+    cx.notify();
+    const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === "deployment" && this.placeKey() === place;
+    const at = { ...c, namespace: ns };
+    try {
+      const r = await runKubectl(this.io(), this.settings, at, deploymentCall(ns, name), { object: name });
+      if (!current()) return;
+      if (!r.ok) {
+        this.detail.error = r.error.text;
         return;
       }
-      this.detail.events = parseEvents(e.stdout);
+      this.detail.model = deploymentDetail(r.stdout);
+      cx.notify();
+      if (this.detail.model.selector) {
+        const p = await runKubectl(this.io(), this.settings, at, podsBySelectorCall(ns, this.detail.model.selector));
+        if (!current()) return;
+        if (!p.ok) this.detail.error = p.error.text;
+        else this.detail.pods = sortPods(parsePods(p.stdout), /* @__PURE__ */ new Map());
+      } else this.detail.pods = [];
+      const e = await runKubectl(this.io(), this.settings, at, eventsCall(ns, name, "Deployment"));
+      if (!current()) return;
+      if (!e.ok) this.detail.error = e.error.text;
+      else this.detail.events = parseEvents(e.stdout);
     } catch (err) {
       if (current()) this.detail.error = msg3(err);
     } finally {
@@ -1566,9 +2042,12 @@ var K8s = class extends View {
       const before = new Map(this.rows.pods.map((p) => [p.name, p.restarts]));
       this.prevRestarts = before;
       this.rows.pods = sortPods(list2, before);
-      if (this.selected && this.detail) this.detail.gone = !list2.some((p) => p.name === this.selected);
+      if (this.selected && this.detail && this.selectedKind === "pod") this.detail.gone = !list2.some((p) => p.name === this.selected);
       setShared2(BADGE_KEY, podBadge(list2));
-    } else this.rows[kind] = list2;
+    } else {
+      this.rows[kind] = list2;
+      if (kind === "deployments" && this.selected && this.detail && this.selectedKind === "deployment") this.detail.gone = !list2.some((d) => d.name === this.selected);
+    }
     this.loaded[kind] = true;
   }
   // While hidden: the pods list only, for the Pages badge (the rows aren't touched). A failed check clears the badge
@@ -1594,11 +2073,11 @@ var K8s = class extends View {
   }
   // ---- drawing ----
   button(t, id, label, onClick, { primary = false, enabled = true, tip } = {}) {
-    return h_flex6().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
+    return h_flex8().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
   }
   // No cluster yet: what to do first.
   noClusters(t) {
-    return v_flex7().id("k8s-no-clusters").flex_1().min_w(0).p(24).gap(6).child(div7().text_size(18).font_semibold().child("Kubernetes")).child(div7().text_size(12.5).text_color(t.dim).child("No clusters yet: add one in Settings"));
+    return v_flex9().id("k8s-no-clusters").flex_1().min_w(0).p(24).gap(6).child(div9().text_size(18).font_semibold().child("Kubernetes")).child(div9().text_size(12.5).text_color(t.dim).child("No clusters yet: add one in Settings"));
   }
   body(t) {
     if (this.tab === "pods") return podsTable(this, t);
@@ -1609,17 +2088,22 @@ var K8s = class extends View {
   main(t) {
     if (this.tab === "settings") return settingsTab(this, t);
     if (!this.cluster()) return this.noClusters(t);
-    const panel = this.tab === "pods" && this.selected !== null;
-    return v_flex7().id("k8s-main").flex_1().min_w(0).min_h(0).on_size_change((size, cx) => {
+    const panel = this.selected !== null && this.tab === (this.selectedKind === "deployment" ? "deployments" : "pods");
+    return v_flex9().id("k8s-main").flex_1().min_w(0).min_h(0).on_size_change((size, cx) => {
       if (Math.abs((size?.width ?? 0) - (this.mainW ?? 0)) > 2) {
         this.mainW = size.width;
         cx.notify();
       }
-    }).child(header(this, t)).when(!panel, (el) => el.child(this.body(t))).when(panel, (el) => el.child(h_flex6().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch().child(this.body(t)).child(detailPanel(this, t))));
+    }).child(header(this, t)).when(!panel, (el) => el.child(this.body(t))).when(panel, (el) => el.child(h_flex8().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch().child(this.body(t)).child(detailPanel(this, t))));
   }
-  render() {
+  render(cx) {
     const t = theme();
-    return div7().id("dock-k8s").relative().flex().flex_row().size_full().min_h(0).bg(t.background).text_color(t.foreground).child(sidebar(this, t)).child(this.main(t)).when(this.menu !== null && this.tab !== "settings" && this.cluster() !== null, (el) => el.child(switchMenu(this, t)));
+    try {
+      this.mono = cx?.theme?.()?.typography?.mono || "monospace";
+    } catch {
+      this.mono = "monospace";
+    }
+    return div9().id("dock-k8s").relative().flex().flex_row().size_full().min_h(0).bg(t.background).text_color(t.foreground).child(sidebar(this, t)).child(this.main(t)).when(this.menu !== null && this.tab !== "settings" && this.cluster() !== null, (el) => el.child(switchMenu(this, t)));
   }
 };
 var targetOf = (c) => `${c.kubeconfig || ""}
