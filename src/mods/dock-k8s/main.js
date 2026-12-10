@@ -32,6 +32,8 @@ const MOD = "dock-k8s";
 const BADGE_KEY = `dock.page.badge.${MOD}`;
 const VIEW_STORE = "dock-k8s.view"; // this PC's last cluster, and the namespace last shown per cluster
 const TICK_MS = 30000; // how often k8s.json is read again for hand edits
+const FAST_MS = 2000; // after a restart went through, the refresh comes this often…
+const FAST_FOR_MS = 20000; // …for this long, so the old pod going and the new one starting are seen
 const LOOP_MS = 1000; // the refresh loop's tick (dueAction decides what each one does)
 // One refresh by tab: the kinds asked for, in order (one call each, one after another).
 const REFRESH = { overview: ["pods", "deployments", "events"], pods: ["pods", "events"], deployments: ["deployments", "events"], events: ["events"], settings: [] };
@@ -80,6 +82,7 @@ export default class K8s extends View {
     // panel's other tab and × all drop it.
     this.confirm = null;
     this.acting = false; // the confirmed write is running
+    this.fastUntil = 0; // ms: until then the refresh comes every FAST_MS and reloads the panel too (after a restart)
     this.logSeq = 0; // the latest logs load; an older one that answers later is dropped
     this.mono = "monospace"; // the theme's code face, read in render
     this.mainW = null; // the main area's width, measured when drawn: the pod table keeps the columns that fit
@@ -587,6 +590,7 @@ export default class K8s extends View {
     this.prevRestarts = new Map();
     this.loadedAt = null;
     this.error = null;
+    this.fastUntil = 0;
     this.dropDetail();
     setShared(BADGE_KEY, null);
   }
@@ -730,7 +734,7 @@ export default class K8s extends View {
   // Another container's logs: the text shown goes at once (it was the other container's).
   setLogContainer(name, cx) {
     if (!this.logs || this.logs.container === name) return;
-    this.logs = { ...this.logs, container: name, lines: [], cut: false, note: null, error: null };
+    this.logs = { ...this.logs, container: name, lines: [], cut: false, note: null, error: null, loadedAt: null };
     this.logSeq++; // a reply still coming is the other container's
     this.run(cx, (cx) => this.loadLogs(cx));
     cx.notify();
@@ -739,7 +743,7 @@ export default class K8s extends View {
   // The container's previous run (kubectl logs --previous), or back to the current one.
   toggleLogPrevious(cx) {
     if (!this.logs) return;
-    this.logs = { ...this.logs, previous: !this.logs.previous, lines: [], cut: false, note: null, error: null };
+    this.logs = { ...this.logs, previous: !this.logs.previous, lines: [], cut: false, note: null, error: null, loadedAt: null };
     this.logSeq++; // a reply still coming is the other run's
     this.run(cx, (cx) => this.loadLogs(cx));
     cx.notify();
@@ -770,6 +774,15 @@ export default class K8s extends View {
     this.panelMessage = null;
     this.confirm = this.confirmFor("restart-deployment", name);
     cx.notify();
+  }
+
+  // The pod to offer when the selected one is gone: the newest other pod of the same owner (its replacement after
+  // a restart), or null.
+  replacementPod() {
+    const owner = this.detail?.model?.owner;
+    if (this.selectedKind !== "pod" || !this.detail?.gone || !owner) return null;
+    const same = this.rows.pods.filter((p) => p.name !== this.selected && p.owner?.kind === owner.kind && p.owner?.name === owner.name);
+    return same.sort((a, b) => (a.created < b.created ? 1 : a.created > b.created ? -1 : 0))[0]?.name ?? null;
   }
 
   cancelConfirm(cx) {
@@ -811,6 +824,11 @@ export default class K8s extends View {
     if (this.confirm === k) this.confirm = null;
     this.panelMessage = result; // it names the object, so it reads right on whatever panel is open now
     this.refreshNow(cx);
+    if (result.ok) {
+      // What happens next is the point: the panel loads again now, and for a while the refresh comes quickly.
+      this.fastUntil = this.now() + FAST_FOR_MS;
+      if (this.selected) this.run(cx, (cx) => this.loadDetail(cx));
+    }
     cx.notify();
   }
 
@@ -859,7 +877,7 @@ export default class K8s extends View {
     const place = this.placeKey();
     const seq = ++this.logSeq;
     const lines = logLinesOf(this.settings);
-    this.logs = { container, previous, loading: true, lines: this.logs?.lines ?? [], cut: this.logs?.cut ?? false, note: null, error: null };
+    this.logs = { container, previous, loading: true, lines: this.logs?.lines ?? [], cut: this.logs?.cut ?? false, note: null, error: null, loadedAt: this.logs?.loadedAt ?? null };
     cx.notify();
     const current = () => seq === this.logSeq && this.selected === name && this.placeKey() === place;
     try {
@@ -869,11 +887,13 @@ export default class K8s extends View {
         const text = logText(r.stdout, lines);
         this.logs.lines = text.lines;
         this.logs.cut = text.cut;
+        this.logs.loadedAt = this.now();
         if (text.lines.length > 0) this.logScroll.scroll_to_item(text.lines.length - 1); // the rows are the scroll area's children
       } else if (r.error.kind === "no-logs" || r.error.kind === "no-previous") {
         this.logs.lines = [];
         this.logs.cut = false;
         this.logs.note = r.error.text;
+        this.logs.loadedAt = this.now();
       } else this.logs.error = r.error.text;
     } catch (err) {
       if (current()) this.logs.error = msg(err);
@@ -913,7 +933,8 @@ export default class K8s extends View {
     const kept = this.detail?.kind !== "deployment" && this.detail?.model?.name === name ? this.detail : null;
     // deployment: the Deployment behind the pod's ReplicaSet (null: none, or not known); rs: the ReplicaSet whose
     // owner was asked (once per pod: ⟳ doesn't ask again unless that lookup failed).
-    this.detail = { loading: true, model: kept?.model ?? null, events: kept?.events ?? null, error: null, deployment: kept?.deployment ?? null, rs: kept?.rs ?? null };
+    this.detail = { loading: true, model: kept?.model ?? null, events: kept?.events ?? null, error: null, deployment: kept?.deployment ?? null, rs: kept?.rs ?? null,
+      gone: kept?.gone ?? false, loadedAt: kept?.loadedAt ?? null };
     cx.notify();
     const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === "pod" && this.placeKey() === place;
     const at = { ...c, namespace: ns };
@@ -922,6 +943,7 @@ export default class K8s extends View {
       if (!current()) return;
       if (!r.ok) { this.detail.error = r.error.text; return; }
       this.detail.model = podDetail(r.stdout);
+      this.detail.loadedAt = this.now();
       cx.notify();
       if (this.panelTab === "logs" && this.logs === null) this.run(cx, (cx) => this.loadLogs(cx)); // Logs was shown before the containers were known
       const e = await runKubectl(this.io(), this.settings, at, eventsCall(ns, name));
@@ -956,7 +978,8 @@ export default class K8s extends View {
     const place = this.placeKey();
     const seq = ++this.detailSeq;
     const kept = this.detail?.kind === "deployment" && this.detail.model?.name === name ? this.detail : null;
-    this.detail = { kind: "deployment", loading: true, model: kept?.model ?? null, pods: kept?.pods ?? null, events: kept?.events ?? null, error: null };
+    this.detail = { kind: "deployment", loading: true, model: kept?.model ?? null, pods: kept?.pods ?? null, events: kept?.events ?? null, error: null,
+      gone: kept?.gone ?? false, loadedAt: kept?.loadedAt ?? null };
     cx.notify();
     const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === "deployment" && this.placeKey() === place;
     const at = { ...c, namespace: ns };
@@ -965,6 +988,7 @@ export default class K8s extends View {
       if (!current()) return;
       if (!r.ok) { this.detail.error = r.error.text; return; }
       this.detail.model = deploymentDetail(r.stdout);
+      this.detail.loadedAt = this.now();
       cx.notify();
       if (this.detail.model.selector) {
         const p = await runKubectl(this.io(), this.settings, at, podsBySelectorCall(ns, this.detail.model.selector));
@@ -1007,14 +1031,18 @@ export default class K8s extends View {
       return;
     }
     const now = this.now();
+    const fast = now < this.fastUntil; // a restart just went through
+    const refreshMs = refreshSecondsOf(this.settings) * 1000;
     const action = dueAction({
       shown, wasShown: this.wasShown, now, lastFullAt: this.lastFullAt, lastBadgeAt: this.lastBadgeAt,
-      refreshMs: refreshSecondsOf(this.settings) * 1000, checkHidden: this.settings.checkHidden !== false, busy: this.busy,
+      refreshMs: fast ? Math.min(FAST_MS, refreshMs) : refreshMs, checkHidden: this.settings.checkHidden !== false, busy: this.busy,
     });
     this.wasShown = shown;
     if (action === "full") {
       this.lastFullAt = now;
       cx.spawn(async (cx) => this.refresh(cx));
+      // The panel follows too while the restart plays out (a pod that is gone has nothing more to load).
+      if (fast && this.selected && this.detail && !this.detail.gone && !this.detail.loading) cx.spawn(async (cx) => this.loadDetail(cx));
     } else if (action === "badge") {
       this.lastBadgeAt = now;
       cx.spawn(async (cx) => this.badgeCheck(cx));

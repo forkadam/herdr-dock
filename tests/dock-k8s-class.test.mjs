@@ -2134,3 +2134,88 @@ test("a pod that is gone when its panel loads is named", async () => {
   await p.openPod("web-1", cx);
   assert.equal(p.detail.error, "web-1 is already gone");
 });
+
+// ---- after Adam's first real restart (2026-12-10): the panel says what is going on ----
+test("the pod panel's first line is the pod's status and ready count, from the table's row", async () => {
+  let crash = false;
+  const { p, advance } = await podsPage((verb, ns, args) => (verb === "pods" ? ok(pods(POD("web-1", crash ? CRASH : RUN), POD("api-1"))) : detailAnswer(verb, ns, args)));
+  await p.openPod("web-1", cx);
+  assert.ok(confirmTexts(p).includes("Running · 1/1 ready"));
+  crash = true;
+  advance(11000); p.tick(cx); await cx.last; // the next refresh: the line follows the row, no panel reload needed
+  assert.ok(confirmTexts(p).includes("CrashLoopBackOff · 0/1 ready"));
+});
+
+test("after a restart the panel loads again at once and the page refreshes every 2 s for 20 s", async () => {
+  const { p, log, advance } = await logsPage((_v, _ns, args) => (isDelete(args) ? ok("deleted") : null));
+  p.askRestartPod(cx);
+  const from = mark();
+  await p.runConfirm(cx);
+  await drain(from);
+  const after = log.slice(log.findIndex((l) => l.includes(" delete ")) + 1);
+  assert.ok(after.some((l) => l.includes(" get pods ")), after.join("\n"));
+  assert.ok(after.some((l) => l.includes(" get pod web-1 ")), after.join("\n")); // the panel too
+  const step = async (ms) => { log.length = 0; advance(ms); const m = mark(); p.tick(cx); await drain(m); return log.join("\n"); };
+  assert.equal(await step(1000), ""); // not yet
+  const quick = await step(1100);
+  assert.ok(quick.includes(" get pods ") && quick.includes(" get pod web-1 "), quick);
+  assert.ok((await step(2100)).includes(" get pods "));
+  await step(20000); // the 20 s are over: back to the 10 s refresh
+  assert.equal(await step(2100), "");
+  assert.ok((await step(8000)).includes(" get pods "));
+});
+
+test("a refused restart doesn't start the quick refreshes", async () => {
+  const { p, log, advance } = await logsPage((_v, _ns, args) => (isDelete(args) ? FORBIDDEN : null));
+  p.askRestartPod(cx);
+  const from = mark();
+  await p.runConfirm(cx);
+  await drain(from);
+  log.length = 0; advance(2100); const m = mark(); p.tick(cx); await drain(m);
+  assert.deepEqual(log, []);
+});
+
+test("a pod that is gone offers the newest pod of the same owner", async () => {
+  let replaced = false;
+  const NEW = POD("web-9").replace("2026-01-01T00:00:00Z", "2026-06-01T11:59:00Z");
+  const { p, advance } = await podsPage((verb, ns, args) => (verb === "pods" ? ok(replaced ? pods(NEW, POD("web-5"), POD("api-1").replace("web-66b", "api-77c")) : pods(POD("web-1"), POD("api-1"))) : detailAnswer(verb, ns, args)));
+  await p.openPod("web-1", cx);
+  assert.ok(!confirmTexts(p).includes("Open web-9"));
+  replaced = true;
+  advance(11000); p.tick(cx); await cx.last;
+  const shown = confirmTexts(p);
+  assert.ok(shown.includes("This pod is gone from the namespace") && shown.includes("Newest pod of ReplicaSet web-66b") && shown.includes("Open web-9"), shown);
+  const from = mark();
+  handlers()["k8s-open-replacement:on_click"]({}, cx);
+  await drain(from);
+  assert.equal(p.selected, "web-9");
+  assert.equal(p.detail.model.name, "web-9");
+});
+
+test("the panel's title row says Loading… while it loads and how long ago it loaded", async () => {
+  let release = null;
+  const { p, advance } = await podsPage((verb, ns, args) => (verb === "pod" && release ? release.then(() => ok(POD_JSON("web-1"))) : detailAnswer(verb, ns, args)));
+  await p.openPod("web-1", cx);
+  advance(5000);
+  assert.ok(confirmTexts(p).includes("loaded 5s ago"));
+  let go;
+  release = new Promise((r) => { go = r; });
+  const again = p.reloadDetail(cx);
+  const during = confirmTexts(p);
+  assert.ok(during.includes("Loading…") && !during.includes("loaded 5s ago"), during);
+  go();
+  await again;
+  assert.ok(confirmTexts(p).includes("loaded 0s ago"));
+});
+
+test("the deployment panel and the Logs tab say when they loaded too", async () => {
+  const d = await depsPage();
+  await d.p.openDeployment("web", cx);
+  d.advance(3000);
+  assert.ok(confirmTexts(d.p).includes("loaded 3s ago"));
+  const l = await logsPage();
+  l.p.showPanelTab("logs", cx);
+  await cx.last;
+  l.advance(4000);
+  assert.ok(confirmTexts(l.p).includes("loaded 4s ago"));
+});
