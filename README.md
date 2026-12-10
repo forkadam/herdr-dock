@@ -181,7 +181,7 @@ time, for the whole window (not per space or tab), so a page is never open twice
   first), as cards; click one to go to it. Its Pages badge counts the agents that need you.
 - **Notes** (`dock-notes`) keeps quick notes and a to-do list as Markdown files in a folder you pick, for you and
   your agents. Its Pages badge is the number of open to-dos. See [Notes page](#notes-page).
-- **Kubernetes** (`dock-k8s`) shows a cluster's pods, deployments and events (read-only, through `kubectl`), with a
+- **Kubernetes** (`dock-k8s`) shows a cluster's pods, deployments, events and pod logs through `kubectl`, and restarts a pod or a deployment when you confirm it, with a
   pod's detail beside them. Its Pages badge counts the pods that need a look. See [Kubernetes page](#kubernetes-page).
 - A page mod gets `props().dockRegion === "pages"`. It may show a badge in the Pages bar by setting the shared key
   `dock.page.badge.<its mod id>` (a number, a short string, or `{ "count": 3, "tone": "bad" | "warn" | "info" }`), and can call `showTerminal()` (`src/mods/_page.js`)
@@ -557,7 +557,7 @@ them when you say "put that in my notes" or "add a to-do: ...". Obsidian is opti
 ## Kubernetes page
 
 `dock-k8s` is a dock page for looking at a Kubernetes cluster through `kubectl`: pods, deployments and events of one
-namespace, read-only. It needs `kubectl` on the PC (or its path in the settings) and a kubeconfig that already works.
+namespace, a pod's logs, and a restart of a pod or a deployment when you confirm it. It needs `kubectl` on the PC (or its path in the settings) and a kubeconfig that already works.
 
 - **Add it** on a PC in the Dock layout dialog (Pages section), like Overview. It isn't in the shared config.
 - **Tabs**: **Overview**, **Pods**, **Deployments**, **Events** and **Settings**. With no cluster yet, Settings opens
@@ -572,7 +572,26 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
   - **Pod detail**: a click on a pod opens a panel beside the table: owner, node, IP, QoS, start time, conditions,
     each container (init and sidecar containers first, labelled so; image, state, reason, ready, restarts, the last
     termination's reason and exit code) and the pod's events. It loads on the click and on its ⟳, not on the refresh
-    tick; a failed load shows in the panel, and so does a pod that has gone from the namespace since.
+    tick; a failed load shows in the panel, and so does a pod that has gone from the namespace since. The panel is
+    wider on a page where the whole pod table still fits beside it.
+  - **Logs** (the pod panel's second tab): the last `logLines` lines of one container, newest at the bottom and in
+    view, long lines wrapped. A button per container picks it (at first the first one that isn't ready, else the
+    first main one); **Previous run** shows the run before the container's last restart. A container that hasn't
+    started, or has no previous run, says so in one line. The text loads when the tab is first shown, on a container
+    or Previous change and on the panel's ⟳, never on the refresh tick; it is cut to 256 KiB and 2000 characters a
+    line, and stays in the page (never in a file or the shared state). **Follow in terminal** opens a Herdr terminal
+    tab named `logs <pod>` running `kubectl logs -f` for that container.
+  - **Shell** (on each running container in the pod's Detail): a terminal tab named `sh <pod>` running
+    `kubectl exec -it` in that container, with bash when it has one, else sh (on Windows: sh).
+  - **Restart pod** deletes the pod (`kubectl delete pod <name> --wait=false`) so its controller starts another; for
+    a pod with no controller the button reads **Delete pod** and the confirm says it won't come back. **Restart
+    deployment** (shown when the pod's ReplicaSet belongs to a Deployment, and on a deployment's own panel) runs
+    `kubectl rollout restart`. Each opens a confirm in the panel that names the object, the namespace and the
+    cluster; the call runs once, only from that confirm's button, and the panel then says how it went (no
+    permission, already gone, or done). Another pod, namespace, cluster or tab closes an open confirm.
+  - **Deployment detail**: a click on a deployment opens its panel: replicas, strategy, images, conditions, its pods
+    (a click opens that pod on Pods), its events and **Restart deployment**. Beside it on a narrow page the table
+    keeps NAME and READY.
 - **One cluster at a time**, with one namespace shown. The header has a cluster menu and a namespace menu (the
   cluster's default namespace to start; the namespaces `kubectl` lists, or type one when the cluster forbids listing
   them; when listing fails otherwise, the default and the shown namespace, asked again on ⟳ and after the next
@@ -606,13 +625,15 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
 - **The page never changes kubectl's state.** Every call to a cluster carries `--context` and `--request-timeout`, so
   another terminal's current context is untouched; listing contexts (`config get-contexts`) isn't tied to a context
   and uses a call timeout instead. It never runs `config use-context` or any `config set-*`, and never
-  writes a kubeconfig. It only reads (`get`, `config get-contexts` and the like).
+  writes a kubeconfig. Its only writes to a cluster are the two restarts above, each behind its confirm; everything
+  else reads (`get`, `logs`, `config get-contexts` and the like). A terminal tab it opens carries the same
+  `--kubeconfig` and `--context`.
 - **Settings** (one **Save** and one **Revert**; **Open k8s.json** opens the file):
   - **Clusters**: each with its context, namespace and kubeconfig, **Edit** and **Remove**. **Edit** opens the Add
     box on that cluster's name and default namespace (**Change context…** goes back to picking a kubeconfig and
     context); **Done** puts it back in the same place with the same id, and **Save** writes it. A name already used
     by another cluster is refused.
-  - **Refresh every (s)** (at least 3), **Check while hidden**, **kubectl timeout (s)** (1 to 120) and **kubectl
+  - **Refresh every (s)** (at least 3), **Log lines** (10 to 5000), **Check while hidden**, **kubectl timeout (s)** (1 to 120) and **kubectl
     path** (`kubectl` from PATH, or a full path). Save is refused
     with the problem shown while a field is wrong. A number outside those bounds written into `k8s.json` by hand is
     used as the nearest bound.
@@ -620,8 +641,10 @@ namespace, read-only. It needs `kubectl` on the PC (or its path in the settings)
     offers **Load file** or **Keep editing**, and a save over the changed file is refused. A file that isn't valid
     JSON is shown with its error and never overwritten.
 - **Commands** (`herdr-app do dock-k8s.<name>`, or a key in `keys.json`): `tab-overview`, `tab-pods`,
-  `tab-deployments`, `tab-events`, `tab-settings`; on Pods, `next` and `prev` open the next or previous pod in the
-  table and bring its row into view; `close` closes the pod's panel; `refresh` is ⟳.
+  `tab-deployments`, `tab-events`, `tab-settings`; on Pods and Deployments, `next` and `prev` open the next or previous
+  row's panel and bring the row into view; `close` closes the panel; `refresh` is ⟳. With a pod's panel open:
+  `detail` and `logs` (its tabs), `logs-container` (the next container), `logs-previous`. `restart` opens the panel's
+  restart confirm and `cancel` closes it; no command answers a confirm yes.
 - **Where it lives** (per PC, never in git or `config/dock.json`): `<app home>/herdr-dock/k8s.json`. The page reads it
   again when it changes, so editing it by hand works. Every key, with its default:
 
