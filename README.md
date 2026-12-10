@@ -569,10 +569,13 @@ namespace, a pod's logs, and a restart of a pod or a deployment when you confirm
     The Pods and Events tables show the columns that fit the page's width: on a narrow page (the browser open
     beside it) Pods drops NODE, OWNER, AGE, RESTARTS and READY in that order, and Events drops TYPE and COUNT.
     Events draws 300 rows at most and says how many there are; search narrows them.
-  - **Pod detail**: a click on a pod opens a panel beside the table: owner, node, IP, QoS, start time, conditions,
+  - **Pod detail**: a click on a pod opens a panel beside the table: its status and ready count (the table row's, so
+    it follows every refresh), owner, node, IP, QoS, start time, conditions,
     each container (init and sidecar containers first, labelled so; image, state, reason, ready, restarts, the last
     termination's reason and exit code) and the pod's events. It loads on the click and on its ⟳, not on the refresh
-    tick; a failed load shows in the panel, and so does a pod that has gone from the namespace since. The panel is
+    tick; a failed load shows in the panel, and so does a pod that has gone from the namespace since, with a button
+    that opens the newest pod of the same owner (its replacement after a restart). Under the title the panel says
+    "Loading…" while it loads and then how long ago it loaded. The panel is
     wider on a page where the whole pod table still fits beside it.
   - **Logs** (the pod panel's second tab): the last `logLines` lines of one container, newest at the bottom and in
     view, long lines wrapped. A button per container picks it (at first the first one that isn't ready, else the
@@ -588,7 +591,9 @@ namespace, a pod's logs, and a restart of a pod or a deployment when you confirm
     deployment** (shown when the pod's ReplicaSet belongs to a Deployment, and on a deployment's own panel) runs
     `kubectl rollout restart`. Each opens a confirm in the panel that names the object, the namespace and the
     cluster; the call runs once, only from that confirm's button, and the panel then says how it went (no
-    permission, already gone, or done). Another pod, namespace, cluster or tab closes an open confirm.
+    permission, already gone, or done). After one that went through, the panel loads again at once and for 20
+    seconds the page refreshes every 2 seconds, panel included, so the old pod terminating and the new one starting
+    show as they happen. Another pod, namespace, cluster or tab closes an open confirm.
   - **Deployment detail**: a click on a deployment opens its panel: replicas, strategy, images, conditions, its pods
     (a click opens that pod on Pods), its events and **Restart deployment**. Beside it on a narrow page the table
     keeps NAME and READY.
