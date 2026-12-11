@@ -1,6 +1,6 @@
 // src/mods/dock-k8s/main.js
-import { View, div as div9 } from "gpui-kit";
-import { h_flex as h_flex8, v_flex as v_flex9, InputState, ScrollHandle } from "gpui-base";
+import { View, div as div10 } from "gpui-kit";
+import { h_flex as h_flex9, v_flex as v_flex10, InputState, ScrollHandle } from "gpui-base";
 import { appHome, checking, exec, home, nextCommand, pickFiles, readTextFile, run, setShared as setShared2, theme, window, writeTextFile } from "herdr";
 
 // src/mods/_page.js
@@ -243,6 +243,17 @@ var rsOwnerCall = (ns, rs) => [
 var rolloutRestartCall = (ns, deployment) => ["rollout", "restart", "deployment/" + deployment, "-n", ns];
 var deploymentCall = (ns, name) => ["get", "deployment", name, "-n", ns, "-o", "json"];
 var podsBySelectorCall = (ns, selector) => ["get", "pods", "-n", ns, "-l", selector, "-o", "jsonpath=" + PODS_TEMPLATE];
+var CONFIG_LIST_TEMPLATE = String.raw`{{range .items}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}{{range $k, $v := .binaryData}}{{$k}},{{end}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\n"}}{{end}}`;
+var SECRET_KEYS_TEMPLATE = String.raw`{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}`;
+var KEY_OK = /^[-._a-zA-Z0-9]+$/;
+var configMapsCall = (ns) => ["get", "configmaps", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
+var secretsCall = (ns) => ["get", "secrets", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
+var configMapCall = (ns, name) => ["get", "configmap", name, "-n", ns, "-o", "json"];
+var secretKeysCall = (ns, name) => ["get", "secret", name, "-n", ns, "-o", "go-template=" + SECRET_KEYS_TEMPLATE];
+function secretValueCall(ns, name, key) {
+  if (!KEY_OK.test(String(key ?? ""))) throw new Error("key");
+  return ["get", "secret", name, "-n", ns, "-o", `go-template={{range $k, $v := .data}}{{if eq $k "${key}"}}V{{$v | base64decode}}{{end}}{{end}}`];
+}
 var terminalArgv = (settings, cluster, rest) => [
   settings.kubectl,
   ...cluster.kubeconfig ? ["--kubeconfig", cluster.kubeconfig] : [],
@@ -325,8 +336,8 @@ var parseNamespaces = (stdout) => String(stdout || "").split(/\s+/).filter(Boole
 var BAD_STATUS = ["CrashLoopBackOff", "Error", "Failed", "OOMKilled", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError"];
 var OK_STATUS = ["Running", "Completed", "Succeeded"];
 var num = (s) => s === "" || s === void 0 ? null : Number(s);
-function parseContainers(field2, policies = []) {
-  return field2.split(",").filter(Boolean).map((c, i) => {
+function parseContainers(field3, policies = []) {
+  return field3.split(",").filter(Boolean).map((c, i) => {
     const [ready, restarts, waiting, terminated, exitCode, signal, running] = c.split("|");
     return {
       ready: ready === "true",
@@ -578,6 +589,80 @@ function dueAction({ shown, wasShown, now, lastFullAt, lastBadgeAt, refreshMs, c
   return wasShown ? "clear" : null;
 }
 
+// src/shared/k8s/config.js
+var field = (s) => s === "<no value>" ? "" : s ?? "";
+var byName2 = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+var keysOf = (s) => String(s ?? "").split(",").filter(Boolean);
+function parseConfigList(stdout) {
+  const out = [];
+  for (const raw of String(stdout || "").replace(/\r/g, "").split("\n")) {
+    const f = raw.split("	");
+    if (f.length < 4 || !f[0]) continue;
+    out.push({ name: f[0], type: field(f[1]), keys: keysOf(f[2]), created: field(f[3]) });
+  }
+  return out.sort((a, b) => byName2(a.name, b.name));
+}
+var base64Bytes = (s) => {
+  const t = String(s ?? "").replace(/\s/g, "");
+  return Math.max(0, Math.floor(t.length * 3 / 4) - (t.endsWith("==") ? 2 : t.endsWith("=") ? 1 : 0));
+};
+function configMapDetail(jsonText) {
+  let o;
+  try {
+    o = JSON.parse(jsonText);
+  } catch {
+    throw new Error("configmap: not JSON");
+  }
+  if (!o || typeof o !== "object") throw new Error("configmap: not JSON");
+  const m = o.metadata || {};
+  return {
+    name: m.name ?? "",
+    namespace: m.namespace ?? "",
+    created: m.creationTimestamp ?? "",
+    data: Object.keys(o.data || {}).sort(byName2).map((key) => ({ key, value: String(o.data[key] ?? "") })),
+    binary: Object.keys(o.binaryData || {}).sort(byName2).map((key) => ({ key, bytes: base64Bytes(o.binaryData[key]) }))
+  };
+}
+function secretDetail(stdout) {
+  const f = String(stdout || "").replace(/\r/g, "").split("\n")[0].split("	");
+  if (f.length < 4 || !f[0]) throw new Error("secret: unexpected output");
+  return { name: f[0], type: field(f[1]), created: field(f[2]), keys: keysOf(f[3]).sort(byName2) };
+}
+var secretValueOf = (stdout) => {
+  const s = String(stdout ?? "");
+  return s.startsWith("V") ? { found: true, value: s.slice(1) } : { found: false, value: "" };
+};
+var VALUE_LINES = 20;
+var VALUE_CHARS = 2e3;
+var VALUE_MAX_LINES = 2e3;
+var VALUE_MAX_LINE = 2e3;
+function valueView(text, all) {
+  const s = String(text ?? "");
+  const every = s.replace(/\r/g, "").split("\n");
+  let cut = false;
+  const lines = [];
+  let chars = 0;
+  for (const raw of every) {
+    if (lines.length >= (all ? VALUE_MAX_LINES : VALUE_LINES)) {
+      cut = true;
+      break;
+    }
+    let line2 = raw;
+    if (line2.length > VALUE_MAX_LINE) {
+      line2 = line2.slice(0, VALUE_MAX_LINE - 1) + "\u2026";
+      cut = true;
+    }
+    if (!all && lines.length > 0 && chars + line2.length > VALUE_CHARS) {
+      cut = true;
+      break;
+    }
+    lines.push(line2);
+    chars += line2.length;
+  }
+  return { lines, cut, total: { lines: every.length, chars: s.length } };
+}
+var isBinaryText = (text) => /[�\0]/.test(String(text ?? ""));
+
 // src/mods/dock-k8s/sidebar.js
 import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
@@ -585,7 +670,9 @@ var TABS = [
   { id: "overview", name: "Overview" },
   { id: "pods", name: "Pods" },
   { id: "deployments", name: "Deployments" },
-  { id: "events", name: "Events" }
+  { id: "events", name: "Events" },
+  { id: "configmaps", name: "ConfigMaps" },
+  { id: "secrets", name: "Secrets" }
 ];
 function sidebar(page, t) {
   const warnings = page.rows ? warningsLastHour(page.rows.events, page.now()) : 0;
@@ -644,6 +731,8 @@ var agoOf = (ms2, now) => ms2 ? age(new Date(ms2).toISOString(), now) : "";
 var shownPods = (page) => page.rows.pods.filter((p) => has(page, p.name) && (page.podFilter ? podFilter(page.podFilter)(p) : true));
 var shownDeployments = (page) => page.rows.deployments.filter((d) => has(page, d.name));
 var shownEvents = (page) => page.rows.events.filter((e) => has(page, e.object));
+var shownConfigMaps = (page) => page.rows.configmaps.filter((x) => has(page, x.name));
+var shownSecrets = (page) => page.rows.secrets.filter((x) => has(page, x.name));
 var cell = (col, text, color) => div2().flex_none().min_w(col.min ?? 0).truncate().when(Boolean(col.flex), (el) => el.flex_1()).when(!col.flex, (el) => el.w(col.w)).when(Boolean(col.shrink), (el) => el.flex_shrink_1()).when(Boolean(col.right), (el) => el.text_right()).when(Boolean(color), (el) => el.text_color(color)).child(text);
 function titles(t, cols) {
   return h_flex().h(28).px(12).gap(10).flex_none().items_center().border_b(1).border_color(t.border).text_size(11).text_color(t.dim).children(cols.map((c) => cell(c, c.title)));
@@ -696,7 +785,7 @@ function filterBar(page, t) {
 }
 function podsTable(page, t) {
   const now = page.now();
-  const open = page.selected != null && page.selectedKind !== "deployment";
+  const open = page.selected != null && page.selectedKind === "pod";
   const cols = podCols(page.mainW === null ? open ? 0 : null : page.mainW - (open ? panelWidth(page.mainW) : 0));
   const rows = shownPods(page).map((p) => {
     const color = isBad(p.status) ? bad(t) : isProblem(p, page.prevRestarts.get(p.name)) ? WARN : null;
@@ -754,6 +843,31 @@ function eventsTable(page, t) {
   }
   return list(page, t, "events", cols, rows, page.loaded.events, page.rows.events.length);
 }
+var keysText = (x) => x.keys.length === 0 ? "0" : `${x.keys.length} \xB7 ${x.keys.join(", ")}`;
+var CONFIG_COLS = [
+  { title: "NAME", flex: true, min: 200, get: (x) => x.name },
+  { title: "KEYS", flex: true, min: 160, get: keysText },
+  { title: "AGE", w: 56, right: true, get: (x, now) => age(x.created, now) }
+];
+var SECRET_COLS = [CONFIG_COLS[0], { title: "TYPE", w: 190, get: (x) => x.type }, CONFIG_COLS[1], CONFIG_COLS[2]];
+var CONFIG_SMALL_COLS = [{ title: "NAME", flex: true, min: 120, get: (x) => x.name }];
+var CONFIG_DROP = ["AGE", "TYPE", "KEYS"];
+function configTable(page, t, kind, tab, all, shown, idOf, handle) {
+  const now = page.now();
+  const open = page.selected != null && page.selectedKind === kind;
+  const cols = fitCols(all, CONFIG_DROP, page.mainW === null ? open ? 0 : null : page.mainW - (open ? panelWidth(page.mainW) : 0), CONFIG_SMALL_COLS);
+  const rows = shown.map((x) => row(
+    t,
+    idOf(x.name),
+    cols,
+    cols.map((c) => c.get(x, now)),
+    null,
+    { selected: open && x.name === page.selected, onClick: (cx) => page.run(cx, (cx2) => page.openConfig(kind, x.name, cx2)) }
+  ));
+  return list(page, t, tab, cols, rows, page.loaded[tab], page.rows[tab].length, null, handle ?? null);
+}
+var configMapsTable = (page, t) => configTable(page, t, "configmap", "configmaps", CONFIG_COLS, shownConfigMaps(page), (n3) => `k8s-cm-${n3}`, page.cmScroll);
+var secretsTable = (page, t) => configTable(page, t, "secret", "secrets", SECRET_COLS, shownSecrets(page), (n3) => `k8s-secret-${n3}`, page.secretScroll);
 
 // src/mods/dock-k8s/settings-tab.js
 var input = (t, state) => Input.new(state).h(34).px(10).rounded(8).border_1().border_color(t.input ?? t.border).bg(t.background).text_size(12.8).text_color(t.foreground);
@@ -845,9 +959,12 @@ function ageText(page) {
   const n3 = Math.max(0, Math.floor((page.now() - page.loadedAt) / 1e3));
   return isStale2(page) ? `stale \xB7 ${n3}s ago` : `${n3}s ago`;
 }
+var counted = (n3, what) => `${n3} ${what}${n3 === 1 ? "" : "s"}`;
 function countText(page) {
   if (page.tab === "deployments") return page.loaded.deployments ? `${shownDeployments(page).length} deployments` : "";
   if (page.tab === "events") return page.loaded.events ? `${shownEvents(page).length} events` : "";
+  if (page.tab === "configmaps") return page.loaded.configmaps ? counted(shownConfigMaps(page).length, "config map") : "";
+  if (page.tab === "secrets") return page.loaded.secrets ? counted(shownSecrets(page).length, "secret") : "";
   return page.loaded.pods ? `${page.tab === "pods" ? shownPods(page).length : page.rows.pods.length} pods` : "";
 }
 function switchButton(page, t, id, which, label, shrink) {
@@ -971,7 +1088,7 @@ var LABEL_W = 116;
 var CONDITION_W = 180;
 var heading2 = (t, text) => div8().pt(12).pb(4).flex_none().text_size(11).text_color(t.dim).child(text);
 var line = (t, text, color) => div8().flex_none().text_size(12.5).whitespace_normal().text_color(color ?? t.dim).child(text);
-function field(t, label, value, color) {
+function field2(t, label, value, color) {
   return h_flex7().flex_none().gap(10).items_start().text_size(12.5).child(div8().w(LABEL_W).flex_none().text_color(t.dim).child(label)).child(div8().flex_1().min_w(0).whitespace_normal().text_color(color ?? t.foreground).child(value));
 }
 function startedText(iso, now) {
@@ -982,16 +1099,16 @@ function startedText(iso, now) {
 }
 function statusField(row2, t) {
   const color = isBad(row2.status) ? bad(t) : row2.ready < row2.total && row2.status !== "Completed" ? WARN : null;
-  return field(t, "Status", `${row2.status} \xB7 ${row2.ready}/${row2.total} ready`, color);
+  return field2(t, "Status", `${row2.status} \xB7 ${row2.ready}/${row2.total} ready`, color);
 }
 function podFields(m, t, now, row2) {
   return [
     ...row2 ? [statusField(row2, t)] : [],
-    field(t, "Owner", m.owner ? `${m.owner.kind} ${m.owner.name}` : "none"),
-    field(t, "Node", m.node),
-    field(t, "IP", m.ip),
-    field(t, "QoS", m.qos),
-    field(t, "Started", startedText(m.started, now))
+    field2(t, "Owner", m.owner ? `${m.owner.kind} ${m.owner.name}` : "none"),
+    field2(t, "Node", m.node),
+    field2(t, "IP", m.ip),
+    field2(t, "QoS", m.qos),
+    field2(t, "Started", startedText(m.started, now))
   ];
 }
 function conditions(m, t) {
@@ -1000,7 +1117,7 @@ function conditions(m, t) {
 }
 function container(page, c, t, i) {
   const warn = c.ready ? null : WARN;
-  return v_flex8().id(`k8s-detail-container-${i}`).flex_none().gap(2).pt(6).child(h_flex7().flex_none().gap(8).items_center().child(div8().min_w(0).truncate().text_size(12.5).font_semibold().text_color(warn ?? t.foreground).child(c.name)).when(c.kind === "init" || c.kind === "sidecar", (el) => el.child(div8().flex_none().text_size(11).text_color(t.dim).child(c.kind))).child(div8().flex_1()).when(c.state === "running", (el) => el.child(page.button(t, `k8s-shell-${c.name}`, "Shell", (cx) => page.openShell(c.name, cx), { tip: `Opens a terminal tab with a shell in ${c.name}` })))).child(field(t, "Image", c.image)).child(field(t, "State", c.state, warn)).when(Boolean(c.reason), (el) => el.child(field(t, "Reason", c.reason, warn))).child(field(t, "Ready", c.ready ? "yes" : "no", warn)).child(field(t, "Restarts", String(c.restarts), c.restarts > 0 ? WARN : null)).when(c.lastTermination !== null, (el) => el.child(field(t, "Last termination", c.lastTermination.reason || "unknown", WARN)).child(field(t, "Exit code", String(c.lastTermination.exitCode ?? ""), WARN)));
+  return v_flex8().id(`k8s-detail-container-${i}`).flex_none().gap(2).pt(6).child(h_flex7().flex_none().gap(8).items_center().child(div8().min_w(0).truncate().text_size(12.5).font_semibold().text_color(warn ?? t.foreground).child(c.name)).when(c.kind === "init" || c.kind === "sidecar", (el) => el.child(div8().flex_none().text_size(11).text_color(t.dim).child(c.kind))).child(div8().flex_1()).when(c.state === "running", (el) => el.child(page.button(t, `k8s-shell-${c.name}`, "Shell", (cx) => page.openShell(c.name, cx), { tip: `Opens a terminal tab with a shell in ${c.name}` })))).child(field2(t, "Image", c.image)).child(field2(t, "State", c.state, warn)).when(Boolean(c.reason), (el) => el.child(field2(t, "Reason", c.reason, warn))).child(field2(t, "Ready", c.ready ? "yes" : "no", warn)).child(field2(t, "Restarts", String(c.restarts), c.restarts > 0 ? WARN : null)).when(c.lastTermination !== null, (el) => el.child(field2(t, "Last termination", c.lastTermination.reason || "unknown", WARN)).child(field2(t, "Exit code", String(c.lastTermination.exitCode ?? ""), WARN)));
 }
 function event(e, t, i, now) {
   const warn = e.type === "Warning";
@@ -1037,7 +1154,7 @@ function deploymentPanel(page, t) {
   const m = d.model;
   const now = page.now();
   const r = m?.replicas;
-  const body = () => v_flex8().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div8().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This deployment is gone from the namespace"))).when(Boolean(d.error), (el) => el.child(div8().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div8().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div8().pt(10).flex_none()).child(field(t, "Replicas", `${r.ready}/${r.desired} ready \xB7 ${r.updated} up to date \xB7 ${r.available} available`, r.ready < r.desired ? WARN : null)).child(field(t, "Strategy", m.strategy)).children(m.images.map((image, i) => field(t, i === 0 ? m.images.length > 1 ? "Images" : "Image" : "", image))).child(field(t, "Created", startedText(m.created, now))).child(heading2(t, "CONDITIONS")).children(deploymentConditions(m, t)).child(heading2(t, "PODS")).children(deploymentPods(page, d, t)).child(heading2(t, "EVENTS")).children(eventLines(d, t, now, "deployment")));
+  const body = () => v_flex8().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div8().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This deployment is gone from the namespace"))).when(Boolean(d.error), (el) => el.child(div8().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div8().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div8().pt(10).flex_none()).child(field2(t, "Replicas", `${r.ready}/${r.desired} ready \xB7 ${r.updated} up to date \xB7 ${r.available} available`, r.ready < r.desired ? WARN : null)).child(field2(t, "Strategy", m.strategy)).children(m.images.map((image, i) => field2(t, i === 0 ? m.images.length > 1 ? "Images" : "Image" : "", image))).child(field2(t, "Created", startedText(m.created, now))).child(heading2(t, "CONDITIONS")).children(deploymentConditions(m, t)).child(heading2(t, "PODS")).children(deploymentPods(page, d, t)).child(heading2(t, "EVENTS")).children(eventLines(d, t, now, "deployment")));
   const actions = () => h_flex7().id("k8s-panel-actions").flex_none().px(14).py(8).gap(6).items_center().border_b(1).border_color(t.border).child(page.button(
     t,
     "k8s-restart-deployment",
@@ -1074,6 +1191,66 @@ function detailPanel(page, t) {
   return v_flex8().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border).child(top).child(tabs).when(page.confirm != null, (el) => el.child(confirmBox(page, t))).when(page.confirm == null && m !== null && !logs, (el) => el.child(actions())).when(page.panelMessage != null, (el) => el.child(message(page, t))).when(logs, (el) => el.children(logsTab(page, t))).when(!logs, (el) => el.child(scrollContent("k8s-detail-body", body())));
 }
 
+// src/mods/dock-k8s/config-detail.js
+import { div as div9 } from "gpui-kit";
+import { h_flex as h_flex8, v_flex as v_flex9 } from "gpui-base";
+var DOTS = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+var plural = (n3, what) => `${n3} ${what}${n3 === 1 ? "" : "s"}`;
+function valueBox(page, t, key, text) {
+  const all = page.valueAll.has(key);
+  const v = valueView(text, all);
+  const long = all || v.cut;
+  return v_flex9().flex_none().gap(4).child(v_flex9().flex_none().p(8).rounded(6).bg(t.raised ?? t.selected).font_family(page.mono).text_size(11.5).children(v.lines.map((l) => div9().flex_none().whitespace_normal().child(l === "" ? " " : l)))).when(long, (el) => el.child(h_flex8().flex_none().gap(8).items_center().child(page.button(t, `k8s-cfg-all-${key}`, all ? "Show less" : "Show all", (cx) => page.toggleValueAll(key, cx))).child(div9().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(all && v.cut ? `The first ${v.lines.length} of ${plural(v.total.lines, "line")}; Copy takes all of it` : `${plural(v.total.lines, "line")} \xB7 ${v.total.chars} chars`))));
+}
+var keyBlock = (t, id, key, right, under) => v_flex9().id(id).flex_none().pt(10).gap(4).child(h_flex8().flex_none().gap(6).items_center().child(div9().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(key)).children(right)).children(under);
+function configMapKeys(page, m, t) {
+  return [
+    ...m.data.map(({ key, value }) => keyBlock(
+      t,
+      `k8s-cfg-${key}`,
+      key,
+      [page.button(t, `k8s-cfg-copy-${key}`, page.copied === key ? "Copied" : "Copy", (cx) => page.copyValue(key, cx), { tip: "Copy the whole value" })],
+      [valueBox(page, t, key, value)]
+    )),
+    ...m.binary.map(({ key, bytes }) => keyBlock(t, `k8s-cfg-${key}`, key, [], [line(t, `binary, ${plural(bytes, "byte")}`)]))
+  ];
+}
+function secretKey(page, key, t) {
+  if (!KEY_OK.test(key)) return keyBlock(t, `k8s-sec-${key}`, key, [], [line(t, "This key's name can't be read here")]);
+  const shown = page.secretValues.has(key);
+  const busy = page.secretBusy === key;
+  const note2 = page.secretNote?.key === key ? page.secretNote.text : null;
+  return keyBlock(t, `k8s-sec-${key}`, key, [
+    page.button(
+      t,
+      `k8s-sec-eye-${key}`,
+      busy ? "\u2026" : shown ? "Hide" : "Show",
+      (cx) => shown ? page.hideSecret(key, cx) : page.run(cx, (cx2) => page.revealSecret(key, cx2)),
+      { enabled: shown || page.secretBusy === null, primary: shown, tip: shown ? "Hide this value and forget it" : "Fetch this one key's value and show it" }
+    ),
+    page.button(
+      t,
+      `k8s-sec-copy-${key}`,
+      page.copied === key ? "Copied" : "Copy",
+      (cx) => page.run(cx, (cx2) => page.copySecret(key, cx2)),
+      { enabled: page.secretBusy === null, tip: shown ? "Copy this value" : "Fetch this one key's value and copy it; it isn't shown or kept" }
+    )
+  ], [
+    shown ? valueBox(page, t, key, page.secretValues.get(key)) : line(t, DOTS),
+    ...note2 ? [div9().id(`k8s-sec-note-${key}`).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(note2)] : []
+  ]);
+}
+function configPanel(page, t) {
+  const secret = page.selectedKind === "secret";
+  const what = secret ? "secret" : "config map";
+  const d = page.detail?.kind === page.selectedKind ? page.detail : { loading: false, model: null, error: null };
+  const m = d.model;
+  const now = page.now();
+  const count = m === null ? 0 : secret ? m.keys.length : m.data.length + m.binary.length;
+  const body = () => v_flex9().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div9().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(`This ${what} is gone from the namespace`))).when(Boolean(d.error), (el) => el.child(div9().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div9().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div9().pt(10).flex_none()).children(secret ? [field2(t, "Type", m.type)] : []).child(field2(t, "Created", startedText(m.created, now))).child(field2(t, "Keys", plural(count, "key"))).child(heading2(t, secret ? "KEYS \xB7 VALUES HIDDEN UNTIL SHOWN" : "DATA")).when(count === 0, (x) => x.child(line(t, "No keys"))).children(secret ? m.keys.map((key) => secretKey(page, key, t)) : configMapKeys(page, m, t)));
+  return v_flex9().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border).child(titleRow(page, t, d.loading ? "Loading\u2026" : `Load this ${what} again`)).child(h_flex8().id("k8s-panel-when").h(28).px(14).flex_none().items_center().border_b(1).border_color(t.border).child(loadedText(page, t, d))).child(scrollContent("k8s-detail-body", body()));
+}
+
 // src/mods/dock-k8s/main.js
 var MOD = "dock-k8s";
 var BADGE_KEY = `dock.page.badge.${MOD}`;
@@ -1082,11 +1259,26 @@ var TICK_MS = 3e4;
 var FAST_MS = 2e3;
 var FAST_FOR_MS = 2e4;
 var LOOP_MS = 1e3;
-var REFRESH = { overview: ["pods", "deployments", "events"], pods: ["pods", "events"], deployments: ["deployments", "events"], events: ["events"], settings: [] };
-var CALLS = { pods: podsCall, deployments: deploymentsCall, events: (ns) => eventsCall(ns) };
-var PARSE = { pods: parsePods, deployments: parseDeployments, events: parseEvents };
-var emptyRows = () => ({ pods: [], deployments: [], events: [] });
-var noneLoaded = () => ({ pods: false, deployments: false, events: false });
+var REFRESH = {
+  overview: ["pods", "deployments", "events"],
+  pods: ["pods", "events"],
+  deployments: ["deployments", "events"],
+  events: ["events"],
+  configmaps: ["configmaps", "events"],
+  secrets: ["secrets", "events"],
+  settings: []
+};
+var CALLS = { pods: podsCall, deployments: deploymentsCall, events: (ns) => eventsCall(ns), configmaps: configMapsCall, secrets: secretsCall };
+var PARSE = { pods: parsePods, deployments: parseDeployments, events: parseEvents, configmaps: parseConfigList, secrets: parseConfigList };
+var emptyRows = () => ({ pods: [], deployments: [], events: [], configmaps: [], secrets: [] });
+var noneLoaded = () => ({ pods: false, deployments: false, events: false, configmaps: false, secrets: false });
+var LISTS = {
+  pods: { kind: "pod", shown: shownPods, scroll: "podScroll" },
+  deployments: { kind: "deployment", shown: shownDeployments, scroll: "depScroll" },
+  configmaps: { kind: "configmap", shown: shownConfigMaps, scroll: "cmScroll" },
+  secrets: { kind: "secret", shown: shownSecrets, scroll: "secretScroll" }
+};
+var TAB_OF = { pod: "pods", deployment: "deployments", configmap: "configmaps", secret: "secrets" };
 var FIELDS = Object.keys(K8S_DEFAULTS).filter((k) => k !== "v");
 var NUMBER_FIELDS = ["refreshSeconds", "logLines", "timeoutSeconds"];
 var TEXT_FIELDS = [...NUMBER_FIELDS, "kubectl"];
@@ -1112,6 +1304,12 @@ var K8s = class extends View {
     this.saveMessage = null;
     this.authPaused = false;
     this.selectedKind = "pod";
+    this.valueAll = /* @__PURE__ */ new Set();
+    this.copied = null;
+    this.secretValues = /* @__PURE__ */ new Map();
+    this.secretSeq = 0;
+    this.secretBusy = null;
+    this.secretNote = null;
     this.panelTab = "detail";
     this.logs = null;
     this.panelMessage = null;
@@ -1149,6 +1347,8 @@ var K8s = class extends View {
     this.badgeClearedNoCluster = false;
     this.podScroll = ScrollHandle.new();
     this.depScroll = ScrollHandle.new();
+    this.cmScroll = ScrollHandle.new();
+    this.secretScroll = ScrollHandle.new();
     this.logScroll = ScrollHandle.new();
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
@@ -1188,25 +1388,26 @@ var K8s = class extends View {
       }
     });
   }
-  // Commands (`herdr-app do dock-k8s.<name>`; keys.json can bind them): tab-<overview|pods|deployments|events|settings>,
-  // next / prev (on Pods or Deployments: the next or previous row of the table, its panel open), close (the panel),
+  // Commands (`herdr-app do dock-k8s.<name>`; keys.json can bind them): tab-<overview|pods|deployments|events|configmaps|
+  // secrets|settings>, next / prev (on a list whose rows open a panel: the next or previous row, its panel open), close (the panel),
   // refresh; with a pod's panel open: detail / logs (its tabs), logs-container (the next container's logs),
   // logs-previous (toggles the previous run); restart (opens the panel's Restart confirm: the pod's, or the
-  // deployment's on its panel; nothing here answers it yes), cancel (closes it).
+  // deployment's on its panel; nothing here answers it yes), cancel (closes it); value-all (the first long value of a
+  // config map's panel, or of a secret's shown values, opens or closes). Nothing here shows or copies a secret's value.
   command(c, cx) {
     if (c.startsWith("tab-")) {
       const id = c.slice(4);
       if (id === "settings" || TABS.some((x) => x.id === id)) this.showTab(id, cx);
     } else if (c === "next" || c === "prev") {
-      if (this.tab !== "pods" && this.tab !== "deployments") return;
-      const dep = this.tab === "deployments";
-      const order = (dep ? shownDeployments(this) : shownPods(this)).map((x) => x.name);
+      const l = LISTS[this.tab];
+      if (!l) return;
+      const order = l.shown(this).map((x) => x.name);
       if (order.length === 0) return;
-      const i = this.selectedKind === (dep ? "deployment" : "pod") ? order.indexOf(this.selected) : -1;
+      const i = this.selectedKind === l.kind ? order.indexOf(this.selected) : -1;
       const j = i < 0 ? c === "next" ? 0 : order.length - 1 : Math.min(order.length - 1, Math.max(0, i + (c === "next" ? 1 : -1)));
       if (i >= 0 && j === i) return;
-      (dep ? this.depScroll : this.podScroll).scroll_to_item(j);
-      this.run(cx, (cx2) => dep ? this.openDeployment(order[j], cx2) : this.openPod(order[j], cx2));
+      this[l.scroll].scroll_to_item(j);
+      this.run(cx, (cx2) => this.openRow(l.kind, order[j], cx2));
     } else if (c === "detail" || c === "logs") this.showPanelTab(c, cx);
     else if (c === "logs-container") {
       const names = (this.detail?.model?.containers ?? []).map((x) => x.name);
@@ -1218,6 +1419,7 @@ var K8s = class extends View {
       if (this.selectedKind === "deployment") this.askRestartDeployment(cx);
       else this.askRestartPod(cx);
     } else if (c === "cancel") this.cancelConfirm(cx);
+    else if (c === "value-all") this.toggleFirstLongValue(cx);
     else if (c === "close") this.closeDetail(cx);
     else if (c === "refresh") this.refreshNow(cx);
   }
@@ -1247,6 +1449,7 @@ var K8s = class extends View {
     this.podFilter = null;
     this.menu = null;
     this.confirm = null;
+    this.dropSecretValues();
     if (changed) this.refreshNow(cx);
     cx.notify();
   }
@@ -1680,6 +1883,19 @@ var K8s = class extends View {
     this.selectedKind = "deployment";
     await this.loadDetail(cx);
   }
+  // A config map or secret row clicked (`kind`: "configmap" | "secret"): its panel, beside its table.
+  async openConfig(kind, name, cx) {
+    if (!this.cluster() || !name) return;
+    if (name !== this.selected || this.selectedKind !== kind) this.dropPanelState();
+    this.selected = name;
+    this.selectedKind = kind;
+    await this.loadDetail(cx);
+  }
+  openRow(kind, name, cx) {
+    if (kind === "pod") return this.openPod(name, cx);
+    if (kind === "deployment") return this.openDeployment(name, cx);
+    return this.openConfig(kind, name, cx);
+  }
   // A pod in the deployment's panel: the Pods tab, with that pod's panel.
   openPodFromDeployment(name, cx) {
     this.showTab("pods", cx);
@@ -1690,6 +1906,98 @@ var K8s = class extends View {
     this.dropLogs();
     this.panelMessage = null;
     this.confirm = null;
+    this.valueAll = /* @__PURE__ */ new Set();
+    this.dropSecretValues();
+  }
+  // ---- a config map's or a secret's values ----
+  // Whatever of a secret is shown, or on its way, is forgotten.
+  dropSecretValues() {
+    this.secretValues.clear();
+    this.secretBusy = null;
+    this.secretNote = null;
+    this.copied = null;
+    this.secretSeq++;
+  }
+  toggleValueAll(key, cx) {
+    if (this.valueAll.has(key)) this.valueAll.delete(key);
+    else this.valueAll.add(key);
+    cx.notify();
+  }
+  // The `value-all` command: the first long value of the panel (a secret's only when shown) opens, or closes.
+  toggleFirstLongValue(cx) {
+    if (!this.detail?.model || this.detail.kind !== this.selectedKind) return;
+    const values = this.selectedKind === "configmap" ? this.detail.model.data.map((x) => [x.key, x.value]) : this.selectedKind === "secret" ? [...this.secretValues] : [];
+    const first = values.find(([key, value]) => this.valueAll.has(key) || valueView(value, false).cut);
+    if (first) this.toggleValueAll(first[0], cx);
+  }
+  // A config map's Copy: the whole value, not the part drawn.
+  copyValue(key, cx) {
+    const entry2 = this.selectedKind === "configmap" ? this.detail?.model?.data?.find((x) => x.key === key) : null;
+    if (!entry2) return;
+    cx.write_to_clipboard(entry2.value);
+    this.copied = key;
+    cx.notify();
+  }
+  // One key's value of the secret shown, by its own kubectl call -> the text, or null (secretNote says why, unless
+  // the panel moved on meanwhile: that reply is dropped). One call at a time. The note is never kubectl's own output:
+  // a template that fails makes kubectl print the object it was given.
+  async fetchSecretValue(key, cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    if (!c || !name || this.selectedKind !== "secret" || this.secretBusy !== null || !KEY_OK.test(String(key ?? ""))) return null;
+    if (!this.detail?.model?.keys?.includes(key)) return null;
+    const ns = this.namespace;
+    const place = this.placeKey();
+    const seq = this.secretSeq;
+    const current = () => seq === this.secretSeq && this.selected === name && this.selectedKind === "secret" && this.placeKey() === place;
+    this.secretBusy = key;
+    this.secretNote = null;
+    cx.notify();
+    let value = null;
+    let note2 = null;
+    try {
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, secretValueCall(ns, name, key), { object: name });
+      if (!r.ok) note2 = secretErrorText(r.error, "key");
+      else {
+        const v = secretValueOf(r.stdout);
+        if (!v.found) note2 = `${name} has no key ${key} now; \u27F3 loads its keys again`;
+        else if (isBinaryText(v.value)) note2 = "binary value, not shown";
+        else value = v.value;
+      }
+    } catch {
+      note2 = "kubectl couldn't read this key";
+    }
+    if (!current()) {
+      cx.notify();
+      return null;
+    }
+    this.secretBusy = null;
+    if (note2) this.secretNote = { key, text: note2 };
+    cx.notify();
+    return value;
+  }
+  // Show: the key's value is fetched and kept while it is shown.
+  async revealSecret(key, cx) {
+    const value = await this.fetchSecretValue(key, cx);
+    if (value === null) return;
+    this.secretValues.set(key, value);
+    cx.notify();
+  }
+  // Hide: the value is forgotten (and a fetch still running is for nothing).
+  hideSecret(key, cx) {
+    this.secretValues.delete(key);
+    this.valueAll.delete(key);
+    this.secretBusy = null;
+    this.secretSeq++;
+    cx.notify();
+  }
+  // Copy: the shown value, or one fetched for this and not kept.
+  async copySecret(key, cx) {
+    const value = this.secretValues.has(key) ? this.secretValues.get(key) : await this.fetchSecretValue(key, cx);
+    if (value === null || value === void 0) return;
+    cx.write_to_clipboard(value);
+    this.copied = key;
+    cx.notify();
   }
   // The panel's ⟳: the tab shown loads again.
   async reloadDetail(cx) {
@@ -1891,13 +2199,14 @@ var K8s = class extends View {
   // new one comes.
   async loadDetail(cx) {
     if (this.selectedKind === "deployment") return this.loadDeployment(cx);
+    if (this.selectedKind === "configmap" || this.selectedKind === "secret") return this.loadConfig(cx);
     const c = this.cluster();
     const name = this.selected;
     if (!c || !name) return;
     const ns = this.namespace;
     const place = this.placeKey();
     const seq = ++this.detailSeq;
-    const kept = this.detail?.kind !== "deployment" && this.detail?.model?.name === name ? this.detail : null;
+    const kept = this.detail && !this.detail.kind && this.detail.model?.name === name ? this.detail : null;
     this.detail = {
       loading: true,
       model: kept?.model ?? null,
@@ -1937,6 +2246,38 @@ var K8s = class extends View {
       }
     } catch (err) {
       if (current()) this.detail.error = msg3(err);
+    } finally {
+      if (current()) this.detail.loading = false;
+      cx.notify();
+    }
+  }
+  // The selected config map's JSON, or the selected secret's key names (never its values), under loadDetail's rules.
+  // ⟳ on a secret forgets what was shown: it may have changed.
+  async loadConfig(cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    const kind = this.selectedKind;
+    if (!c || !name) return;
+    const secret = kind === "secret";
+    const ns = this.namespace;
+    const place = this.placeKey();
+    const seq = ++this.detailSeq;
+    if (secret) this.dropSecretValues();
+    const kept = this.detail?.kind === kind && this.detail.model?.name === name ? this.detail : null;
+    this.detail = { kind, loading: true, model: kept?.model ?? null, error: null, gone: kept?.gone ?? false, loadedAt: kept?.loadedAt ?? null };
+    cx.notify();
+    const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === kind && this.placeKey() === place;
+    try {
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, secret ? secretKeysCall(ns, name) : configMapCall(ns, name), { object: name });
+      if (!current()) return;
+      if (!r.ok) {
+        this.detail.error = secret ? secretErrorText(r.error, "secret") : r.error.text;
+        return;
+      }
+      this.detail.model = secret ? secretDetail(r.stdout) : configMapDetail(r.stdout);
+      this.detail.loadedAt = this.now();
+    } catch (err) {
+      if (current()) this.detail.error = secret ? "kubectl couldn't read this secret" : msg3(err);
     } finally {
       if (current()) this.detail.loading = false;
       cx.notify();
@@ -1997,6 +2338,7 @@ var K8s = class extends View {
   // when hidden with the check off); a tick while a run is busy does nothing (it isn't queued). While shown it redraws,
   // so "N s ago" counts.
   tick(cx) {
+    if ((this.secretValues.size > 0 || this.secretBusy !== null) && !pageShown(MOD)) this.dropSecretValues();
     if (!this.settings) return;
     if (!this.cluster()) {
       if (!this.badgeClearedNoCluster) setShared2(BADGE_KEY, null);
@@ -2027,7 +2369,7 @@ var K8s = class extends View {
     if (action === "full") {
       this.lastFullAt = now;
       cx.spawn(async (cx2) => this.refresh(cx2));
-      if (fast && this.selected && this.detail && !this.detail.gone && !this.detail.loading) cx.spawn(async (cx2) => this.loadDetail(cx2));
+      if (fast && this.selected && this.detail && !this.detail.kind?.match(/configmap|secret/) && !this.detail.gone && !this.detail.loading) cx.spawn(async (cx2) => this.loadDetail(cx2));
     } else if (action === "badge") {
       this.lastBadgeAt = now;
       cx.spawn(async (cx2) => this.badgeCheck(cx2));
@@ -2098,7 +2440,11 @@ var K8s = class extends View {
       setShared2(BADGE_KEY, podBadge(list2));
     } else {
       this.rows[kind] = list2;
-      if (kind === "deployments" && this.selected && this.detail && this.selectedKind === "deployment") this.detail.gone = !list2.some((d) => d.name === this.selected);
+      const sel = LISTS[kind]?.kind;
+      if (sel && this.selected && this.detail && this.selectedKind === sel) {
+        this.detail.gone = !list2.some((d) => d.name === this.selected);
+        if (this.detail.gone && sel === "secret") this.dropSecretValues();
+      }
     }
     this.loaded[kind] = true;
   }
@@ -2125,28 +2471,30 @@ var K8s = class extends View {
   }
   // ---- drawing ----
   button(t, id, label, onClick, { primary = false, enabled = true, tip } = {}) {
-    return h_flex8().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
+    return h_flex9().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
   }
   // No cluster yet: what to do first.
   noClusters(t) {
-    return v_flex9().id("k8s-no-clusters").flex_1().min_w(0).p(24).gap(6).child(div9().text_size(18).font_semibold().child("Kubernetes")).child(div9().text_size(12.5).text_color(t.dim).child("No clusters yet: add one in Settings"));
+    return v_flex10().id("k8s-no-clusters").flex_1().min_w(0).p(24).gap(6).child(div10().text_size(18).font_semibold().child("Kubernetes")).child(div10().text_size(12.5).text_color(t.dim).child("No clusters yet: add one in Settings"));
   }
   body(t) {
     if (this.tab === "pods") return podsTable(this, t);
     if (this.tab === "deployments") return deploymentsTable(this, t);
     if (this.tab === "events") return eventsTable(this, t);
+    if (this.tab === "configmaps") return configMapsTable(this, t);
+    if (this.tab === "secrets") return secretsTable(this, t);
     return overviewTab(this, t);
   }
   main(t) {
     if (this.tab === "settings") return settingsTab(this, t);
     if (!this.cluster()) return this.noClusters(t);
-    const panel = this.selected !== null && this.tab === (this.selectedKind === "deployment" ? "deployments" : "pods");
-    return v_flex9().id("k8s-main").flex_1().min_w(0).min_h(0).on_size_change((size, cx) => {
+    const panel = this.selected !== null && this.tab === TAB_OF[this.selectedKind];
+    return v_flex10().id("k8s-main").flex_1().min_w(0).min_h(0).on_size_change((size, cx) => {
       if (Math.abs((size?.width ?? 0) - (this.mainW ?? 0)) > 2) {
         this.mainW = size.width;
         cx.notify();
       }
-    }).child(header(this, t)).when(!panel, (el) => el.child(this.body(t))).when(panel, (el) => el.child(h_flex8().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch().child(this.body(t)).child(detailPanel(this, t))));
+    }).child(header(this, t)).when(!panel, (el) => el.child(this.body(t))).when(panel, (el) => el.child(h_flex9().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch().child(this.body(t)).child(this.selectedKind === "configmap" || this.selectedKind === "secret" ? configPanel(this, t) : detailPanel(this, t))));
   }
   render(cx) {
     const t = theme();
@@ -2155,9 +2503,15 @@ var K8s = class extends View {
     } catch {
       this.mono = "monospace";
     }
-    return div9().id("dock-k8s").relative().flex().flex_row().size_full().min_h(0).bg(t.background).text_color(t.foreground).child(sidebar(this, t)).child(this.main(t)).when(this.menu !== null && this.tab !== "settings" && this.cluster() !== null, (el) => el.child(switchMenu(this, t)));
+    return div10().id("dock-k8s").relative().flex().flex_row().size_full().min_h(0).bg(t.background).text_color(t.foreground).child(sidebar(this, t)).child(this.main(t)).when(this.menu !== null && this.tab !== "settings" && this.cluster() !== null, (el) => el.child(switchMenu(this, t)));
   }
 };
+function secretErrorText(e, what) {
+  if (["timeout", "missing", "no-kubeconfig", "no-namespace", "not-found"].includes(e.kind)) return e.text;
+  if (e.kind === "forbidden") return "no permission to read this secret";
+  if (e.kind === "unauthorized") return "signed out: run kubectl in a terminal to sign in, then press \u27F3";
+  return `kubectl couldn't read this ${what}`;
+}
 var targetOf = (c) => `${c.kubeconfig || ""}
 ${c.context}`;
 function pick(o) {
