@@ -61,6 +61,21 @@ export function secretValueCall(ns, name, key) {
   return ["get", "secret", name, "-n", ns, "-o", `go-template={{range $k, $v := .data}}{{if eq $k "${key}"}}V{{$v | base64decode}}{{end}}{{end}}`];
 }
 
+// Phase 4: editing one key. A secret's value comes with the resourceVersion it was read at, in one reply: the version,
+// a newline, then "V", the value and a closing "." when the key is there (config.js secretEditOf). The "." is an end
+// mark, so the value's own last newline survives whatever exec trims.
+export function secretEditCall(ns, name, key) {
+  if (!KEY_OK.test(String(key ?? ""))) throw new Error("key");
+  return ["get", "secret", name, "-n", ns, "-o",
+    `go-template={{.metadata.resourceVersion}}{{"\\n"}}{{range $k, $v := .data}}{{if eq $k "${key}"}}V{{$v | base64decode}}.{{end}}{{end}}`];
+}
+// The page's third write: a merge patch read from a file (the value never rides in argv). The file holds the
+// resourceVersion the value was read at, so the API server refuses it when the object changed since.
+export function patchCall(kind, ns, name, file) {
+  if (kind !== "configmap" && kind !== "secret") throw new Error("kind");
+  return ["patch", kind, name, "-n", ns, "--type", "merge", "--patch-file", file];
+}
+
 // A Herdr terminal's command: kubectl with the cluster's own flags, and no --request-timeout (it would cut `logs -f`).
 export const terminalArgv = (settings, cluster, rest) => [
   settings.kubectl, ...(cluster.kubeconfig ? ["--kubeconfig", cluster.kubeconfig] : []), "--context", cluster.context, ...rest,
@@ -99,6 +114,7 @@ export function classifyError(failure, c) {
   if (/deadline exceeded|Client\.Timeout|i\/o timeout/.test(stderr)) return timeout;
   if (/previous terminated container .* not found/.test(stderr)) return { kind: "no-previous", text: `No previous run of ${c.container ?? "this container"}` };
   if (/is waiting to start|ContainerCreating|PodInitializing/.test(stderr)) return { kind: "no-logs", text: `${c.container ?? "The container"} hasn't started yet` };
+  if (/\(Conflict\)|the object has been modified/.test(stderr)) return { kind: "conflict", text: `${c.object ?? "It"} changed on the cluster since it was read` };
   if (/\(NotFound\)/.test(stderr)) return { kind: "not-found", text: `${c.object ?? "It"} is already gone` };
   return { kind: "other", text: first || `kubectl exit ${failure?.code}` };
 }

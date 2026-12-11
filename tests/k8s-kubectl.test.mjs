@@ -212,3 +212,25 @@ test("a key that could break out of the template is refused", () => {
   assert.equal(KEY_OK.test("A_b-1"), true);
   assert.equal(KEY_OK.test("a b"), false);
 });
+
+// ---- Phase 4: editing ----
+import { patchCall, secretEditCall } from "../src/shared/k8s/kubectl.js";
+
+test("secretEditCall builds one template and refuses a bad key", () => {
+  assert.deepEqual(secretEditCall("ns1", "s", "tls.key"), ["get", "secret", "s", "-n", "ns1", "-o",
+    'go-template={{.metadata.resourceVersion}}{{"\\n"}}{{range $k, $v := .data}}{{if eq $k "tls.key"}}V{{$v | base64decode}}.{{end}}{{end}}']);
+  for (const bad of ['a"b', "a b", "", null, "{{x}}"]) assert.throws(() => secretEditCall("ns1", "s", bad), /key/);
+});
+
+test("patchCall names the kind, the object and the file, and no value", () => {
+  assert.deepEqual(patchCall("configmap", "ns1", "web", "/x/f.json"), ["patch", "configmap", "web", "-n", "ns1", "--type", "merge", "--patch-file", "/x/f.json"]);
+  assert.deepEqual(patchCall("secret", "ns1", "s", "/x/f.json"), ["patch", "secret", "s", "-n", "ns1", "--type", "merge", "--patch-file", "/x/f.json"]);
+  assert.throws(() => patchCall("pod", "ns1", "p", "/x/f.json"), /kind/);
+});
+
+test("a Conflict is classified before NotFound", () => {
+  const c = { kubectl: "kubectl", context: "c", namespace: "ns1", kubeconfig: "", timeoutS: 10, object: "web" };
+  const stderr = 'Error from server (Conflict): Operation cannot be fulfilled on configmaps "web": the object has been modified; please apply your changes to the latest version and try again';
+  assert.deepEqual(classifyError({ code: 1, stdout: "", stderr }, c), { kind: "conflict", text: "web changed on the cluster since it was read" });
+  assert.equal(classifyError({ code: 1, stdout: "", stderr: "the object has been modified (NotFound)" }, c).kind, "conflict");
+});

@@ -13,7 +13,7 @@ import { slashPath } from "../../shared/path.js";
 import { openUrlCommand } from "../../shared/platform.js";
 import { K8S_DEFAULTS, checkK8sSettings, k8sPaths, newClusterId, logLinesOf, refreshSecondsOf, timeoutSecondsOf } from "../../shared/k8s/settings.js";
 import { loadK8sSettings, saveK8sSettings } from "../../shared/k8s/store.js";
-import { classifyError, configMapCall, configMapsCall, contextsArgs, deletePodCall, deploymentCall, deploymentsCall, eventsCall, followRest, logsCall, namespacesCall, podCall, podsBySelectorCall, podsCall, rolloutRestartCall, rsOwnerCall, runKubectl, secretKeysCall, secretValueCall, secretsCall, shellRest, terminalArgv, KEY_OK } from "../../shared/k8s/kubectl.js";
+import { classifyError, configMapCall, configMapsCall, contextsArgs, deletePodCall, deploymentCall, deploymentsCall, eventsCall, followRest, logsCall, namespacesCall, podCall, podsBySelectorCall, podsCall, rolloutRestartCall, rsOwnerCall, runKubectl, secretEditCall, secretKeysCall, secretValueCall, secretsCall, shellRest, terminalArgv, KEY_OK } from "../../shared/k8s/kubectl.js";
 import { parseDeployments, parseNamespaces } from "../../shared/k8s/deployments.js";
 import { parsePods, podBadge, sortPods } from "../../shared/k8s/pods.js";
 import { parseEvents } from "../../shared/k8s/events.js";
@@ -21,14 +21,17 @@ import { podDetail } from "../../shared/k8s/detail.js";
 import { logText } from "../../shared/k8s/logs.js";
 import { deploymentDetail } from "../../shared/k8s/deployment-detail.js";
 import { dueAction } from "../../shared/k8s/poll.js";
-import { configMapDetail, isBinaryText, parseConfigList, secretDetail, secretValueOf, valueView } from "../../shared/k8s/config.js";
+import { configMapDetail, editRefusal, isBinaryText, parseConfigList, secretDetail, secretEditOf, secretValueOf, valueView } from "../../shared/k8s/config.js";
+import { applyPatch, sweepApplyFiles } from "../../shared/k8s/apply.js";
+import { diffStats, lineDiff } from "../../shared/jira/diff.js";
 import { TABS, sidebar } from "./sidebar.js";
 import { settingsTab } from "./settings-tab.js";
 import { header, switchMenu } from "./header.js";
-import { configMapsTable, deploymentsTable, eventsTable, podsTable, secretsTable, shownConfigMaps, shownDeployments, shownPods, shownSecrets } from "./tables.js";
+import { bad, configMapsTable, deploymentsTable, eventsTable, podsTable, secretsTable, shownConfigMaps, shownDeployments, shownPods, shownSecrets } from "./tables.js";
 import { overviewTab } from "./overview.js";
 import { detailPanel } from "./detail.js";
 import { configPanel } from "./config-detail.js";
+import { makeValueEditor, releaseValueEditor } from "./edit-view.js";
 
 const MOD = "dock-k8s";
 const BADGE_KEY = `dock.page.badge.${MOD}`;
@@ -91,6 +94,22 @@ export default class K8s extends View {
     this.secretSeq = 0; // bumped by every drop: a value call still running is then for nothing
     this.secretBusy = null; // the key whose value is being fetched (one at a time)
     this.secretNote = null; // { key, text }: why that key's value isn't shown (gone, binary, refused)
+    // One key's value being edited in the panel (a config map's or a secret's), null when none: { kind, name, namespace,
+    // clusterId, clusterName, target, key, base (the value as read), resourceVersion (what `base` was read at), state
+    // (the editor), step: "edit" | "review", applying, loading (Reload is running), error: null | { kind, text } }.
+    // The typed text and `base` live here and in the patch file while kubectl runs, nowhere else: never in the shared
+    // state, the view store, a toast, an error text or kubectl's argv. It stays while the page is hidden (typed text
+    // isn't thrown away by a page switch); Cancel, ×, another row, tab, namespace or cluster and a saved change drop
+    // it (dropEdit). The write runs only from applyEdit, on the review step's own button: never from a command.
+    this.valueEdit = null;
+    this.editSeq = 0; // bumped by every drop: a fetch for an edit still running is then for nothing
+    this.editBusy = null; // the secret key whose value is being fetched for the editor
+    this.editNote = null; // { key, text }: why that key can't be edited
+    // How a write went whose edit was gone when kubectl answered (the panel closed, another row, namespace or cluster):
+    // { ok, text }, drawn under the header until dismissed, since no panel is left to say it.
+    this.writeOutcome = null;
+    this.applyN = 0; // numbers the patch files
+    this.swept = false; // patch files a crash left behind were looked for
     this.panelTab = "detail"; // the panel's tab: "detail" | "logs" (a pod's; another row opens on Detail)
     // The Logs tab's text: null before it is first shown for the pod, else { container, previous, loading, lines, cut,
     // note (why there is nothing to show), error }. Loaded when the tab is shown, on a container or Previous change and
@@ -181,7 +200,9 @@ export default class K8s extends View {
   // refresh; with a pod's panel open: detail / logs (its tabs), logs-container (the next container's logs),
   // logs-previous (toggles the previous run); restart (opens the panel's Restart confirm: the pod's, or the
   // deployment's on its panel; nothing here answers it yes), cancel (closes it); value-all (the first long value of a
-  // config map's panel, or of a secret's shown values, opens or closes). Nothing here shows or copies a secret's value.
+  // config map's panel, or of a secret's shown values, opens or closes); edit (the editor on a config map's first key),
+  // review (its diff), cancel (also closes an edit). Nothing here shows or copies a secret's value, opens a secret's
+  // editor, or applies an edit.
   command(c, cx) {
     if (c.startsWith("tab-")) {
       const id = c.slice(4);
@@ -207,7 +228,13 @@ export default class K8s extends View {
       if (this.selectedKind === "deployment") this.askRestartDeployment(cx);
       else this.askRestartPod(cx);
     }
-    else if (c === "cancel") this.cancelConfirm(cx);
+    else if (c === "cancel") {
+      if (this.valueEdit) this.cancelEdit(cx);
+      else this.cancelConfirm(cx);
+    } else if (c === "edit") {
+      const key = this.selectedKind === "configmap" && this.detail?.kind === "configmap" ? this.detail.model?.data.find((x) => KEY_OK.test(x.key))?.key : null;
+      if (key) this.run(cx, (cx) => this.startValueEdit(key, cx));
+    } else if (c === "review") this.reviewEdit(cx);
     else if (c === "value-all") this.toggleFirstLongValue(cx);
     else if (c === "close") this.closeDetail(cx);
     else if (c === "refresh") this.refreshNow(cx);
@@ -243,6 +270,7 @@ export default class K8s extends View {
     this.menu = null;
     this.confirm = null;
     this.dropSecretValues(); // a secret's panel waits on its tab with nothing revealed
+    if (changed) this.dropEdit();
     if (changed) this.refreshNow(cx);
     cx.notify();
   }
@@ -250,6 +278,7 @@ export default class K8s extends View {
   // The settings; the first-run page (no clusters) opens on Settings.
   async load(_cx) {
     const first = this.settings === null;
+    if (!this.swept) { this.swept = true; sweepApplyFiles(this.io()); } // never throws; no edit can be running yet
     this.applyLoaded(await loadK8sSettings(this.io()));
     if (first && this.settings.clusters.length === 0) this.tab = "settings";
   }
@@ -747,6 +776,7 @@ export default class K8s extends View {
     this.confirm = null;
     this.valueAll = new Set();
     this.dropSecretValues();
+    this.dropEdit();
   }
 
   // ---- a config map's or a secret's values ----
@@ -843,6 +873,192 @@ export default class K8s extends View {
     if (value === null || value === undefined) return;
     cx.write_to_clipboard(value);
     this.copied = key;
+    cx.notify();
+  }
+
+  // ---- editing one key's value ----
+
+  // The edit, its typed text and a fetch for it still running are forgotten.
+  dropEdit() {
+    if (this.valueEdit) releaseValueEditor(this.valueEdit.state);
+    this.valueEdit = null;
+    this.editBusy = null;
+    this.editNote = null;
+    this.editSeq++;
+  }
+
+  // Whether the edit still names what is shown: the same cluster (and kubeconfig and context), namespace and object.
+  editHolds(e) {
+    const c = this.cluster();
+    return Boolean(c) && c.id === e.clusterId && targetOf(c) === e.target && this.namespace === e.namespace && this.selected === e.name && this.selectedKind === e.kind;
+  }
+
+  // A secret key's value with the version it was read at, by one call -> { ok: true, value, resourceVersion } or
+  // { ok: false, text } in the page's own words (never kubectl's output).
+  async readSecretKey(c, ns, name, key) {
+    try {
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, secretEditCall(ns, name, key), { object: name });
+      if (!r.ok) return { ok: false, text: secretErrorText(r.error, "key") };
+      const v = secretEditOf(r.stdout);
+      if (!v.found || !v.resourceVersion) return { ok: false, text: `${key} couldn't be read from ${name}: it may be gone; ⟳ loads its keys again` };
+      return { ok: true, value: v.value, resourceVersion: v.resourceVersion };
+    } catch {
+      return { ok: false, text: "kubectl couldn't read this key" };
+    }
+  }
+
+  // Edit on one key of the panel's config map (its value and version from the panel's own read) or secret (both
+  // fetched now, by one call). One edit at a time. A value that can't be edited says why under its key.
+  async startValueEdit(key, cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    const kind = this.selectedKind;
+    if (!c || !name || (kind !== "configmap" && kind !== "secret") || this.valueEdit || this.editBusy !== null || this.secretBusy !== null) return;
+    if (!KEY_OK.test(String(key ?? ""))) return;
+    const m = this.detail?.kind === kind ? this.detail.model : null;
+    if (!m || m.name !== name || this.detail.gone) return;
+    const ns = this.namespace;
+    const refuse = (text) => { this.editNote = { key, text }; cx.notify(); };
+    this.editNote = null;
+    let base;
+    let resourceVersion;
+    if (kind === "configmap") {
+      const entry = m.data.find((x) => x.key === key);
+      if (!entry) return;
+      base = entry.value;
+      resourceVersion = m.resourceVersion;
+    } else {
+      if (!m.keys.includes(key)) return;
+      const place = this.placeKey();
+      const seq = this.editSeq;
+      this.editBusy = key;
+      cx.notify();
+      const got = await this.readSecretKey(c, ns, name, key);
+      if (seq !== this.editSeq || this.selected !== name || this.selectedKind !== kind || this.placeKey() !== place) { cx.notify(); return; }
+      this.editBusy = null;
+      if (!got.ok) return refuse(got.text);
+      base = got.value;
+      resourceVersion = got.resourceVersion;
+    }
+    if (!resourceVersion) return refuse("This object's version couldn't be read: it can't be edited here");
+    const why = editRefusal(base);
+    if (why) return refuse(why);
+    const state = makeValueEditor(base);
+    if (state.value() !== base) {
+      releaseValueEditor(state);
+      return refuse("The editor would change this value's line endings: it can't be edited here");
+    }
+    this.panelMessage = null;
+    this.valueEdit = { kind, name, namespace: ns, clusterId: c.id, clusterName: c.name, target: targetOf(c), key, base, resourceVersion, state, step: "edit", applying: false, loading: false, error: null };
+    cx.notify();
+  }
+
+  // What Apply would change: the line diff of the value as read against the editor's text.
+  editDiff() {
+    const e = this.valueEdit;
+    if (!e) return { ops: [], added: 0, removed: 0, changed: false };
+    const text = e.state.value();
+    const ops = lineDiff(e.base, text);
+    return { ops, ...diffStats(ops), changed: text !== e.base };
+  }
+
+  reviewEdit(cx) {
+    const e = this.valueEdit;
+    if (!e || e.applying || e.loading || e.step !== "edit") return;
+    e.step = "review";
+    cx.notify();
+  }
+
+  backToEdit(cx) {
+    const e = this.valueEdit;
+    if (!e || e.applying || e.loading) return;
+    e.step = "edit";
+    cx.notify();
+  }
+
+  cancelEdit(cx) {
+    if (!this.valueEdit || this.valueEdit.applying) return; // the call is out; its answer ends the edit
+    this.dropEdit();
+    cx.notify();
+  }
+
+  // The review step's own button: one patch of the one key, carrying the version the value was read at, so the API
+  // server refuses it when the object changed since. Never repeated: a press while it runs, off the review step, with
+  // nothing changed, or after a conflict (until Reload) does nothing; an edit that no longer names what is shown is
+  // dropped unrun.
+  async applyEdit(cx) {
+    const e = this.valueEdit;
+    if (!e || e.step !== "review" || e.applying || e.loading) return;
+    if (!this.editHolds(e)) { this.dropEdit(); cx.notify(); return; }
+    if (e.error?.kind === "conflict") return;
+    const text = e.state.value();
+    if (text === e.base) return;
+    if (this.detail?.gone) { e.error = { kind: "gone", text: `${e.name} is gone from the namespace. Nothing was written.` }; cx.notify(); return; }
+    const why = editRefusal(text);
+    if (why) { e.error = { kind: "refused", text: `The new text can't be written (${why.split(":")[0]}). Nothing was written.` }; cx.notify(); return; }
+    const c = this.cluster();
+    e.applying = true;
+    e.error = null;
+    this.panelMessage = null;
+    this.writeOutcome = null;
+    cx.notify();
+    let r;
+    try {
+      r = await applyPatch(this.io(), this.settings, c, { kind: e.kind, namespace: e.namespace, name: e.name, key: e.key, resourceVersion: e.resourceVersion, text }, { ms: this.now(), n: ++this.applyN });
+    } catch {
+      r = { ok: false, error: { kind: "other", text: "the change couldn't be sent" } };
+    }
+    e.applying = false;
+    const live = this.valueEdit === e;
+    const left = r.leftover ? ` Its temporary file couldn't be deleted: ${r.leftover}` : "";
+    if (r.ok) {
+      const said = r.leftover ? { ok: false, text: `Saved ${e.key} in ${e.name}, but its temporary file couldn't be deleted: ${r.leftover}` } : { ok: true, text: `Saved ${e.key} in ${e.name}` };
+      if (live) {
+        this.dropEdit();
+        this.panelMessage = said;
+        this.run(cx, (cx) => this.loadDetail(cx));
+      } else this.writeOutcome = said; // the panel moved on: the page says it
+    } else {
+      const error = { kind: r.error.kind, text: editErrorText(r.error, e.kind) + left };
+      if (live) e.error = error;
+      else this.writeOutcome = { ok: false, text: `${e.key} in ${e.name} was not saved: ${error.text}` };
+    }
+    cx.notify();
+  }
+
+  dismissWriteOutcome(cx) {
+    this.writeOutcome = null;
+    cx.notify();
+  }
+
+  // Reload, after a write was refused or failed: the key's value and version are read again and become what the
+  // typed text is compared with; the typed text stays in the editor.
+  async reloadEdit(cx) {
+    const e = this.valueEdit;
+    if (!e || e.applying || e.loading) return;
+    if (!this.editHolds(e)) { this.dropEdit(); cx.notify(); return; }
+    const c = this.cluster();
+    e.loading = true;
+    cx.notify();
+    let got;
+    if (e.kind === "configmap") {
+      const used = await this.loadConfig(cx);
+      const d = this.detail;
+      const entry = d?.kind === "configmap" && !d.error ? d.model?.data.find((x) => x.key === e.key) : null;
+      got = !used ? { ok: false, text: "another load took over; Reload again" }
+        : d?.error ? { ok: false, text: d.error }
+        : entry ? { ok: true, value: entry.value, resourceVersion: d.model.resourceVersion }
+          : { ok: false, text: `${e.name} has no key ${e.key} now` };
+    } else got = await this.readSecretKey(c, e.namespace, e.name, e.key);
+    if (this.valueEdit !== e) return;
+    e.loading = false;
+    if (!got.ok || !got.resourceVersion) e.error = { kind: e.error?.kind ?? "other", text: `Couldn't load it again: ${got.ok ? "its version couldn't be read" : got.text}` };
+    else {
+      e.base = got.value;
+      e.resourceVersion = got.resourceVersion;
+      e.step = "edit";
+      e.error = null;
+    }
     cx.notify();
   }
 
@@ -1127,12 +1343,15 @@ export default class K8s extends View {
     const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === kind && this.placeKey() === place;
     try {
       const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, secret ? secretKeysCall(ns, name) : configMapCall(ns, name), { object: name });
-      if (!current()) return;
-      if (!r.ok) { this.detail.error = secret ? secretErrorText(r.error, "secret") : r.error.text; return; }
+      if (!current()) return false;
+      if (!r.ok) { this.detail.error = secret ? secretErrorText(r.error, "secret") : r.error.text; return true; }
       this.detail.model = secret ? secretDetail(r.stdout) : configMapDetail(r.stdout);
       this.detail.loadedAt = this.now();
+      return true;
     } catch (err) {
-      if (current()) this.detail.error = secret ? "kubectl couldn't read this secret" : msg(err);
+      if (!current()) return false;
+      this.detail.error = secret ? "kubectl couldn't read this secret" : msg(err);
+      return true;
     } finally {
       if (current()) this.detail.loading = false;
       cx.notify();
@@ -1351,6 +1570,9 @@ export default class K8s extends View {
     return v_flex().id("k8s-main").flex_1().min_w(0).min_h(0)
       .on_size_change((size, cx) => { if (Math.abs((size?.width ?? 0) - (this.mainW ?? 0)) > 2) { this.mainW = size.width; cx.notify(); } })
       .child(header(this, t))
+      .when(this.writeOutcome !== null, (el) => el.child(h_flex().id("k8s-write-outcome").flex_none().px(14).py(6).gap(10).items_center().border_b(1).border_color(t.border).bg(t.hover)
+        .child(div().flex_1().min_w(0).text_size(12).whitespace_normal().text_color(this.writeOutcome.ok ? t.foreground : bad(t)).child(this.writeOutcome.text))
+        .child(this.button(t, "k8s-write-outcome-dismiss", "Dismiss", (cx) => this.dismissWriteOutcome(cx)))))
       .when(!panel, (el) => el.child(this.body(t)))
       // items_stretch: h_flex centers its children vertically, so the table and the panel got their content's height
       // (rows spilled over the header, or the table collapsed to its titles) instead of the split's.
@@ -1376,6 +1598,16 @@ function secretErrorText(e, what) {
   if (e.kind === "forbidden") return "no permission to read this secret";
   if (e.kind === "unauthorized") return "signed out: run kubectl in a terminal to sign in, then press ⟳";
   return `kubectl couldn't read this ${what}`;
+}
+
+// Why a write of one key failed. A secret's is in the page's own words, as above.
+function editErrorText(e, kind) {
+  if (e.kind === "conflict") return `${e.text}. Nothing was written.`;
+  if (e.kind === "timeout") return `${e.text}: the change may or may not have gone through; Reload shows what is there now`;
+  if (kind !== "secret" || ["missing", "no-kubeconfig", "no-namespace", "not-found", "file"].includes(e.kind)) return e.text;
+  if (e.kind === "forbidden") return "no permission to change this secret";
+  if (e.kind === "unauthorized") return "signed out: run kubectl in a terminal to sign in, then Apply again";
+  return "kubectl couldn't change this secret";
 }
 
 // What a cluster entry points at: the same id with another kubeconfig or context is another cluster.

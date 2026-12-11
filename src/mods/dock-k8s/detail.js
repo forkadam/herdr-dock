@@ -106,7 +106,7 @@ export function titleRow(page, t, tip) {
     .child(page.button(t, "k8s-detail-close", "×", (cx) => page.closeDetail(cx), { tip: "Close" }));
 }
 
-const message = (page, t) => div().id("k8s-panel-message").flex_none().px(14).py(8).border_b(1).border_color(t.border)
+export const message = (page, t) => div().id("k8s-panel-message").flex_none().px(14).py(8).border_b(1).border_color(t.border)
   .text_size(12).whitespace_normal().text_color(page.panelMessage.ok ? t.foreground : bad(t)).child(page.panelMessage.text);
 
 // One pod of the deployment: its name, ready count and status; a click opens it on Pods.

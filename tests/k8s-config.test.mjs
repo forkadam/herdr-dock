@@ -53,3 +53,50 @@ test("a line cut for length ends in an ellipsis", () => {
 test("a binary value is not shown", () => {
   assert.equal(isBinaryText("ab\uFFFDc"), true); assert.equal(isBinaryText("a\0b"), true); assert.equal(isBinaryText("plain"), false);
 });
+
+// ---- Phase 4: editing ----
+import { EDIT_MAX_BYTES, editRefusal, patchBody, secretEditOf } from "../src/shared/k8s/config.js";
+
+test("configMapDetail carries the resourceVersion", () => {
+  assert.equal(configMapDetail(JSON.stringify({ metadata: { name: "a", resourceVersion: "42" }, data: {} })).resourceVersion, "42");
+  assert.equal(configMapDetail(JSON.stringify({ metadata: { name: "a" } })).resourceVersion, "");
+});
+
+test("secretEditOf reads version and value", () => {
+  assert.deepEqual(secretEditOf("12\nVabc."), { resourceVersion: "12", found: true, value: "abc" });
+  assert.deepEqual(secretEditOf("12\nVa.\n"), { resourceVersion: "12", found: true, value: "a" });
+  assert.deepEqual(secretEditOf("12\r\nVa.\r\n"), { resourceVersion: "12", found: true, value: "a" });
+  assert.deepEqual(secretEditOf("12\nV."), { resourceVersion: "12", found: true, value: "" });
+  assert.deepEqual(secretEditOf("12\nVV.a.V."), { resourceVersion: "12", found: true, value: "V.a.V" });
+  assert.deepEqual(secretEditOf("12\n"), { resourceVersion: "12", found: false, value: "" });
+  assert.deepEqual(secretEditOf("12"), { resourceVersion: "12", found: false, value: "" });
+  assert.deepEqual(secretEditOf("12\nVabc"), { resourceVersion: "12", found: false, value: "" }); // no end mark: cut short
+  assert.deepEqual(secretEditOf(""), { resourceVersion: "", found: false, value: "" });
+});
+
+test("the edit reply keeps a trailing newline", () => {
+  assert.equal(secretEditOf("12\nVa\n.").value, "a\n");
+  assert.equal(secretEditOf("12\nVa\n.\n").value, "a\n");
+  assert.equal(secretEditOf("12\nVa.\n.").value, "a.\n");
+  assert.equal(secretEditOf("12\nVa\r\nb\r\n.").value, "a\r\nb\r\n");
+});
+
+test("patchBody holds one key and the version", () => {
+  assert.deepEqual(JSON.parse(patchBody("configmap", "7", "app.conf", "a\n\"b\"\n")), { metadata: { resourceVersion: "7" }, data: { "app.conf": "a\n\"b\"\n" } });
+  assert.deepEqual(JSON.parse(patchBody("secret", "7", "token", "s3")), { metadata: { resourceVersion: "7" }, stringData: { token: "s3" } });
+  assert.throws(() => patchBody("configmap", "7", "a b", "x"), /key/);
+  assert.throws(() => patchBody("configmap", "7", "__proto__x\"", "x"), /key/);
+  assert.throws(() => patchBody("configmap", "", "a", "x"), /resourceVersion/);
+  assert.throws(() => patchBody("pod", "7", "a", "x"), /kind/);
+});
+
+test("editRefusal names a binary and an oversize value", () => {
+  assert.equal(editRefusal("plain\ntext"), null);
+  assert.equal(editRefusal(""), null);
+  assert.match(editRefusal("a\0b"), /binary/);
+  assert.match(editRefusal("a�b"), /binary/);
+  assert.equal(EDIT_MAX_BYTES, 262144);
+  assert.equal(editRefusal("a".repeat(EDIT_MAX_BYTES)), null);
+  assert.match(editRefusal("a".repeat(EDIT_MAX_BYTES + 1)), /256 KB/);
+  assert.match(editRefusal("é".repeat(EDIT_MAX_BYTES / 2 + 1)), /256 KB/); // bytes, not characters
+});

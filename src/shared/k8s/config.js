@@ -27,6 +27,7 @@ export function configMapDetail(jsonText) {
   const m = o.metadata || {};
   return {
     name: m.name ?? "", namespace: m.namespace ?? "", created: m.creationTimestamp ?? "",
+    resourceVersion: String(m.resourceVersion ?? ""), // what an edit of one of its values is checked against
     data: Object.keys(o.data || {}).sort(byName).map((key) => ({ key, value: String(o.data[key] ?? "") })),
     binary: Object.keys(o.binaryData || {}).sort(byName).map((key) => ({ key, bytes: base64Bytes(o.binaryData[key]) })),
   };
@@ -70,3 +71,40 @@ export function valueView(text, all) {
 
 // A decoded value that isn't text: kubectl's output held bytes that aren't UTF-8, or a NUL.
 export const isBinaryText = (text) => /[�\0]/.test(String(text ?? ""));
+
+// ---- Phase 4: editing one key ----
+
+const KEY_NAME = /^[-._a-zA-Z0-9]+$/; // kubectl.js KEY_OK (this file imports nothing)
+
+// secretEditCall's reply -> { resourceVersion, found, value }: the first line is the version; then "V", the value and
+// a closing "." (a newline exec added after it is not the value's). No "V", or no end mark: not found.
+export function secretEditOf(stdout) {
+  const s = String(stdout ?? "");
+  const nl = s.indexOf("\n");
+  const resourceVersion = (nl < 0 ? s : s.slice(0, nl)).replace(/\r$/, "").trim();
+  let rest = nl < 0 ? "" : s.slice(nl + 1);
+  if (!rest.endsWith(".")) rest = rest.replace(/\.\r?\n$/, ".");
+  if (!rest.startsWith("V") || !rest.endsWith(".")) return { resourceVersion, found: false, value: "" };
+  return { resourceVersion, found: true, value: rest.slice(1, -1) };
+}
+
+// The merge patch for one key, as JSON text: the version the value was read at (the API server refuses the patch when
+// the object changed since) and that key alone. A secret's text goes in stringData, so nothing here encodes it.
+export function patchBody(kind, resourceVersion, key, text) {
+  if (kind !== "configmap" && kind !== "secret") throw new Error("kind");
+  if (!KEY_NAME.test(String(key ?? ""))) throw new Error("key");
+  if (!resourceVersion) throw new Error("resourceVersion");
+  return JSON.stringify({ metadata: { resourceVersion: String(resourceVersion) }, [kind === "secret" ? "stringData" : "data"]: { [key]: String(text ?? "") } });
+}
+
+export const EDIT_MAX_BYTES = 262144; // a bigger value isn't opened in the editor
+
+const utf8Bytes = (s) => { let n = 0; for (const ch of s) { const c = ch.codePointAt(0); n += c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4; } return n; };
+
+// Why `text` can't be edited here, or null.
+export function editRefusal(text) {
+  const s = String(text ?? "");
+  if (isBinaryText(s)) return "binary value: it can't be edited here";
+  if (s.length > EDIT_MAX_BYTES || utf8Bytes(s) > EDIT_MAX_BYTES) return "over 256 KB: it can't be edited here";
+  return null;
+}

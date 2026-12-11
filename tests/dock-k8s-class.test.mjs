@@ -2753,3 +2753,654 @@ test("no command the page handles reveals or copies a secret", async () => {
   assert.deepEqual(valueCalls(log), []);
   assert.deepEqual(clips, []);
 });
+
+// ---- Phase 4: editing one key ----
+const base = await import("gpui-base");
+const TYPED = "typed-NEW-77";
+const isEdit = (args) => args.some((a) => a.includes("{{.metadata.resourceVersion}}"));
+const isPatch = (args) => args.includes("patch");
+const patches = (log) => log.filter((l) => l.includes(" patch "));
+const CM_RV = (name, rv, conf = "listen 8080\nworkers 2\n") => JSON.stringify({ metadata: { name, namespace: "team", resourceVersion: rv, creationTimestamp: "2026-05-01T00:00:00Z" }, data: { "app.yaml": LONG, "a.conf": conf }, binaryData: { "logo.png": "AAAA" } });
+const CONFLICT = { code: 1, stdout: "", stderr: 'Error from server (Conflict): Operation cannot be fulfilled on configmaps "web": the object has been modified; please apply your changes to the latest version and try again' };
+// cfgAnswer plus: a config map with a resourceVersion, a secret's edit reply (version 55), a patch that goes through.
+const editAnswer = (extra = () => null) => cfgAnswer((verb, ns, args) => extra(verb, ns, args) ?? (
+  isPatch(args) ? ok("patched\n")
+    : verb === "secret" && isEdit(args) ? ok(`55\nV${MARK}-${valueKey(args)}.`)
+      : verb === "configmap" ? ok(CM_RV(args[args.indexOf("configmap") + 1], "41"))
+        : null));
+async function editPage(kind, extra) {
+  const r = await cfgPage(kind === "secret" ? "secrets" : "configmaps", undefined);
+  herdr.data.writes.length = 0;
+  const answer = editAnswer(extra);
+  const log = r.log;
+  herdr.data.exec = async (cmd, args) => { log.push(args.join(" ")); return (await answer(verbOf(args), nsOf(args), args)) ?? ok(""); };
+  await r.p.openConfig(kind, kind === "secret" ? "db" : "web", cx);
+  log.length = 0;
+  return r;
+}
+const typeIn = (p, text) => p.valueEdit.state.set_value(text);
+const applyWrites = () => herdr.data.writes.filter((w) => w[0].includes("/secrets/k8s-apply-"));
+
+test("the page deletes leftover patch files when it loads", async () => {
+  resetHost();
+  herdr.data.files.set(settingsPath, ONE);
+  const seen = [];
+  herdr.data.exec = async (cmd, args) => { seen.push([cmd, ...args]); return ok(""); };
+  const p = new K8s(); p.init({}, cx);
+  await p.load();
+  await p.load();
+  const sweeps = seen.filter((a) => a[0] === "node" && a[2].includes("readdirSync"));
+  assert.equal(sweeps.length, 1);
+  assert.equal(sweeps[0][3], "C:/home/app/herdr-dock/secrets");
+});
+
+test("Edit on a config map key opens an editor holding its value", async () => {
+  const { p, log } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  const e = p.valueEdit;
+  assert.deepEqual([e.kind, e.name, e.namespace, e.clusterId, e.clusterName, e.key, e.resourceVersion, e.step], ["configmap", "web", "team", "c1", "dev", "a.conf", "41", "edit"]);
+  assert.equal(e.base, "listen 8080\nworkers 2\n");
+  assert.equal(e.state.value(), e.base);
+  assert.deepEqual(log, []); // the panel's own read is what is edited
+  await p.startValueEdit("app.yaml", cx); // one edit at a time
+  assert.equal(p.valueEdit, e);
+});
+
+test("Edit refuses a key that isn't there, a binary key and a config map with no version", async () => {
+  const { p } = await editPage("configmap", (verb, _ns, args) => (verb === "configmap" ? ok(CM_JSON(args[args.indexOf("configmap") + 1])) : null));
+  await p.reloadDetail(cx);
+  for (const key of ["nope", "logo.png", "a b"]) { await p.startValueEdit(key, cx); assert.equal(p.valueEdit, null); }
+  await p.startValueEdit("a.conf", cx); // CM_JSON carries no resourceVersion: nothing to check a write against
+  assert.equal(p.valueEdit, null);
+  assert.equal(p.editNote.key, "a.conf");
+});
+
+test("Edit on a secret key fetches version and value in one call", async () => {
+  const { p, log } = await editPage("secret");
+  await p.startValueEdit("password", cx);
+  assert.equal(log.length, 1);
+  assert.ok(log[0].startsWith(`${FLAGS} get secret db -n team -o go-template={{.metadata.resourceVersion}}`), log[0]);
+  assert.ok(log[0].includes('{{if eq $k "password"}}V{{$v | base64decode}}.'), log[0]);
+  const e = p.valueEdit;
+  assert.deepEqual([e.kind, e.name, e.key, e.resourceVersion, e.base, e.step], ["secret", "db", "password", "55", `${MARK}-password`, "edit"]);
+  assert.equal(e.state.value(), e.base);
+  assert.equal(p.secretValues.size, 0); // the editor shows it; the key's row stays hidden
+});
+
+test("a secret key that is gone, or a reply cut short, opens no editor", async () => {
+  for (const reply of ["55\n", `55\nV${MARK}`, ""]) {
+    const { p } = await editPage("secret", (verb, _ns, args) => (verb === "secret" && isEdit(args) ? ok(reply) : null));
+    await p.startValueEdit("password", cx);
+    assert.equal(p.valueEdit, null);
+    assert.equal(p.editNote.key, "password");
+    assert.ok(!p.editNote.text.includes(MARK));
+  }
+});
+
+test("Review with no change can't be applied", async () => {
+  const { p, log } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  p.reviewEdit(cx);
+  assert.equal(p.valueEdit.step, "review");
+  assert.deepEqual(p.editDiff(), { ops: p.editDiff().ops, added: 0, removed: 0, changed: false });
+  await p.applyEdit(cx);
+  assert.deepEqual(applyWrites(), []);
+  assert.deepEqual(patches(log), []);
+  p.backToEdit(cx);
+  assert.equal(p.valueEdit.step, "edit");
+});
+
+test("Apply only runs from the review step", async () => {
+  const { p, log } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, TYPED);
+  await p.applyEdit(cx);
+  assert.deepEqual(patches(log), []);
+  assert.deepEqual(applyWrites(), []);
+});
+
+test("Apply patches the one key with the version read", async () => {
+  const { p, log } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, "listen 9090\nworkers 2\n");
+  p.reviewEdit(cx);
+  assert.deepEqual([p.editDiff().added, p.editDiff().removed, p.editDiff().changed], [1, 1, true]);
+  await p.applyEdit(cx);
+  await cx.last;
+  const w = applyWrites();
+  assert.equal(w.length, 1);
+  assert.match(w[0][0], /^C:\/home\/app\/herdr-dock\/secrets\/k8s-apply-\d+-\d+\.json$/);
+  assert.equal(w[0][2], null);
+  assert.deepEqual(JSON.parse(w[0][1]), { metadata: { resourceVersion: "41" }, data: { "a.conf": "listen 9090\nworkers 2\n" } });
+  assert.deepEqual(patches(log), [`${FLAGS} patch configmap web -n team --type merge --patch-file ${w[0][0]}`]);
+  const at = log.indexOf(patches(log)[0]);
+  assert.ok(log[at - 1].includes("chmodSync") && log[at + 1].includes("unlinkSync") && log[at + 1].endsWith(w[0][0]), "private before, deleted after");
+  assert.equal(p.valueEdit, null);
+  assert.deepEqual(p.panelMessage, { ok: true, text: "Saved a.conf in web" });
+  assert.ok(log.slice(at + 2).some((l) => l.includes(" get configmap web ")), "the panel loads again");
+});
+
+test("a second Apply while one runs does nothing", async () => {
+  const g = gated();
+  const { p, log } = await editPage("configmap", (_v, _ns, args) => (isPatch(args) ? g.gate.then(() => ok("patched")) : null));
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, TYPED);
+  p.reviewEdit(cx);
+  const first = p.applyEdit(cx);
+  await settle(); await settle();
+  assert.equal(p.valueEdit.applying, true);
+  await p.applyEdit(cx);
+  p.cancelEdit(cx); // the call is out: its answer ends the edit
+  p.backToEdit(cx);
+  assert.equal(p.valueEdit.step, "review");
+  g.release();
+  await first;
+  assert.equal(applyWrites().length, 1);
+  assert.equal(patches(log).length, 1);
+});
+
+test("a conflict writes nothing and offers Reload", async () => {
+  let rv = "41";
+  const { p, log } = await editPage("configmap", (verb, _ns, args) => (isPatch(args) ? CONFLICT : verb === "configmap" ? ok(CM_RV("web", rv, rv === "41" ? undefined : "listen 7070\n")) : null));
+  await p.reloadDetail(cx);
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, TYPED);
+  p.reviewEdit(cx);
+  await p.applyEdit(cx);
+  const e = p.valueEdit;
+  assert.deepEqual(e.error, { kind: "conflict", text: "web changed on the cluster since it was read. Nothing was written." });
+  assert.equal(e.applying, false);
+  assert.equal(e.state.value(), TYPED);
+  assert.equal(p.panelMessage, null);
+  await p.applyEdit(cx); // not again against a version known to be stale
+  assert.equal(patches(log).length, 1);
+  rv = "42";
+  await p.reloadEdit(cx);
+  assert.equal(p.valueEdit, e);
+  assert.deepEqual([e.resourceVersion, e.base, e.step, e.error], ["42", "listen 7070\n", "edit", null]);
+  assert.equal(e.state.value(), TYPED); // Reload keeps the typed text
+  assert.equal(p.detail.model.resourceVersion, "42");
+});
+
+test("Reload on a secret fetches the key again and keeps the typed text", async () => {
+  let n = 0;
+  const { p } = await editPage("secret", (verb, _ns, args) => (isPatch(args) ? { ...CONFLICT, stderr: CONFLICT.stderr.replace("configmaps \"web\"", "secrets \"db\"") }
+    : verb === "secret" && isEdit(args) ? ok(`${55 + n++}\nV${MARK}-v${n}.`) : null));
+  await p.startValueEdit("password", cx);
+  typeIn(p, TYPED);
+  p.reviewEdit(cx);
+  await p.applyEdit(cx);
+  assert.equal(p.valueEdit.error.kind, "conflict");
+  await p.reloadEdit(cx);
+  assert.deepEqual([p.valueEdit.resourceVersion, p.valueEdit.base, p.valueEdit.step, p.valueEdit.error], ["56", `${MARK}-v2`, "edit", null]);
+  assert.equal(p.valueEdit.state.value(), TYPED);
+});
+
+test("an edit is dropped when what is shown changes", async () => {
+  const ways = [
+    ["another row", (p) => p.openConfig("configmap", "api", cx)],
+    ["another tab", (p) => p.showTab("pods", cx)],
+    ["another namespace", (p) => p.selectNamespace("other", cx)],
+    ["the panel's ×", (p) => p.closeDetail(cx)],
+    ["Cancel", (p) => p.cancelEdit(cx)],
+  ];
+  for (const [name, leave] of ways) {
+    const { p } = await editPage("configmap");
+    await p.startValueEdit("a.conf", cx);
+    const state = p.valueEdit.state;
+    typeIn(p, TYPED);
+    await leave(p);
+    assert.equal(p.valueEdit, null, name);
+    assert.equal(state.value(), "", `${name}: the editor is emptied`);
+    assert.equal(state.released, true, name);
+  }
+});
+
+test("the same tab's command and the panel's ⟳ keep an edit", async () => {
+  const { p } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, TYPED);
+  p.command("tab-configmaps", cx);
+  await p.reloadDetail(cx);
+  assert.equal(p.valueEdit.state.value(), TYPED);
+  assert.equal(p.valueEdit.resourceVersion, "41"); // still the version the editor's text started from
+});
+
+test("a late edit fetch or apply reply after the edit is dropped changes nothing", async () => {
+  const g = gated();
+  const a = await editPage("secret", (verb, _ns, args) => (verb === "secret" && isEdit(args) ? g.gate.then(() => ok(`55\nV${MARK}.`)) : null));
+  const starting = a.p.startValueEdit("password", cx);
+  await settle();
+  a.p.closeDetail(cx);
+  g.release();
+  await starting;
+  assert.equal(a.p.valueEdit, null);
+  assert.equal(a.p.editBusy, null);
+
+  const h = gated();
+  const b = await editPage("configmap", (_v, _ns, args) => (isPatch(args) ? h.gate.then(() => CONFLICT) : null));
+  await b.p.startValueEdit("a.conf", cx);
+  typeIn(b.p, TYPED);
+  b.p.reviewEdit(cx);
+  const applying = b.p.applyEdit(cx);
+  await settle(); await settle();
+  b.p.closeDetail(cx);
+  h.release();
+  await applying;
+  assert.equal(b.p.valueEdit, null);
+  // No panel is open to say it: the page says it under the header until it is dismissed.
+  const text = "a.conf in web was not saved: web changed on the cluster since it was read. Nothing was written.";
+  assert.deepEqual(b.p.writeOutcome, { ok: false, text });
+  assert.ok(fresh(b.p).includes(text));
+  await b.p.openConfig("configmap", "api", cx);
+  b.p.showTab("pods", cx);
+  assert.ok(fresh(b.p).includes(text), "another row or tab doesn't lose it");
+  click("k8s-write-outcome-dismiss");
+  assert.equal(b.p.writeOutcome, null);
+  assert.ok(!fresh(b.p).includes(text));
+});
+
+test("an edit is dropped unrun when it no longer names what is shown", async () => {
+  const { p, log } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, TYPED);
+  p.reviewEdit(cx);
+  p.namespace = "other"; // by a path that missed the drop
+  await p.applyEdit(cx);
+  assert.equal(p.valueEdit, null);
+  assert.deepEqual(patches(log), []);
+  assert.deepEqual(applyWrites(), []);
+});
+
+test("an edit survives the page being hidden", async () => {
+  const { p } = await editPage("secret");
+  await p.startValueEdit("password", cx);
+  typeIn(p, TYPED);
+  hide();
+  p.tick(cx);
+  await cx.last;
+  assert.equal(p.valueEdit.state.value(), TYPED);
+  assert.equal(p.valueEdit.base, `${MARK}-password`);
+});
+
+test("a value the editor changes on its own can't be edited", async () => {
+  const real = base.EditorState.new;
+  const made = [];
+  base.EditorState.new = (o) => { const s = real({ ...o, value: String(o.value).replace(/\r\n/g, "\n") }); made.push(s); return s; };
+  try {
+    const { p } = await editPage("configmap", (verb) => (verb === "configmap" ? ok(CM_RV("web", "41", "a\r\nb\r\n")) : null));
+    await p.reloadDetail(cx);
+    await p.startValueEdit("a.conf", cx);
+    assert.equal(p.valueEdit, null);
+    assert.deepEqual(p.editNote, { key: "a.conf", text: "The editor would change this value's line endings: it can't be edited here" });
+    assert.equal(made.length, 1);
+    assert.equal(made[0].released, true);
+    assert.equal(made[0].value(), "");
+  } finally { base.EditorState.new = real; }
+});
+
+test("a binary or oversize value can't be edited", async () => {
+  const a = await editPage("secret", (verb, _ns, args) => (verb === "secret" && isEdit(args) ? ok("55\nVab\0cd.") : null));
+  await a.p.startValueEdit("password", cx);
+  assert.equal(a.p.valueEdit, null);
+  assert.match(a.p.editNote.text, /binary/);
+  const b = await editPage("configmap", (verb) => (verb === "configmap" ? ok(CM_RV("web", "41", "x".repeat(262145))) : null));
+  await b.p.reloadDetail(cx);
+  await b.p.startValueEdit("a.conf", cx);
+  assert.equal(b.p.valueEdit, null);
+  assert.match(b.p.editNote.text, /256 KB/);
+});
+
+test("a Secret edit reaches the editor, the diff and the temp file only", async () => {
+  let fail = true;
+  const { p, log } = await editPage("secret", (_v, _ns, args) => (isPatch(args) && fail ? { code: 1, stdout: "", stderr: `Error from server (Forbidden): secrets "db" is forbidden: ${TYPED} ${MARK}` } : null));
+  const sets = [];
+  const set = herdr.data.shared.set.bind(herdr.data.shared);
+  herdr.data.shared.set = (k, v) => { sets.push(JSON.stringify([k, v])); return set(k, v); };
+  const said = [];
+  const sayAll = () => said.push(JSON.stringify([p.panelMessage, p.valueEdit?.error ?? null, p.editNote, p.secretNote, p.formMessage ?? null, p.detail?.error ?? null]));
+  await p.startValueEdit("password", cx);
+  typeIn(p, TYPED);
+  p.reviewEdit(cx);
+  await p.applyEdit(cx);
+  sayAll();
+  assert.deepEqual(p.valueEdit.error, { kind: "forbidden", text: "no permission to change this secret" });
+  fail = false;
+  await p.applyEdit(cx);
+  await cx.last;
+  sayAll();
+  assert.equal(p.valueEdit, null);
+  assert.deepEqual(p.panelMessage, { ok: true, text: "Saved password in db" });
+  const w = applyWrites();
+  assert.equal(w.length, 2); // one file per Apply press
+  assert.notEqual(w[0][0], w[1][0]);
+  assert.equal(herdr.data.writes.length, 2); // and no other file
+  for (const x of w) assert.deepEqual(JSON.parse(x[1]), { metadata: { resourceVersion: "55" }, stringData: { password: TYPED } });
+  for (const s of [...sets, ...said, ...log]) for (const v of [TYPED, MARK]) assert.ok(!s.includes(v), `${v} in ${s.slice(0, 200)}`);
+  assert.equal(p.secretValues.size, 0);
+  assert.equal(localStorage.getItem("dock-k8s.view")?.includes(TYPED) ?? false, false);
+});
+
+test("a failed Secret apply shows the page's own words", async () => {
+  const cases = [
+    [{ code: 1, stdout: "", stderr: `error: something odd ${TYPED}` }, "kubectl couldn't change this secret"],
+    [new Error("spawn failed"), null],
+  ];
+  for (const [answer, text] of cases) {
+    const { p } = await editPage("secret", (_v, _ns, args) => (isPatch(args) ? (answer instanceof Error ? Promise.reject(answer) : answer) : null));
+    await p.startValueEdit("password", cx);
+    typeIn(p, TYPED);
+    p.reviewEdit(cx);
+    await p.applyEdit(cx);
+    assert.equal(p.valueEdit.applying, false);
+    assert.ok(!p.valueEdit.error.text.includes(TYPED));
+    if (text) assert.equal(p.valueEdit.error.text, text);
+    assert.equal(p.valueEdit.state.value(), TYPED); // the typed text is kept
+  }
+});
+
+test("a file that couldn't be deleted is named", async () => {
+  const { p } = await editPage("configmap", (_v, _ns, args) => (args[0] === "-e" && args[1].includes("unlinkSync") ? { code: 1, stdout: "", stderr: "EBUSY" } : null));
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, TYPED);
+  p.reviewEdit(cx);
+  await p.applyEdit(cx);
+  assert.equal(p.panelMessage.ok, false);
+  assert.match(p.panelMessage.text, /^Saved a\.conf in web, but its temporary file couldn't be deleted: C:\/home\/app\/herdr-dock\/secrets\/k8s-apply-\d+-\d+\.json$/);
+});
+
+test("a gone object can't be applied to", async () => {
+  const { p, log } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, TYPED);
+  p.reviewEdit(cx);
+  p.detail.gone = true;
+  await p.applyEdit(cx);
+  assert.deepEqual(patches(log), []);
+  assert.deepEqual(applyWrites(), []);
+  assert.equal(p.valueEdit.error.kind, "gone");
+  assert.equal(p.valueEdit.state.value(), TYPED);
+});
+
+test("no command applies or opens a Secret's editor", async () => {
+  const src = (await import("node:fs")).readFileSync(new URL("../src/mods/dock-k8s/main.js", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("  command(c, cx) {"), src.indexOf("  // The clock (tests replace it)."));
+  const names = [...new Set([...body.matchAll(/c === "([a-z-]+)"/g)].map((m) => m[1]))];
+  assert.ok(names.includes("edit") && names.includes("review") && names.includes("cancel"), names.join(","));
+  assert.ok(!/applyEdit|reloadEdit/.test(body));
+  const s = await editPage("secret");
+  s.p.command("edit", cx);
+  await cx.last;
+  assert.equal(s.p.valueEdit, null);
+  assert.deepEqual(s.log, []);
+  // On a config map: edit opens the first key, review shows it; then every command, with a real change waiting.
+  for (const c of names.filter((n) => n !== "edit" && n !== "review")) {
+    const { p, log } = await editPage("configmap");
+    p.command("edit", cx);
+    await cx.last;
+    assert.equal(p.valueEdit.key, "a.conf");
+    typeIn(p, TYPED);
+    p.command("review", cx);
+    assert.equal(p.valueEdit.step, "review");
+    p.command(c, cx);
+    await cx.last;
+    assert.deepEqual(patches(log), [], c);
+    assert.deepEqual(applyWrites(), [], c);
+  }
+  const { p } = await editPage("configmap");
+  p.command("edit", cx);
+  await cx.last;
+  p.command("cancel", cx);
+  assert.equal(p.valueEdit, null);
+});
+
+// ---- Phase 4: the edit panel ----
+test("each editable key has Edit, and one edit disables the others", async () => {
+  const { p } = await editPage("configmap");
+  fresh(p);
+  assert.ok(has("k8s-cfg-edit-a.conf") && has("k8s-cfg-edit-app.yaml"));
+  assert.ok(!has("k8s-cfg-edit-logo.png")); // binaryData isn't edited here
+  click("k8s-cfg-edit-a.conf");
+  await cx.last;
+  assert.equal(p.valueEdit.key, "a.conf");
+  fresh(p);
+  assert.ok(!has("k8s-cfg-edit-app.yaml") && !has("k8s-cfg-edit-a.conf"));
+  assert.ok(has("k8s-edit-review") && has("k8s-edit-cancel"));
+  assert.ok(has("k8s-cfg-copy-app.yaml")); // the other keys stay usable
+  click("k8s-edit-cancel");
+  fresh(p);
+  assert.ok(has("k8s-cfg-edit-app.yaml") && !has("k8s-edit-review"));
+
+  const s = await editPage("secret");
+  fresh(s.p);
+  assert.ok(has("k8s-sec-edit-password") && has("k8s-sec-edit-user"));
+  click("k8s-sec-edit-password");
+  await cx.last;
+  assert.equal(s.p.valueEdit.key, "password");
+  fresh(s.p);
+  assert.ok(!has("k8s-sec-edit-user") && has("k8s-edit-review") && has("k8s-sec-eye-user"));
+  assert.ok(!has("k8s-sec-eye-password") && !has("k8s-sec-copy-password")); // the editor holds this key now
+});
+
+test("the editor replaces the key's value", async () => {
+  const { p } = await editPage("configmap");
+  assert.ok(fresh(p).includes("listen 8080"));
+  await p.startValueEdit("a.conf", cx);
+  const shown = fresh(p);
+  assert.ok(!shown.includes("listen 8080"), "the value is in the editor now");
+  assert.ok(shown.includes("line-0"), "the other key's value is still drawn");
+  assert.ok(shown.includes("Nothing is written until Apply"));
+});
+
+test("the review names key, object, namespace and cluster and shows the diff", async () => {
+  const { p } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, "listen 9090\nworkers 2\n");
+  fresh(p);
+  click("k8s-edit-review");
+  const shown = fresh(p);
+  for (const s of ["Change a.conf in web?", "Namespace team · cluster dev", "+1", "−1", "listen 9090", "listen 8080"]) assert.ok(shown.includes(s), `${s} in ${shown}`);
+  assert.deepEqual(["k8s-edit-apply", "k8s-edit-back", "k8s-edit-cancel", "k8s-edit-reload"].map(has), [true, true, true, false], JSON.stringify(p.valueEdit.error));
+  click("k8s-edit-back");
+  assert.equal(p.valueEdit.step, "edit");
+  fresh(p);
+  click("k8s-edit-review");
+  fresh(p);
+  click("k8s-edit-apply");
+  await cx.last; await cx.last;
+  assert.equal(p.valueEdit, null);
+  assert.ok(fresh(p).includes("Saved a.conf in web"));
+});
+
+test("Apply is disabled with no change, while applying, and after a conflict", async () => {
+  const g = gated();
+  const { p } = await editPage("configmap", (_v, _ns, args) => (isPatch(args) ? g.gate.then(() => CONFLICT) : null));
+  await p.startValueEdit("a.conf", cx);
+  p.reviewEdit(cx);
+  let shown = fresh(p);
+  assert.ok(shown.includes("No changes") && !has("k8s-edit-apply") && has("k8s-edit-back"));
+  p.backToEdit(cx);
+  typeIn(p, "listen 8080\nworkers 2"); // the last newline only
+  p.reviewEdit(cx);
+  shown = fresh(p);
+  assert.ok(has("k8s-edit-apply"), "a change in the last newline is a change");
+  const applying = p.applyEdit(cx);
+  await settle(); await settle();
+  shown = fresh(p);
+  assert.ok(shown.includes("Working…") && !has("k8s-edit-apply") && !has("k8s-edit-back") && !has("k8s-edit-cancel"));
+  g.release();
+  await applying;
+  shown = fresh(p);
+  assert.ok(shown.includes("web changed on the cluster since it was read. Nothing was written."), shown);
+  assert.ok(!has("k8s-edit-apply") && has("k8s-edit-reload") && has("k8s-edit-back") && has("k8s-edit-cancel"));
+  click("k8s-edit-reload");
+  await cx.last;
+  assert.equal(p.valueEdit.step, "edit");
+  assert.equal(p.valueEdit.error, null);
+});
+
+test("a Secret's values are drawn in the review's diff and nowhere else", async () => {
+  const { p } = await editPage("secret");
+  await p.startValueEdit("password", cx);
+  typeIn(p, TYPED);
+  let shown = fresh(p);
+  assert.ok(!shown.includes(TYPED) && !shown.includes(MARK), "the edit step draws no value outside the editor");
+  p.reviewEdit(cx);
+  shown = fresh(p);
+  assert.ok(shown.includes(TYPED) && shown.includes(`${MARK}-password`) && shown.includes("Change password in db?"));
+  p.backToEdit(cx);
+  shown = fresh(p);
+  assert.ok(!shown.includes(TYPED) && !shown.includes(MARK));
+  p.cancelEdit(cx);
+  shown = fresh(p);
+  assert.ok(!shown.includes(TYPED) && !shown.includes(MARK) && shown.includes(DOTS));
+});
+
+test("a key that can't be edited says why under it", async () => {
+  const { p } = await editPage("secret", (verb, _ns, args) => (verb === "secret" && isEdit(args) ? ok("55\nVab\0cd.") : null));
+  fresh(p);
+  click("k8s-sec-edit-password");
+  await cx.last;
+  const shown = fresh(p);
+  assert.ok(shown.includes("binary value: it can't be edited here"), shown);
+  assert.ok(has("k8s-sec-edit-password") && has("k8s-sec-edit-user"));
+});
+
+test("a secret's Edit shows it is fetching and holds the other buttons", async () => {
+  const g = gated();
+  const { p } = await editPage("secret", (verb, _ns, args) => (verb === "secret" && isEdit(args) ? g.gate.then(() => ok(`55\nV${MARK}.`)) : null));
+  fresh(p);
+  click("k8s-sec-edit-password");
+  await settle();
+  assert.equal(p.editBusy, "password");
+  fresh(p);
+  assert.ok(!has("k8s-sec-edit-password") && !has("k8s-sec-edit-user") && !has("k8s-sec-eye-user") && !has("k8s-sec-copy-user"));
+  g.release();
+  await cx.last;
+  assert.equal(p.valueEdit.key, "password");
+});
+
+// ---- Phase 4, final review fixes ----
+test("a write that lands after the panel closed still says how it went, with a file it couldn't delete", async () => {
+  const g = gated();
+  const { p } = await editPage("secret", (_v, _ns, args) => (isPatch(args) ? g.gate.then(() => ok("patched")) : args[0] === "-e" && args[1].includes("unlinkSync") ? { code: 1, stdout: "", stderr: "EBUSY" } : null));
+  await p.startValueEdit("password", cx);
+  typeIn(p, TYPED);
+  p.reviewEdit(cx);
+  const applying = p.applyEdit(cx);
+  await settle(); await settle();
+  p.selectNamespace("other", cx);
+  g.release();
+  await applying;
+  assert.equal(p.writeOutcome.ok, false);
+  assert.match(p.writeOutcome.text, /^Saved password in db, but its temporary file couldn't be deleted: C:\/home\/app\/herdr-dock\/secrets\/k8s-apply-\d+-\d+\.json$/);
+  const shown = fresh(p);
+  assert.ok(shown.includes(p.writeOutcome.text) && !shown.includes(TYPED));
+});
+
+test("an edit whose key left the object is still drawn, with its error and Cancel", async () => {
+  let gone = false;
+  const noKey = JSON.stringify({ metadata: { name: "web", namespace: "team", resourceVersion: "42", creationTimestamp: "2026-05-01T00:00:00Z" }, data: { "app.yaml": LONG } });
+  const { p } = await editPage("configmap", (verb, _ns, args) => (isPatch(args) ? CONFLICT : verb === "configmap" && gone ? ok(noKey) : null));
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, TYPED);
+  gone = true;
+  await p.reloadDetail(cx); // the panel's ⟳: the model no longer has the key
+  fresh(p);
+  assert.ok(has("k8s-edit-review") && has("k8s-edit-cancel"), "the editor is still there");
+  p.reviewEdit(cx);
+  await p.applyEdit(cx);
+  await p.reloadEdit(cx);
+  const shown = fresh(p);
+  assert.ok(shown.includes("Couldn't load it again: web has no key a.conf now"), shown);
+  assert.ok(has("k8s-edit-cancel") && has("k8s-edit-reload"));
+  assert.equal(p.valueEdit.state.value(), TYPED);
+
+  let keys = "password,user,";
+  const s = await editPage("secret", (verb, _ns, args) => (verb === "secret" && !isEdit(args) && !isValue(args) ? ok(["db", "Opaque", "2026-05-01T00:00:00Z", keys].join("\t")) : null));
+  await s.p.startValueEdit("password", cx);
+  keys = "user,";
+  await s.p.reloadDetail(cx);
+  fresh(s.p);
+  assert.ok(has("k8s-edit-review") && has("k8s-edit-cancel"));
+});
+
+test("Reload that another load overtook doesn't pass off the old value as new", async () => {
+  const g = gated();
+  let held = false;
+  const { p } = await editPage("configmap", (verb, _ns, args) => (isPatch(args) ? CONFLICT : verb === "configmap" && held ? ((held = false), g.gate.then(() => ok(CM_RV("web", "42", "listen 7070\n")))) : null));
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, TYPED);
+  p.reviewEdit(cx);
+  await p.applyEdit(cx);
+  held = true;
+  const reloading = p.reloadEdit(cx);
+  await settle();
+  await p.reloadDetail(cx); // the panel's ⟳ meanwhile: answered at once, with the old object
+  g.release();
+  await reloading;
+  const e = p.valueEdit;
+  assert.equal(e.resourceVersion, "41");
+  assert.equal(e.error.kind, "conflict"); // Apply stays held until a Reload that went through
+  assert.match(e.error.text, /Reload again/);
+  assert.equal(e.loading, false);
+});
+
+test("a change in line endings alone is a change, and the review says so", async () => {
+  const { p, log } = await editPage("secret", (verb, _ns, args) => (verb === "secret" && isEdit(args) ? ok("55\nVa\r\nb\r\n.") : null));
+  await p.startValueEdit("password", cx);
+  assert.equal(p.valueEdit.base, "a\r\nb\r\n");
+  typeIn(p, "a\nb\n");
+  p.reviewEdit(cx);
+  const d = p.editDiff();
+  assert.deepEqual([d.changed, d.added + d.removed], [true, 0]);
+  assert.ok(fresh(p).includes("Only line endings differ") && has("k8s-edit-apply"));
+  await p.applyEdit(cx);
+  assert.equal(patches(log).length, 1);
+  assert.equal(JSON.parse(applyWrites()[0][1]).stringData.password, "a\nb\n");
+});
+
+test("closing and reopening the same secret drops an edit fetch still running", async () => {
+  const g = gated();
+  const { p } = await editPage("secret", (verb, _ns, args) => (verb === "secret" && isEdit(args) ? g.gate.then(() => ok(`55\nV${MARK}.`)) : null));
+  const starting = p.startValueEdit("password", cx);
+  await settle();
+  p.closeDetail(cx);
+  await p.openConfig("secret", "db", cx);
+  g.release();
+  await starting;
+  assert.equal(p.valueEdit, null);
+  assert.equal(p.editBusy, null);
+});
+
+test("typed text that isn't text is refused before anything is written", async () => {
+  const { p, log } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, "a\0b");
+  p.reviewEdit(cx);
+  await p.applyEdit(cx);
+  assert.equal(p.valueEdit.error.kind, "refused");
+  assert.deepEqual(patches(log), []);
+  assert.deepEqual(applyWrites(), []);
+});
+
+test("Reload on an edit that no longer names what is shown drops it and asks nothing", async () => {
+  const { p, log } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  p.namespace = "other";
+  await p.reloadEdit(cx);
+  assert.equal(p.valueEdit, null);
+  assert.deepEqual(log, []);
+});
+
+test("another cluster drops an edit", async () => {
+  const { p } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  const state = p.valueEdit.state;
+  p.settings.clusters.push({ id: "c2", name: "stage", kubeconfig: "/k/b.yaml", context: "stage", namespace: "default" });
+  p.selectCluster("c2", cx);
+  await cx.last;
+  assert.equal(p.clusterId, "c2");
+  assert.equal(p.valueEdit, null);
+  assert.equal(state.released, true);
+});

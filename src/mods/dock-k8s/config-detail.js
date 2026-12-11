@@ -3,13 +3,16 @@
 // and draws that one key's value, Hide drops it, Copy copies it (fetching it when hidden, and keeping nothing). A
 // Secret's value is drawn here and nowhere else. `page` is the K8s view: selected, selectedKind, detail, valueAll,
 // copied, secretValues, secretBusy, secretNote, mono, now(), toggleValueAll(key, cx), copyValue(key, cx),
-// revealSecret(key, cx), hideSecret(key, cx), copySecret(key, cx), run(cx, f), button(...).
+// revealSecret(key, cx), hideSecret(key, cx), copySecret(key, cx), run(cx, f), button(...). Each key that can be
+// edited has Edit (edit-view.js draws the editor and the review in place of its value): valueEdit, editBusy, editNote,
+// panelMessage, startValueEdit(key, cx).
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { KEY_OK } from "../../shared/k8s/kubectl.js";
 import { valueView } from "../../shared/k8s/config.js";
 import { WARN, bad, panelWidth, scrollContent } from "./tables.js";
-import { field, heading, line, loadedText, startedText, titleRow } from "./detail.js";
+import { field, heading, line, loadedText, message, startedText, titleRow } from "./detail.js";
+import { editBox } from "./edit-view.js";
 
 const DOTS = "••••••••";
 const plural = (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`;
@@ -35,29 +38,45 @@ const keyBlock = (t, id, key, right, under) => v_flex().id(id).flex_none().pt(10
     .children(right))
   .children(under);
 
+// The edit open on this panel's object, or null.
+const editOf = (page) => (page.valueEdit && page.valueEdit.kind === page.selectedKind && page.valueEdit.name === page.selected ? page.valueEdit : null);
+const canEdit = (page) => page.valueEdit === null && page.editBusy === null && page.secretBusy === null && !page.detail?.gone;
+const editNote = (page, t, key) => (page.editNote?.key === key
+  ? [div().id(`k8s-edit-note-${key}`).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(page.editNote.text)] : []);
+
 function configMapKeys(page, m, t) {
+  const e = editOf(page);
   return [
-    ...m.data.map(({ key, value }) => keyBlock(t, `k8s-cfg-${key}`, key,
-      [page.button(t, `k8s-cfg-copy-${key}`, page.copied === key ? "Copied" : "Copy", (cx) => page.copyValue(key, cx), { tip: "Copy the whole value" })],
-      [valueBox(page, t, key, value)])),
+    ...(e && !m.data.some((x) => x.key === e.key) ? [keyBlock(t, `k8s-cfg-${e.key}`, e.key, [], [editBox(page, t)])] : []), // its key left the object: the typed text stays reachable
+    ...m.data.map(({ key, value }) => (e?.key === key ? keyBlock(t, `k8s-cfg-${key}`, key, [], [editBox(page, t)]) : keyBlock(t, `k8s-cfg-${key}`, key,
+      [
+        ...(KEY_OK.test(key) ? [page.button(t, `k8s-cfg-edit-${key}`, "Edit", (cx) => page.run(cx, (cx) => page.startValueEdit(key, cx)), { enabled: canEdit(page), tip: "Edit this value; nothing is written until Apply" })] : []),
+        page.button(t, `k8s-cfg-copy-${key}`, page.copied === key ? "Copied" : "Copy", (cx) => page.copyValue(key, cx), { tip: "Copy the whole value" }),
+      ],
+      [valueBox(page, t, key, value), ...editNote(page, t, key)]))),
     ...m.binary.map(({ key, bytes }) => keyBlock(t, `k8s-cfg-${key}`, key, [], [line(t, `binary, ${plural(bytes, "byte")}`)])),
   ];
 }
 
 function secretKey(page, key, t) {
   if (!KEY_OK.test(key)) return keyBlock(t, `k8s-sec-${key}`, key, [], [line(t, "This key's name can't be read here")]);
+  if (editOf(page)?.key === key) return keyBlock(t, `k8s-sec-${key}`, key, [], [editBox(page, t)]);
+  const free = page.editBusy === null; // a fetch for the editor holds this panel's other buttons
   const shown = page.secretValues.has(key);
   const busy = page.secretBusy === key;
   const note = page.secretNote?.key === key ? page.secretNote.text : null;
   return keyBlock(t, `k8s-sec-${key}`, key, [
     page.button(t, `k8s-sec-eye-${key}`, busy ? "…" : shown ? "Hide" : "Show",
       (cx) => (shown ? page.hideSecret(key, cx) : page.run(cx, (cx) => page.revealSecret(key, cx))),
-      { enabled: shown || page.secretBusy === null, primary: shown, tip: shown ? "Hide this value and forget it" : "Fetch this one key's value and show it" }),
+      { enabled: free && (shown || page.secretBusy === null), primary: shown, tip: shown ? "Hide this value and forget it" : "Fetch this one key's value and show it" }),
     page.button(t, `k8s-sec-copy-${key}`, page.copied === key ? "Copied" : "Copy", (cx) => page.run(cx, (cx) => page.copySecret(key, cx)),
-      { enabled: page.secretBusy === null, tip: shown ? "Copy this value" : "Fetch this one key's value and copy it; it isn't shown or kept" }),
+      { enabled: free && page.secretBusy === null, tip: shown ? "Copy this value" : "Fetch this one key's value and copy it; it isn't shown or kept" }),
+    page.button(t, `k8s-sec-edit-${key}`, page.editBusy === key ? "…" : "Edit", (cx) => page.run(cx, (cx) => page.startValueEdit(key, cx)),
+      { enabled: canEdit(page), tip: "Fetch this one key's value into an editor; nothing is written until Apply" }),
   ], [
     shown ? valueBox(page, t, key, page.secretValues.get(key)) : line(t, DOTS),
     ...(note ? [div().id(`k8s-sec-note-${key}`).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(note)] : []),
+    ...editNote(page, t, key),
   ]);
 }
 
@@ -78,10 +97,11 @@ export function configPanel(page, t) {
       .child(field(t, "Created", startedText(m.created, now)))
       .child(field(t, "Keys", plural(count, "key")))
       .child(heading(t, secret ? "KEYS · VALUES HIDDEN UNTIL SHOWN" : "DATA"))
-      .when(count === 0, (x) => x.child(line(t, "No keys")))
-      .children(secret ? m.keys.map((key) => secretKey(page, key, t)) : configMapKeys(page, m, t)));
+      .when(count === 0 && !editOf(page), (x) => x.child(line(t, "No keys")))
+      .children(secret ? [...(editOf(page) && !m.keys.includes(editOf(page).key) ? [editOf(page).key] : []), ...m.keys].map((key) => secretKey(page, key, t)) : configMapKeys(page, m, t)));
   return v_flex().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border)
     .child(titleRow(page, t, d.loading ? "Loading…" : `Load this ${what} again`))
     .child(h_flex().id("k8s-panel-when").h(28).px(14).flex_none().items_center().border_b(1).border_color(t.border).child(loadedText(page, t, d)))
+    .when(page.panelMessage != null, (el) => el.child(message(page, t)))
     .child(scrollContent("k8s-detail-body", body()));
 }
