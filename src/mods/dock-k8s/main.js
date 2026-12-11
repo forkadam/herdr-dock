@@ -13,7 +13,7 @@ import { slashPath } from "../../shared/path.js";
 import { openUrlCommand } from "../../shared/platform.js";
 import { K8S_DEFAULTS, checkK8sSettings, k8sPaths, newClusterId, logLinesOf, refreshSecondsOf, timeoutSecondsOf } from "../../shared/k8s/settings.js";
 import { loadK8sSettings, saveK8sSettings } from "../../shared/k8s/store.js";
-import { classifyError, contextsArgs, deletePodCall, deploymentCall, deploymentsCall, eventsCall, followRest, logsCall, namespacesCall, podCall, podsBySelectorCall, podsCall, rolloutRestartCall, rsOwnerCall, runKubectl, shellRest, terminalArgv } from "../../shared/k8s/kubectl.js";
+import { classifyError, configMapCall, configMapsCall, contextsArgs, deletePodCall, deploymentCall, deploymentsCall, eventsCall, followRest, logsCall, namespacesCall, podCall, podsBySelectorCall, podsCall, rolloutRestartCall, rsOwnerCall, runKubectl, secretKeysCall, secretValueCall, secretsCall, shellRest, terminalArgv, KEY_OK } from "../../shared/k8s/kubectl.js";
 import { parseDeployments, parseNamespaces } from "../../shared/k8s/deployments.js";
 import { parsePods, podBadge, sortPods } from "../../shared/k8s/pods.js";
 import { parseEvents } from "../../shared/k8s/events.js";
@@ -21,12 +21,14 @@ import { podDetail } from "../../shared/k8s/detail.js";
 import { logText } from "../../shared/k8s/logs.js";
 import { deploymentDetail } from "../../shared/k8s/deployment-detail.js";
 import { dueAction } from "../../shared/k8s/poll.js";
+import { configMapDetail, isBinaryText, parseConfigList, secretDetail, secretValueOf, valueView } from "../../shared/k8s/config.js";
 import { TABS, sidebar } from "./sidebar.js";
 import { settingsTab } from "./settings-tab.js";
 import { header, switchMenu } from "./header.js";
-import { deploymentsTable, eventsTable, podsTable, shownDeployments, shownPods } from "./tables.js";
+import { configMapsTable, deploymentsTable, eventsTable, podsTable, secretsTable, shownConfigMaps, shownDeployments, shownPods, shownSecrets } from "./tables.js";
 import { overviewTab } from "./overview.js";
 import { detailPanel } from "./detail.js";
+import { configPanel } from "./config-detail.js";
 
 const MOD = "dock-k8s";
 const BADGE_KEY = `dock.page.badge.${MOD}`;
@@ -36,11 +38,20 @@ const FAST_MS = 2000; // after a restart went through, the refresh comes this of
 const FAST_FOR_MS = 20000; // …for this long, so the old pod going and the new one starting are seen
 const LOOP_MS = 1000; // the refresh loop's tick (dueAction decides what each one does)
 // One refresh by tab: the kinds asked for, in order (one call each, one after another).
-const REFRESH = { overview: ["pods", "deployments", "events"], pods: ["pods", "events"], deployments: ["deployments", "events"], events: ["events"], settings: [] };
-const CALLS = { pods: podsCall, deployments: deploymentsCall, events: (ns) => eventsCall(ns) };
-const PARSE = { pods: parsePods, deployments: parseDeployments, events: parseEvents };
-const emptyRows = () => ({ pods: [], deployments: [], events: [] });
-const noneLoaded = () => ({ pods: false, deployments: false, events: false });
+const REFRESH = { overview: ["pods", "deployments", "events"], pods: ["pods", "events"], deployments: ["deployments", "events"], events: ["events"],
+  configmaps: ["configmaps", "events"], secrets: ["secrets", "events"], settings: [] };
+const CALLS = { pods: podsCall, deployments: deploymentsCall, events: (ns) => eventsCall(ns), configmaps: configMapsCall, secrets: secretsCall };
+const PARSE = { pods: parsePods, deployments: parseDeployments, events: parseEvents, configmaps: parseConfigList, secrets: parseConfigList };
+const emptyRows = () => ({ pods: [], deployments: [], events: [], configmaps: [], secrets: [] });
+const noneLoaded = () => ({ pods: false, deployments: false, events: false, configmaps: false, secrets: false });
+// The lists whose rows open a panel: what `selectedKind` is on each tab, its shown rows and its scroll handle.
+const LISTS = {
+  pods: { kind: "pod", shown: shownPods, scroll: "podScroll" },
+  deployments: { kind: "deployment", shown: shownDeployments, scroll: "depScroll" },
+  configmaps: { kind: "configmap", shown: shownConfigMaps, scroll: "cmScroll" },
+  secrets: { kind: "secret", shown: shownSecrets, scroll: "secretScroll" },
+};
+const TAB_OF = { pod: "pods", deployment: "deployments", configmap: "configmaps", secret: "secrets" }; // where a kind's panel is drawn
 const FIELDS = Object.keys(K8S_DEFAULTS).filter((k) => k !== "v"); // the draft's fields
 const NUMBER_FIELDS = ["refreshSeconds", "logLines", "timeoutSeconds"]; // typed in a text box
 const TEXT_FIELDS = [...NUMBER_FIELDS, "kubectl"]; // each has an input
@@ -69,7 +80,17 @@ export default class K8s extends View {
     this.addSeq = 0; // the latest Add step; an older one that finishes later gives way
     this.saveMessage = null; // why Save did nothing (the Add box is open), shown under Save
     this.authPaused = false; // signed out: the automatic refresh and badge check wait for ⟳ or a switch
-    this.selectedKind = "pod"; // what `selected` names: "pod" (its panel is drawn on Pods) | "deployment" (on Deployments)
+    // What `selected` names, its panel drawn on that kind's tab: "pod" | "deployment" | "configmap" | "secret".
+    this.selectedKind = "pod";
+    this.valueAll = new Set(); // the keys of the panel's config map or secret whose value is shown in full
+    this.copied = null; // the key whose value was copied last (its button says so)
+    // A secret's values that are shown now: key -> text. They live here and nowhere else: never in the shared state,
+    // a file, the view store, a toast or an error text; Copy is the one way out. Hide, ×, ⟳, another row, tab,
+    // namespace or cluster, and the page being hidden all empty it (dropSecretValues).
+    this.secretValues = new Map();
+    this.secretSeq = 0; // bumped by every drop: a value call still running is then for nothing
+    this.secretBusy = null; // the key whose value is being fetched (one at a time)
+    this.secretNote = null; // { key, text }: why that key's value isn't shown (gone, binary, refused)
     this.panelTab = "detail"; // the panel's tab: "detail" | "logs" (a pod's; another row opens on Detail)
     // The Logs tab's text: null before it is first shown for the pod, else { container, previous, loading, lines, cut,
     // note (why there is nothing to show), error }. Loaded when the tab is shown, on a container or Previous change and
@@ -116,6 +137,8 @@ export default class K8s extends View {
     // Host calls: made here and in event handlers, never in render.
     this.podScroll = ScrollHandle.new(); // the pod table's position: `next` and `prev` bring the pod into view
     this.depScroll = ScrollHandle.new(); // the deployment table's, as podScroll
+    this.cmScroll = ScrollHandle.new(); // the config map table's
+    this.secretScroll = ScrollHandle.new(); // the secret table's
     this.logScroll = ScrollHandle.new(); // the Logs tab's position: a load brings the newest line into view
     this.inputs = {};
     for (const key of TEXT_FIELDS) {
@@ -153,25 +176,26 @@ export default class K8s extends View {
     });
   }
 
-  // Commands (`herdr-app do dock-k8s.<name>`; keys.json can bind them): tab-<overview|pods|deployments|events|settings>,
-  // next / prev (on Pods or Deployments: the next or previous row of the table, its panel open), close (the panel),
+  // Commands (`herdr-app do dock-k8s.<name>`; keys.json can bind them): tab-<overview|pods|deployments|events|configmaps|
+  // secrets|settings>, next / prev (on a list whose rows open a panel: the next or previous row, its panel open), close (the panel),
   // refresh; with a pod's panel open: detail / logs (its tabs), logs-container (the next container's logs),
   // logs-previous (toggles the previous run); restart (opens the panel's Restart confirm: the pod's, or the
-  // deployment's on its panel; nothing here answers it yes), cancel (closes it).
+  // deployment's on its panel; nothing here answers it yes), cancel (closes it); value-all (the first long value of a
+  // config map's panel, or of a secret's shown values, opens or closes). Nothing here shows or copies a secret's value.
   command(c, cx) {
     if (c.startsWith("tab-")) {
       const id = c.slice(4);
       if (id === "settings" || TABS.some((x) => x.id === id)) this.showTab(id, cx);
     } else if (c === "next" || c === "prev") {
-      if (this.tab !== "pods" && this.tab !== "deployments") return;
-      const dep = this.tab === "deployments";
-      const order = (dep ? shownDeployments(this) : shownPods(this)).map((x) => x.name);
+      const l = LISTS[this.tab];
+      if (!l) return;
+      const order = l.shown(this).map((x) => x.name);
       if (order.length === 0) return;
-      const i = this.selectedKind === (dep ? "deployment" : "pod") ? order.indexOf(this.selected) : -1;
+      const i = this.selectedKind === l.kind ? order.indexOf(this.selected) : -1;
       const j = i < 0 ? (c === "next" ? 0 : order.length - 1) : Math.min(order.length - 1, Math.max(0, i + (c === "next" ? 1 : -1)));
       if (i >= 0 && j === i) return;
-      (dep ? this.depScroll : this.podScroll).scroll_to_item(j); // the rows are the scroll area's children, in this order
-      this.run(cx, (cx) => (dep ? this.openDeployment(order[j], cx) : this.openPod(order[j], cx)));
+      this[l.scroll].scroll_to_item(j); // the rows are the scroll area's children, in this order
+      this.run(cx, (cx) => this.openRow(l.kind, order[j], cx));
     } else if (c === "detail" || c === "logs") this.showPanelTab(c, cx);
     else if (c === "logs-container") {
       const names = (this.detail?.model?.containers ?? []).map((x) => x.name);
@@ -184,6 +208,7 @@ export default class K8s extends View {
       else this.askRestartPod(cx);
     }
     else if (c === "cancel") this.cancelConfirm(cx);
+    else if (c === "value-all") this.toggleFirstLongValue(cx);
     else if (c === "close") this.closeDetail(cx);
     else if (c === "refresh") this.refreshNow(cx);
   }
@@ -217,6 +242,7 @@ export default class K8s extends View {
     this.podFilter = null;
     this.menu = null;
     this.confirm = null;
+    this.dropSecretValues(); // a secret's panel waits on its tab with nothing revealed
     if (changed) this.refreshNow(cx);
     cx.notify();
   }
@@ -693,6 +719,21 @@ export default class K8s extends View {
     await this.loadDetail(cx);
   }
 
+  // A config map or secret row clicked (`kind`: "configmap" | "secret"): its panel, beside its table.
+  async openConfig(kind, name, cx) {
+    if (!this.cluster() || !name) return;
+    if (name !== this.selected || this.selectedKind !== kind) this.dropPanelState();
+    this.selected = name;
+    this.selectedKind = kind;
+    await this.loadDetail(cx);
+  }
+
+  openRow(kind, name, cx) {
+    if (kind === "pod") return this.openPod(name, cx);
+    if (kind === "deployment") return this.openDeployment(name, cx);
+    return this.openConfig(kind, name, cx);
+  }
+
   // A pod in the deployment's panel: the Pods tab, with that pod's panel.
   openPodFromDeployment(name, cx) {
     this.showTab("pods", cx);
@@ -704,6 +745,105 @@ export default class K8s extends View {
     this.dropLogs();
     this.panelMessage = null;
     this.confirm = null;
+    this.valueAll = new Set();
+    this.dropSecretValues();
+  }
+
+  // ---- a config map's or a secret's values ----
+
+  // Whatever of a secret is shown, or on its way, is forgotten.
+  dropSecretValues() {
+    this.secretValues.clear();
+    this.secretBusy = null;
+    this.secretNote = null;
+    this.copied = null;
+    this.secretSeq++;
+  }
+
+  toggleValueAll(key, cx) {
+    if (this.valueAll.has(key)) this.valueAll.delete(key);
+    else this.valueAll.add(key);
+    cx.notify();
+  }
+
+  // The `value-all` command: the first long value of the panel (a secret's only when shown) opens, or closes.
+  toggleFirstLongValue(cx) {
+    if (!this.detail?.model || this.detail.kind !== this.selectedKind) return;
+    const values = this.selectedKind === "configmap" ? this.detail.model.data.map((x) => [x.key, x.value])
+      : this.selectedKind === "secret" ? [...this.secretValues] : [];
+    const first = values.find(([key, value]) => this.valueAll.has(key) || valueView(value, false).cut);
+    if (first) this.toggleValueAll(first[0], cx);
+  }
+
+  // A config map's Copy: the whole value, not the part drawn.
+  copyValue(key, cx) {
+    const entry = this.selectedKind === "configmap" ? this.detail?.model?.data?.find((x) => x.key === key) : null;
+    if (!entry) return;
+    cx.write_to_clipboard(entry.value);
+    this.copied = key;
+    cx.notify();
+  }
+
+  // One key's value of the secret shown, by its own kubectl call -> the text, or null (secretNote says why, unless
+  // the panel moved on meanwhile: that reply is dropped). One call at a time. The note is never kubectl's own output:
+  // a template that fails makes kubectl print the object it was given.
+  async fetchSecretValue(key, cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    if (!c || !name || this.selectedKind !== "secret" || this.secretBusy !== null || !KEY_OK.test(String(key ?? ""))) return null;
+    if (!this.detail?.model?.keys?.includes(key)) return null;
+    const ns = this.namespace;
+    const place = this.placeKey();
+    const seq = this.secretSeq;
+    const current = () => seq === this.secretSeq && this.selected === name && this.selectedKind === "secret" && this.placeKey() === place;
+    this.secretBusy = key;
+    this.secretNote = null;
+    cx.notify();
+    let value = null;
+    let note = null;
+    try {
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, secretValueCall(ns, name, key), { object: name });
+      if (!r.ok) note = secretErrorText(r.error, "key");
+      else {
+        const v = secretValueOf(r.stdout);
+        if (!v.found) note = `${name} has no key ${key} now; ⟳ loads its keys again`;
+        else if (isBinaryText(v.value)) note = "binary value, not shown";
+        else value = v.value;
+      }
+    } catch {
+      note = "kubectl couldn't read this key";
+    }
+    if (!current()) { cx.notify(); return null; }
+    this.secretBusy = null;
+    if (note) this.secretNote = { key, text: note };
+    cx.notify();
+    return value;
+  }
+
+  // Show: the key's value is fetched and kept while it is shown.
+  async revealSecret(key, cx) {
+    const value = await this.fetchSecretValue(key, cx); // null when the panel moved on meanwhile
+    if (value === null) return;
+    this.secretValues.set(key, value);
+    cx.notify();
+  }
+
+  // Hide: the value is forgotten (and a fetch still running is for nothing).
+  hideSecret(key, cx) {
+    this.secretValues.delete(key);
+    this.valueAll.delete(key);
+    this.secretBusy = null;
+    this.secretSeq++;
+    cx.notify();
+  }
+
+  // Copy: the shown value, or one fetched for this and not kept.
+  async copySecret(key, cx) {
+    const value = this.secretValues.has(key) ? this.secretValues.get(key) : await this.fetchSecretValue(key, cx);
+    if (value === null || value === undefined) return;
+    cx.write_to_clipboard(value);
+    this.copied = key;
+    cx.notify();
   }
 
   // The panel's ⟳: the tab shown loads again.
@@ -924,13 +1064,14 @@ export default class K8s extends View {
   // new one comes.
   async loadDetail(cx) {
     if (this.selectedKind === "deployment") return this.loadDeployment(cx);
+    if (this.selectedKind === "configmap" || this.selectedKind === "secret") return this.loadConfig(cx);
     const c = this.cluster();
     const name = this.selected;
     if (!c || !name) return;
     const ns = this.namespace;
     const place = this.placeKey();
     const seq = ++this.detailSeq;
-    const kept = this.detail?.kind !== "deployment" && this.detail?.model?.name === name ? this.detail : null;
+    const kept = this.detail && !this.detail.kind && this.detail.model?.name === name ? this.detail : null;
     // deployment: the Deployment behind the pod's ReplicaSet (null: none, or not known); rs: the ReplicaSet whose
     // owner was asked (once per pod: ⟳ doesn't ask again unless that lookup failed).
     this.detail = { loading: true, model: kept?.model ?? null, events: kept?.events ?? null, error: null, deployment: kept?.deployment ?? null, rs: kept?.rs ?? null,
@@ -962,6 +1103,36 @@ export default class K8s extends View {
       }
     } catch (err) {
       if (current()) this.detail.error = msg(err);
+    } finally {
+      if (current()) this.detail.loading = false;
+      cx.notify();
+    }
+  }
+
+  // The selected config map's JSON, or the selected secret's key names (never its values), under loadDetail's rules.
+  // ⟳ on a secret forgets what was shown: it may have changed.
+  async loadConfig(cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    const kind = this.selectedKind;
+    if (!c || !name) return;
+    const secret = kind === "secret";
+    const ns = this.namespace;
+    const place = this.placeKey();
+    const seq = ++this.detailSeq;
+    if (secret) this.dropSecretValues();
+    const kept = this.detail?.kind === kind && this.detail.model?.name === name ? this.detail : null;
+    this.detail = { kind, loading: true, model: kept?.model ?? null, error: null, gone: kept?.gone ?? false, loadedAt: kept?.loadedAt ?? null };
+    cx.notify();
+    const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === kind && this.placeKey() === place;
+    try {
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, secret ? secretKeysCall(ns, name) : configMapCall(ns, name), { object: name });
+      if (!current()) return;
+      if (!r.ok) { this.detail.error = secret ? secretErrorText(r.error, "secret") : r.error.text; return; }
+      this.detail.model = secret ? secretDetail(r.stdout) : configMapDetail(r.stdout);
+      this.detail.loadedAt = this.now();
+    } catch (err) {
+      if (current()) this.detail.error = secret ? "kubectl couldn't read this secret" : msg(err);
     } finally {
       if (current()) this.detail.loading = false;
       cx.notify();
@@ -1014,6 +1185,7 @@ export default class K8s extends View {
   // when hidden with the check off); a tick while a run is busy does nothing (it isn't queued). While shown it redraws,
   // so "N s ago" counts.
   tick(cx) {
+    if ((this.secretValues.size > 0 || this.secretBusy !== null) && !pageShown(MOD)) this.dropSecretValues(); // out of sight: forgotten
     if (!this.settings) return;
     if (!this.cluster()) {
       // No cluster to count: the badge goes, once (not every second).
@@ -1042,7 +1214,7 @@ export default class K8s extends View {
       this.lastFullAt = now;
       cx.spawn(async (cx) => this.refresh(cx));
       // The panel follows too while the restart plays out (a pod that is gone has nothing more to load).
-      if (fast && this.selected && this.detail && !this.detail.gone && !this.detail.loading) cx.spawn(async (cx) => this.loadDetail(cx));
+      if (fast && this.selected && this.detail && !this.detail.kind?.match(/configmap|secret/) && !this.detail.gone && !this.detail.loading) cx.spawn(async (cx) => this.loadDetail(cx));
     } else if (action === "badge") {
       this.lastBadgeAt = now;
       cx.spawn(async (cx) => this.badgeCheck(cx));
@@ -1112,7 +1284,11 @@ export default class K8s extends View {
       setShared(BADGE_KEY, podBadge(list));
     } else {
       this.rows[kind] = list;
-      if (kind === "deployments" && this.selected && this.detail && this.selectedKind === "deployment") this.detail.gone = !list.some((d) => d.name === this.selected);
+      const sel = LISTS[kind]?.kind; // the kind of row this list holds, when its rows open a panel
+      if (sel && this.selected && this.detail && this.selectedKind === sel) {
+        this.detail.gone = !list.some((d) => d.name === this.selected);
+        if (this.detail.gone && sel === "secret") this.dropSecretValues();
+      }
     }
     this.loaded[kind] = true;
   }
@@ -1162,6 +1338,8 @@ export default class K8s extends View {
     if (this.tab === "pods") return podsTable(this, t);
     if (this.tab === "deployments") return deploymentsTable(this, t);
     if (this.tab === "events") return eventsTable(this, t);
+    if (this.tab === "configmaps") return configMapsTable(this, t);
+    if (this.tab === "secrets") return secretsTable(this, t);
     return overviewTab(this, t);
   }
 
@@ -1169,7 +1347,7 @@ export default class K8s extends View {
     if (this.tab === "settings") return settingsTab(this, t);
     if (!this.cluster()) return this.noClusters(t);
     // The panel of the row selected, on its own tab (the table narrows beside it).
-    const panel = this.selected !== null && this.tab === (this.selectedKind === "deployment" ? "deployments" : "pods");
+    const panel = this.selected !== null && this.tab === TAB_OF[this.selectedKind];
     return v_flex().id("k8s-main").flex_1().min_w(0).min_h(0)
       .on_size_change((size, cx) => { if (Math.abs((size?.width ?? 0) - (this.mainW ?? 0)) > 2) { this.mainW = size.width; cx.notify(); } })
       .child(header(this, t))
@@ -1178,7 +1356,7 @@ export default class K8s extends View {
       // (rows spilled over the header, or the table collapsed to its titles) instead of the split's.
       .when(panel, (el) => el.child(h_flex().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch()
         .child(this.body(t))
-        .child(detailPanel(this, t))));
+        .child(this.selectedKind === "configmap" || this.selectedKind === "secret" ? configPanel(this, t) : detailPanel(this, t))));
   }
 
   render(cx) {
@@ -1189,6 +1367,15 @@ export default class K8s extends View {
       .child(this.main(t))
       .when(this.menu !== null && this.tab !== "settings" && this.cluster() !== null, (el) => el.child(switchMenu(this, t)));
   }
+}
+
+// Why a secret call failed, in words of the page's own (`what`: "key" | "secret"): kubectl's output isn't shown, since
+// a failed template prints the object. The texts classifyError builds without stderr pass through.
+function secretErrorText(e, what) {
+  if (["timeout", "missing", "no-kubeconfig", "no-namespace", "not-found"].includes(e.kind)) return e.text;
+  if (e.kind === "forbidden") return "no permission to read this secret";
+  if (e.kind === "unauthorized") return "signed out: run kubectl in a terminal to sign in, then press ⟳";
+  return `kubectl couldn't read this ${what}`;
 }
 
 // What a cluster entry points at: the same id with another kubeconfig or context is another cluster.

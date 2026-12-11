@@ -1,5 +1,5 @@
-// The Kubernetes page's left list: Overview, Pods, Deployments, Events (▲ its Warning events of the last hour), the
-// shown one raised; then, set apart, Settings (marked while the draft has unsaved changes). `page` is the K8s view:
+// The Kubernetes page's left list: Overview, Pods, Deployments, Events (▲ its Warning events of the last hour),
+// ConfigMaps, Secrets, the shown one raised; then, set apart, Settings (marked while the draft has unsaved changes). `page` is the K8s view:
 // tab, draft.dirty, rows.events, now(), showTab(id, cx).
 import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
@@ -10,6 +10,8 @@ export const TABS = [
   { id: "pods", name: "Pods" },
   { id: "deployments", name: "Deployments" },
   { id: "events", name: "Events" },
+  { id: "configmaps", name: "ConfigMaps" },
+  { id: "secrets", name: "Secrets" },
 ];
 
 export function sidebar(page, t) {

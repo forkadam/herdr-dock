@@ -43,6 +43,24 @@ export const rolloutRestartCall = (ns, deployment) => ["rollout", "restart", "de
 export const deploymentCall = (ns, name) => ["get", "deployment", name, "-n", ns, "-o", "json"];
 export const podsBySelectorCall = (ns, selector) => ["get", "pods", "-n", ns, "-l", selector, "-o", "jsonpath=" + PODS_TEMPLATE];
 
+// Phase 3: ConfigMaps and Secrets, read only. The lists and a Secret's detail print key names, never values. A
+// template that fails makes kubectl print the whole object it was given, so none of these can fail on the data: no
+// `index`, and base64decode only on a Secret's own value (always base64).
+export const CONFIG_LIST_TEMPLATE =
+  String.raw`{{range .items}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}{{range $k, $v := .binaryData}}{{$k}},{{end}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\n"}}{{end}}`;
+export const SECRET_KEYS_TEMPLATE =
+  String.raw`{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}`;
+export const KEY_OK = /^[-._a-zA-Z0-9]+$/; // what the API server allows in a key; anything else stays out of a template
+export const configMapsCall = (ns) => ["get", "configmaps", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
+export const secretsCall = (ns) => ["get", "secrets", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
+export const configMapCall = (ns, name) => ["get", "configmap", name, "-n", ns, "-o", "json"];
+export const secretKeysCall = (ns, name) => ["get", "secret", name, "-n", ns, "-o", "go-template=" + SECRET_KEYS_TEMPLATE];
+// One key's value, decoded: "V" then the value, or nothing when the key isn't there (config.js secretValueOf).
+export function secretValueCall(ns, name, key) {
+  if (!KEY_OK.test(String(key ?? ""))) throw new Error("key");
+  return ["get", "secret", name, "-n", ns, "-o", `go-template={{range $k, $v := .data}}{{if eq $k "${key}"}}V{{$v | base64decode}}{{end}}{{end}}`];
+}
+
 // A Herdr terminal's command: kubectl with the cluster's own flags, and no --request-timeout (it would cut `logs -f`).
 export const terminalArgv = (settings, cluster, rest) => [
   settings.kubectl, ...(cluster.kubeconfig ? ["--kubeconfig", cluster.kubeconfig] : []), "--context", cluster.context, ...rest,

@@ -1,5 +1,6 @@
 // The Kubernetes page's lists: Pods (name, ready, status, restarts, owner kind, node, age), Deployments (name,
-// ready/desired, up-to-date, available, age) and Events (type, reason, object, message, count, last seen). Problem rows
+// ready/desired, up-to-date, available, age), Events (type, reason, object, message, count, last seen), and ConfigMaps
+// and Secrets (name, a Secret's type, the key names, age; never a value). Problem rows
 // come first (the parsers sort them) and draw in the warning colour, a failed or crash looping pod in the error colour.
 // Search filters by name (an event by its object), Overview's count by its filter. An empty list says why. A pod row
 // opens the detail panel (detail.js); while it is open that row stays highlighted and the table drops the columns the
@@ -24,6 +25,8 @@ export const agoOf = (ms, now) => (ms ? age(new Date(ms).toISOString(), now) : "
 export const shownPods = (page) => page.rows.pods.filter((p) => has(page, p.name) && (page.podFilter ? podFilter(page.podFilter)(p) : true));
 export const shownDeployments = (page) => page.rows.deployments.filter((d) => has(page, d.name));
 export const shownEvents = (page) => page.rows.events.filter((e) => has(page, e.object));
+export const shownConfigMaps = (page) => page.rows.configmaps.filter((x) => has(page, x.name));
+export const shownSecrets = (page) => page.rows.secrets.filter((x) => has(page, x.name));
 
 // Column `w` px wide, or the rest (`flex`, at least `min`); a `shrink` column gives way first when the page is narrow
 // (the browser beside it, say). The cell's text truncates.
@@ -125,7 +128,7 @@ function filterBar(page, t) {
 
 export function podsTable(page, t) {
   const now = page.now();
-  const open = page.selected != null && page.selectedKind !== "deployment";
+  const open = page.selected != null && page.selectedKind === "pod";
   // The table's width: the page's main area (measured by main.js; before that the panel is taken to leave little).
   const cols = podCols(page.mainW === null ? (open ? 0 : null) : page.mainW - (open ? panelWidth(page.mainW) : 0));
   const rows = shownPods(page).map((p) => {
@@ -179,3 +182,27 @@ export function eventsTable(page, t) {
   }
   return list(page, t, "events", cols, rows, page.loaded.events, page.rows.events.length);
 }
+
+// "3 · a.conf, b.conf, c.conf" (the cell truncates).
+const keysText = (x) => (x.keys.length === 0 ? "0" : `${x.keys.length} · ${x.keys.join(", ")}`);
+const CONFIG_COLS = [
+  { title: "NAME", flex: true, min: 200, get: (x) => x.name },
+  { title: "KEYS", flex: true, min: 160, get: keysText },
+  { title: "AGE", w: 56, right: true, get: (x, now) => age(x.created, now) },
+];
+const SECRET_COLS = [CONFIG_COLS[0], { title: "TYPE", w: 190, get: (x) => x.type }, CONFIG_COLS[1], CONFIG_COLS[2]];
+const CONFIG_SMALL_COLS = [{ title: "NAME", flex: true, min: 120, get: (x) => x.name }]; // beside its panel on a narrow page
+const CONFIG_DROP = ["AGE", "TYPE", "KEYS"];
+
+// One of the two lists. `kind`: "configmap" | "secret".
+function configTable(page, t, kind, tab, all, shown, idOf, handle) {
+  const now = page.now();
+  const open = page.selected != null && page.selectedKind === kind;
+  const cols = fitCols(all, CONFIG_DROP, page.mainW === null ? (open ? 0 : null) : page.mainW - (open ? panelWidth(page.mainW) : 0), CONFIG_SMALL_COLS);
+  const rows = shown.map((x) => row(t, idOf(x.name), cols, cols.map((c) => c.get(x, now)), null,
+    { selected: open && x.name === page.selected, onClick: (cx) => page.run(cx, (cx) => page.openConfig(kind, x.name, cx)) }));
+  return list(page, t, tab, cols, rows, page.loaded[tab], page.rows[tab].length, null, handle ?? null);
+}
+
+export const configMapsTable = (page, t) => configTable(page, t, "configmap", "configmaps", CONFIG_COLS, shownConfigMaps(page), (n) => `k8s-cm-${n}`, page.cmScroll);
+export const secretsTable = (page, t) => configTable(page, t, "secret", "secrets", SECRET_COLS, shownSecrets(page), (n) => `k8s-secret-${n}`, page.secretScroll);

@@ -2219,3 +2219,537 @@ test("the deployment panel and the Logs tab say when they loaded too", async () 
   l.advance(4000);
   assert.ok(confirmTexts(l.p).includes("loaded 4s ago"));
 });
+
+// ---- Phase 3: ConfigMaps and Secrets ----
+const CFG_ROW = (name, type, keys) => [name, type || "<no value>", keys.map((k) => k + ",").join(""), "2026-01-01T00:00:00Z"].join("\t");
+const LONG = Array.from({ length: 50 }, (_, i) => `line-${i}`).join("\n");
+const CM_JSON = (name) => JSON.stringify({ metadata: { name, namespace: "team", creationTimestamp: "2026-05-01T00:00:00Z" }, data: { "app.yaml": LONG, "a.conf": "listen 8080\nworkers 2" }, binaryData: { "logo.png": "AAAA" } });
+const MARK = "S3CR3T-marker";
+const isValue = (args) => args.some((a) => a.includes("base64decode"));
+const valueKey = (args) => /eq \$k "([^"]+)"/.exec(args.find((a) => a.includes("base64decode")))?.[1];
+const cfgAnswer = (extra = () => null) => (verb, ns, args) => extra(verb, ns, args) ?? (
+  verb === "configmaps" ? ok([CFG_ROW("web", "", ["a.conf", "app.yaml"]), CFG_ROW("api", "", [])].join("\n") + "\n")
+    : verb === "secrets" ? ok([CFG_ROW("db", "Opaque", ["password", "user"]), CFG_ROW("tls", "kubernetes.io/tls", ["tls.crt", "tls.key"])].join("\n") + "\n")
+      : verb === "configmap" ? ok(CM_JSON(args[args.indexOf("configmap") + 1]))
+        : verb === "secret" && isValue(args) ? ok("V" + MARK + "-" + valueKey(args))
+          : verb === "secret" ? ok([args[args.indexOf("secret") + 1], "Opaque", "2026-05-01T00:00:00Z", "password,user,"].join("\t"))
+            : null);
+async function cfgPage(tab, extra) {
+  const r = await k8sPage(cfgAnswer(extra));
+  r.p.tab = tab;
+  show();
+  r.p.tick(cx);
+  await cx.last;
+  r.log.length = 0;
+  return r;
+}
+const drawn = (p) => { clearTexts(); p.render(cx); return texts().join(" | "); };
+
+test("the left list has ConfigMaps and Secrets", async () => {
+  const { p } = await k8sPage(cfgAnswer());
+  p.render(cx);
+  assert.ok(Object.keys(handlers()).includes("k8s-tab-configmaps:on_click"));
+  assert.ok(Object.keys(handlers()).includes("k8s-tab-secrets:on_click"));
+  p.command("tab-secrets", cx);
+  assert.equal(p.tab, "secrets");
+  p.command("tab-configmaps", cx);
+  assert.equal(p.tab, "configmaps");
+});
+
+test("config maps list: one refresh asks configmaps then events", async () => {
+  const { p, log, advance } = await cfgPage("configmaps");
+  advance(11000); p.tick(cx); await cx.last;
+  assert.equal(log.length, 2);
+  assert.ok(log[0].startsWith(`${FLAGS} get configmaps -n team -o go-template=`), log[0]);
+  assert.equal(log[1], `${FLAGS} get events -n team -o json`);
+  assert.deepEqual(p.rows.configmaps.map((x) => x.name), ["api", "web"]);
+  const shown = drawn(p);
+  for (const s of ["web", "2 · a.conf, app.yaml", "api", "2 config maps", "KEYS"]) assert.ok(shown.includes(s), `${s} in ${shown}`);
+  assert.ok(!texts().includes("TYPE"));
+});
+
+test("secrets list shows types and asks for no values", async () => {
+  const { p, log, advance } = await cfgPage("secrets");
+  advance(11000); p.tick(cx); await cx.last;
+  assert.ok(log[0].startsWith(`${FLAGS} get secrets -n team -o go-template=`), log[0]);
+  assert.ok(log.every((l) => !l.includes("base64decode") && !l.includes("get secrets -n team -o json")));
+  const shown = drawn(p);
+  for (const s of ["db", "Opaque", "kubernetes.io/tls", "2 · password, user", "2 secrets", "TYPE"]) assert.ok(shown.includes(s), `${s} in ${shown}`);
+});
+
+test("a forbidden secrets list says so, and Pods still works", async () => {
+  const { p } = await cfgPage("secrets", (verb) => (verb === "secrets" ? { code: 1, stdout: "", stderr: 'Error from server (Forbidden): secrets is forbidden: User "u" cannot list resource "secrets"' } : null));
+  assert.equal(p.error.kind, "forbidden");
+  assert.ok(!p.error.partial);
+  assert.deepEqual(p.rows.secrets, []);
+  p.showTab("pods", cx);
+  await cx.last;
+  assert.equal(p.error, null);
+  assert.deepEqual(p.rows.pods.map((x) => x.name), ["web-1"]);
+});
+
+test("search narrows the config maps and the count", async () => {
+  const { p } = await cfgPage("configmaps");
+  p.search = "we";
+  const shown = drawn(p);
+  assert.ok(shown.includes("1 config maps") || shown.includes("1 config map"), shown);
+  p.render(cx);
+  assert.ok(texts().includes("web"));
+  assert.ok(!texts().includes("api"));
+});
+
+test("next and prev walk the config maps and the secrets", async () => {
+  const a = await cfgPage("configmaps");
+  a.p.command("next", cx); await cx.last;
+  assert.deepEqual([a.p.selected, a.p.selectedKind], ["api", "configmap"]);
+  a.p.command("next", cx); await cx.last;
+  assert.equal(a.p.selected, "web");
+  a.p.command("prev", cx); await cx.last;
+  assert.equal(a.p.selected, "api");
+  const b = await cfgPage("secrets");
+  b.p.command("next", cx); await cx.last;
+  assert.deepEqual([b.p.selected, b.p.selectedKind], ["db", "secret"]);
+});
+
+test("a narrow page drops the lists' columns in turn", async () => {
+  const { p } = await cfgPage("secrets");
+  const titles = () => { clearTexts(); p.render(cx); return ["NAME", "TYPE", "KEYS", "AGE"].filter((x) => texts().includes(x)); };
+  p.render(cx);
+  handlers()["k8s-main:on_size_change"]({ width: 1400, height: 900 }, cx);
+  assert.equal(titles().length, 4);
+  handlers()["k8s-main:on_size_change"]({ width: 500, height: 900 }, cx);
+  assert.deepEqual(titles(), ["NAME", "KEYS"]);
+});
+
+// ---- Phase 3: the ConfigMap panel ----
+const clips = [];
+cx.write_to_clipboard = (s) => { clips.push(s); };
+const click = (id) => handlers()[`${id}:on_click`]({}, cx);
+const has = (id) => Object.keys(handlers()).includes(`${id}:on_click`);
+const resetHandlers = () => { globalThis.__handlers = {}; };
+let release2;
+const gate2 = new Promise((r) => { release2 = r; });
+// The handlers of one fresh render (they pile up across renders otherwise).
+const fresh = (p) => { resetHandlers(); clearTexts(); p.render(cx); return texts().join(" | "); };
+
+test("a config map row opens its panel", async () => {
+  const { p, log } = await cfgPage("configmaps");
+  p.render(cx);
+  click("k8s-cm-web");
+  await cx.last;
+  assert.deepEqual([p.selected, p.selectedKind], ["web", "configmap"]);
+  assert.deepEqual(log, [`${FLAGS} get configmap web -n team -o json`]);
+  assert.equal(p.detail.loading, false);
+  clearBgs();
+  const shown = fresh(p);
+  for (const s of ["a.conf", "listen 8080", "workers 2", "app.yaml", "line-0", "logo.png", "binary, 3 bytes", "3 keys"]) assert.ok(shown.includes(s), `${s} in ${shown}`);
+  assert.equal(bgs()["k8s-cm-web"], "selected");
+  assert.ok(shown.includes("loaded"));
+  assert.ok(!has("k8s-panel-logs") && !has("k8s-restart-pod"));
+  assert.ok(!has("k8s-cfg-copy-logo.png"));
+});
+
+test("a long value is cut until Show all", async () => {
+  const { p } = await cfgPage("configmaps");
+  await p.openConfig("configmap", "web", cx);
+  let shown = fresh(p);
+  assert.ok(shown.includes("line-19") && !shown.includes("line-20"), shown);
+  assert.ok(shown.includes("50 lines"));
+  assert.ok(!has("k8s-cfg-all-a.conf")); // a short value has no button
+  click("k8s-cfg-all-app.yaml");
+  shown = fresh(p);
+  assert.ok(shown.includes("line-49"));
+  assert.ok(shown.includes("Show less"));
+  p.command("value-all", cx); // the command toggles the first long value
+  assert.ok(!fresh(p).includes("line-49"));
+  await p.openConfig("configmap", "api", cx); // another row starts cut again
+  assert.equal(p.valueAll.size, 0);
+});
+
+test("Copy puts a config map's whole value on the clipboard", async () => {
+  const { p } = await cfgPage("configmaps");
+  await p.openConfig("configmap", "web", cx);
+  fresh(p);
+  clips.length = 0;
+  click("k8s-cfg-copy-app.yaml");
+  assert.deepEqual(clips, [LONG]);
+  assert.ok(fresh(p).includes("Copied"));
+});
+
+test("a config map gone from the list says so; a failed load shows in the panel", async () => {
+  let gone = false;
+  const { p, advance } = await cfgPage("configmaps", (verb) => (verb === "configmaps" && gone ? ok(CFG_ROW("api", "", []) + "\n") : null));
+  await p.openConfig("configmap", "web", cx);
+  gone = true;
+  advance(11000); p.tick(cx); await cx.last;
+  assert.ok(fresh(p).includes("This config map is gone from the namespace"));
+  const bad = await cfgPage("configmaps", (verb) => (verb === "configmap" ? { code: 1, stdout: "", stderr: 'Error from server (NotFound): configmaps "web" not found' } : null));
+  await bad.p.openConfig("configmap", "web", cx);
+  assert.equal(bad.p.detail.error, "web is already gone");
+  assert.ok(fresh(bad.p).includes("web is already gone"));
+});
+
+test("a late config map reply for another row is dropped", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { p } = await cfgPage("configmaps", (verb, _ns, args) => (verb === "configmap" && args.includes("web") ? gate.then(() => ok(CM_JSON("web"))) : null));
+  const first = p.openConfig("configmap", "web", cx);
+  await p.openConfig("configmap", "api", cx);
+  release();
+  await first;
+  assert.equal(p.selected, "api");
+  assert.equal(p.detail.model.name, "api");
+});
+
+test("a config map's panel waits on its own tab", async () => {
+  const { p } = await cfgPage("configmaps");
+  await p.openConfig("configmap", "web", cx);
+  p.showTab("pods", cx);
+  await cx.last;
+  assert.ok(!fresh(p).includes("listen 8080"));
+  p.showTab("secrets", cx);
+  await cx.last;
+  assert.ok(!fresh(p).includes("listen 8080"));
+});
+
+test("a narrow page keeps NAME beside a config map's panel", async () => {
+  const { p } = await cfgPage("configmaps");
+  const titles = () => { clearTexts(); p.render(cx); return ["NAME", "KEYS", "AGE"].filter((x) => texts().includes(x)); };
+  p.render(cx);
+  handlers()["k8s-main:on_size_change"]({ width: 680, height: 900 }, cx);
+  assert.equal(titles().length, 3);
+  await p.openConfig("configmap", "web", cx);
+  assert.deepEqual(titles(), ["NAME"]);
+});
+
+// ---- Phase 3: the Secret panel ----
+const valueCalls = (log) => log.filter((l) => l.includes("base64decode"));
+const DOTS = "••••••••";
+
+test("a secret row opens with every value hidden", async () => {
+  const { p, log } = await cfgPage("secrets");
+  p.render(cx);
+  click("k8s-secret-db");
+  await cx.last;
+  assert.deepEqual([p.selected, p.selectedKind], ["db", "secret"]);
+  assert.equal(log.length, 1);
+  assert.ok(log[0].startsWith(`${FLAGS} get secret db -n team -o go-template=`), log[0]);
+  assert.deepEqual(valueCalls(log), []);
+  const shown = fresh(p);
+  for (const s of ["password", "user", "Opaque", "2 keys", DOTS]) assert.ok(shown.includes(s), `${s} in ${shown}`);
+  assert.ok(!shown.includes(MARK));
+  assert.equal(p.secretValues.size, 0);
+});
+
+test("Show reveals one key; Hide drops it", async () => {
+  const { p, log } = await cfgPage("secrets");
+  await p.openConfig("secret", "db", cx);
+  log.length = 0;
+  fresh(p);
+  click("k8s-sec-eye-password");
+  await cx.last;
+  assert.equal(log.length, 1);
+  assert.ok(log[0].includes('{{if eq $k "password"}}V{{$v | base64decode}}'), log[0]);
+  let shown = fresh(p);
+  assert.ok(shown.includes(`${MARK}-password`));
+  assert.ok(!shown.includes(`${MARK}-user`));
+  assert.ok(shown.includes("Hide"));
+  click("k8s-sec-eye-password");
+  assert.equal(p.secretValues.size, 0);
+  shown = fresh(p);
+  assert.ok(!shown.includes(MARK));
+});
+
+test("a revealed value reaches the screen and the clipboard only", async () => {
+  const { p } = await cfgPage("secrets");
+  const sets = [];
+  const set = herdr.data.shared.set.bind(herdr.data.shared);
+  herdr.data.shared.set = (k, v) => { sets.push(JSON.stringify([k, v])); return set(k, v); };
+  await p.openConfig("secret", "db", cx);
+  await p.revealSecret("password", cx);
+  fresh(p);
+  clips.length = 0;
+  click("k8s-sec-copy-password");
+  await cx.last;
+  assert.deepEqual(clips, [`${MARK}-password`]);
+  p.tick(cx);
+  await cx.last;
+  p.hideSecret("password", cx);
+  delete herdr.data.shared.set;
+  const outside = JSON.stringify([sets, herdr.data.writes, herdr.data.runs, [...herdr.data.shared], [...herdr.data.files], { ...localStorage }, p.error, p.panelMessage, p.detail]);
+  assert.ok(!outside.includes(MARK), outside);
+  assert.ok(!fresh(p).includes(MARK));
+  assert.equal(p.secretValues.size, 0);
+});
+
+test("Copy on a hidden key copies and keeps nothing", async () => {
+  const { p, log } = await cfgPage("secrets");
+  await p.openConfig("secret", "db", cx);
+  log.length = 0;
+  fresh(p);
+  clips.length = 0;
+  click("k8s-sec-copy-user");
+  await cx.last;
+  assert.deepEqual(clips, [`${MARK}-user`]);
+  assert.equal(valueCalls(log).length, 1);
+  assert.equal(p.secretValues.size, 0);
+  const shown = fresh(p);
+  assert.ok(!shown.includes(MARK));
+  assert.ok(shown.includes("Copied"));
+});
+
+test("every way out drops the revealed values", async () => {
+  const ways = {
+    hide: (p) => p.hideSecret("password", cx),
+    close: (p) => p.closeDetail(cx),
+    reload: (p) => p.reloadDetail(cx),
+    "another secret": (p) => p.openConfig("secret", "tls", cx),
+    "another tab": (p) => p.showTab("pods", cx),
+    "another tab's command": (p) => p.command("tab-configmaps", cx),
+    "the same tab's command": (p) => p.command("tab-secrets", cx),
+    namespace: (p) => p.selectNamespace("other", cx),
+    "page hidden": (p) => { hide(); p.tick(cx); },
+    "settings tab": (p) => p.showTab("settings", cx),
+  };
+  for (const [name, leave] of Object.entries(ways)) {
+    const { p } = await cfgPage("secrets");
+    await p.openConfig("secret", "db", cx);
+    await p.revealSecret("password", cx);
+    assert.equal(p.secretValues.get("password"), `${MARK}-password`, name);
+    const seq = p.secretSeq;
+    await leave(p);
+    assert.equal(p.secretValues.size, 0, name);
+    assert.ok(p.secretSeq > seq, name);
+    await cx.last;
+    assert.equal(p.secretValues.size, 0, `${name}, after its load`);
+  }
+});
+
+test("another cluster drops the revealed values", async () => {
+  const { p } = await twoPage();
+  p.tab = "secrets";
+  p.selected = "db"; p.selectedKind = "secret";
+  p.secretValues.set("password", MARK);
+  p.selectCluster(p.settings.clusters.find((c) => c.id !== p.clusterId).id, cx);
+  assert.equal(p.secretValues.size, 0);
+});
+
+test("a late reveal reply is dropped", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { p } = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && isValue(args) ? gate.then(() => ok("V" + MARK)) : null));
+  await p.openConfig("secret", "db", cx);
+  const reveal = p.revealSecret("password", cx);
+  assert.equal(p.secretBusy, "password");
+  p.closeDetail(cx);
+  release();
+  await reveal;
+  assert.equal(p.secretValues.size, 0);
+  assert.equal(p.secretBusy, null);
+  assert.ok(!fresh(p).includes(MARK));
+  // …and a late copy puts nothing on the clipboard
+  const b = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && isValue(args) ? gate2.then(() => ok("V" + MARK)) : null));
+  await b.p.openConfig("secret", "db", cx);
+  clips.length = 0;
+  const copy = b.p.copySecret("password", cx);
+  b.p.closeDetail(cx);
+  release2();
+  await copy;
+  assert.deepEqual(clips, []);
+});
+
+test("one reveal at a time", async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const { p, log } = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && isValue(args) ? gate.then(() => ok("V" + MARK)) : null));
+  await p.openConfig("secret", "db", cx);
+  log.length = 0;
+  const a = p.revealSecret("password", cx);
+  const b = p.revealSecret("user", cx);
+  release();
+  await a; await b;
+  assert.equal(valueCalls(log).length, 1);
+  assert.deepEqual([...p.secretValues.keys()], ["password"]);
+});
+
+test("a key that is gone says so", async () => {
+  const { p } = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && isValue(args) ? ok("") : null));
+  await p.openConfig("secret", "db", cx);
+  await p.revealSecret("password", cx);
+  assert.equal(p.secretValues.size, 0);
+  assert.deepEqual(p.secretNote, { key: "password", text: "db has no key password now; ⟳ loads its keys again" });
+  assert.ok(fresh(p).includes("db has no key password now"));
+});
+
+test("a failed reveal shows a fixed text, never kubectl's output", async () => {
+  const dump = `Error executing template: boom. Printing more information for debugging the template:\n\traw data was:\n\t\t{"data":{"password":"${MARK}"}}`;
+  const { p } = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && isValue(args) ? { code: 1, stdout: dump, stderr: dump } : null));
+  await p.openConfig("secret", "db", cx);
+  await p.revealSecret("password", cx);
+  assert.deepEqual(p.secretNote, { key: "password", text: "kubectl couldn't read this key" });
+  assert.ok(!JSON.stringify([p.secretNote, p.error, p.detail, p.panelMessage]).includes(MARK));
+  assert.ok(!fresh(p).includes(MARK));
+  const f = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && isValue(args) ? { code: 1, stdout: "", stderr: 'Error from server (Forbidden): secrets "db" is forbidden: User "u" cannot get resource "secrets"' } : null));
+  await f.p.openConfig("secret", "db", cx);
+  await f.p.revealSecret("password", cx);
+  assert.equal(f.p.secretNote.text, "no permission to read this secret");
+});
+
+test("a binary value is not shown and can't be copied", async () => {
+  const { p } = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && isValue(args) ? ok("V��PNG" + MARK) : null));
+  await p.openConfig("secret", "db", cx);
+  await p.revealSecret("password", cx);
+  assert.equal(p.secretValues.size, 0);
+  assert.equal(p.secretNote.text, "binary value, not shown");
+  clips.length = 0;
+  await p.copySecret("password", cx);
+  assert.deepEqual(clips, []);
+  assert.ok(!fresh(p).includes(MARK));
+});
+
+test("a strange key makes no call", async () => {
+  const { p, log } = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && !isValue(args) ? ok(["db", "Opaque", "t", 'a"b,user,'].join("\t")) : null));
+  await p.openConfig("secret", "db", cx);
+  log.length = 0;
+  const shown = fresh(p);
+  assert.ok(shown.includes("can't be read here"));
+  assert.ok(!has('k8s-sec-eye-a"b') && !has('k8s-sec-copy-a"b'));
+  assert.ok(has("k8s-sec-eye-user"));
+  await p.revealSecret('a"b', cx);
+  await p.copySecret('a"b', cx);
+  assert.deepEqual(log, []);
+});
+
+test("no command reveals or copies a secret", async () => {
+  const { p, log } = await cfgPage("secrets");
+  await p.openConfig("secret", "db", cx);
+  log.length = 0;
+  clips.length = 0;
+  for (const c of ["detail", "logs", "logs-container", "logs-previous", "restart", "cancel", "value-all", "refresh", "reveal", "show", "copy", "eye"]) { p.command(c, cx); await cx.last; }
+  assert.deepEqual(valueCalls(log), []);
+  assert.deepEqual(clips, []);
+  assert.equal(p.confirm, null); // restart is a pod's or a deployment's
+  assert.equal(p.panelTab, "detail");
+});
+
+test("a revealed long value is cut like a config map's", async () => {
+  const { p } = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && isValue(args) ? ok("V" + LONG) : null));
+  await p.openConfig("secret", "db", cx);
+  await p.revealSecret("password", cx);
+  let shown = fresh(p);
+  assert.ok(shown.includes("line-19") && !shown.includes("line-20"));
+  click("k8s-cfg-all-password");
+  assert.ok(fresh(p).includes("line-49"));
+});
+
+test("a secret gone from the list says so and drops what was revealed", async () => {
+  let gone = false;
+  const { p, advance } = await cfgPage("secrets", (verb) => (verb === "secrets" && gone ? ok(CFG_ROW("tls", "kubernetes.io/tls", ["tls.crt"]) + "\n") : null));
+  await p.openConfig("secret", "db", cx);
+  await p.revealSecret("password", cx);
+  gone = true;
+  advance(11000); p.tick(cx); await cx.last;
+  assert.ok(fresh(p).includes("This secret is gone from the namespace"));
+  assert.equal(p.secretValues.size, 0);
+});
+
+// ---- Phase 3, final review fixes ----
+const gated = () => { let release; const gate = new Promise((r) => { release = r; }); return { gate, release }; };
+const slowValue = (g) => (verb, _ns, args) => (verb === "secret" && isValue(args) ? g.gate.then(() => ok("V" + MARK)) : null);
+
+test("a reveal or copy still on its way is dropped by every way out that keeps the secret selected", async () => {
+  const ways = {
+    "the panel's reload": (p) => p.reloadDetail(cx),
+    "another tab": (p) => p.showTab("pods", cx),
+    "the same tab's command": (p) => p.command("tab-secrets", cx),
+    "page hidden": (p) => { hide(); p.tick(cx); },
+    "hide of that key": (p) => p.hideSecret("password", cx),
+  };
+  for (const [name, leave] of Object.entries(ways)) {
+    for (const act of ["revealSecret", "copySecret"]) {
+      const g = gated();
+      const { p } = await cfgPage("secrets", slowValue(g));
+      await p.openConfig("secret", "db", cx);
+      clips.length = 0;
+      const running = p[act]("password", cx);
+      assert.equal(p.secretBusy, "password", name);
+      await leave(p);
+      assert.equal(p.selected, "db", name); // still selected: only the drop stands between the reply and the page
+      assert.equal(p.secretBusy, null, name);
+      g.release();
+      await running;
+      await cx.last;
+      assert.equal(p.secretValues.size, 0, `${name}, ${act}`);
+      assert.deepEqual(clips, [], `${name}, ${act}`);
+      assert.ok(!fresh(p).includes(MARK), `${name}, ${act}`);
+    }
+  }
+});
+
+test("a secret whose keys can't be read says so in the page's words, never kubectl's", async () => {
+  const dump = `Error executing template: boom\n\traw data was: {"data":{"password":"${MARK}"}}`;
+  const a = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && !isValue(args) ? { code: 1, stdout: dump, stderr: dump } : null));
+  await a.p.openConfig("secret", "db", cx);
+  assert.equal(a.p.detail.error, "kubectl couldn't read this secret");
+  assert.ok(!fresh(a.p).includes(MARK));
+  const b = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && !isValue(args) ? ok(`not the keys ${MARK}`) : null));
+  await b.p.openConfig("secret", "db", cx);
+  assert.equal(b.p.detail.error, "kubectl couldn't read this secret");
+  assert.ok(!fresh(b.p).includes(MARK));
+  const c = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && !isValue(args) ? { code: 1, stdout: "", stderr: 'Error from server (Forbidden): secrets "db" is forbidden' } : null));
+  await c.p.openConfig("secret", "db", cx);
+  assert.equal(c.p.detail.error, "no permission to read this secret");
+});
+
+test("Hide stays pressable while another key is being fetched", async () => {
+  const g = gated();
+  let slow = false;
+  const { p } = await cfgPage("secrets", (verb, _ns, args) => (slow && verb === "secret" && isValue(args) ? g.gate.then(() => ok("V" + MARK)) : null));
+  await p.openConfig("secret", "db", cx);
+  await p.revealSecret("password", cx);
+  slow = true;
+  const running = p.revealSecret("user", cx);
+  fresh(p);
+  assert.ok(has("k8s-sec-eye-password")); // Hide
+  assert.ok(!has("k8s-sec-eye-user") && !has("k8s-sec-copy-user") && !has("k8s-sec-copy-password"));
+  click("k8s-sec-eye-password");
+  assert.equal(p.secretValues.size, 0);
+  g.release();
+  await running;
+  assert.equal(p.secretValues.size, 0); // Hide dropped the other fetch too
+});
+
+test("a key the secret doesn't list makes no call", async () => {
+  const { p, log } = await cfgPage("secrets");
+  await p.openConfig("secret", "db", cx);
+  log.length = 0;
+  await p.revealSecret("other-key", cx);
+  await p.copySecret("other-key", cx);
+  assert.deepEqual(log, []);
+});
+
+test("the fast refresh after a restart leaves a secret's panel alone", async () => {
+  const { p, log, advance } = await cfgPage("secrets");
+  await p.openConfig("secret", "db", cx);
+  await p.revealSecret("password", cx);
+  p.fastUntil = p.now() + 20000;
+  log.length = 0;
+  advance(2500); p.tick(cx); await cx.last; await settle();
+  assert.ok(log.every((l) => !l.includes(" get secret db ")), log.join("\n"));
+  assert.equal(p.secretValues.size, 1);
+});
+
+test("no command the page handles reveals or copies a secret", async () => {
+  const src = (await import("node:fs")).readFileSync(new URL("../src/mods/dock-k8s/main.js", import.meta.url), "utf8");
+  const body = src.slice(src.indexOf("  command(c, cx) {"), src.indexOf("  // The clock (tests replace it)."));
+  const names = [...new Set([...body.matchAll(/c === "([a-z-]+)"/g)].map((m) => m[1]))];
+  assert.ok(names.includes("value-all") && names.includes("restart") && names.length >= 10, names.join(","));
+  assert.ok(!/revealSecret|copySecret|fetchSecretValue/.test(body));
+  const { p, log } = await cfgPage("secrets");
+  await p.openConfig("secret", "db", cx);
+  log.length = 0;
+  clips.length = 0;
+  for (const c of names.filter((n) => n !== "close")) { p.command(c, cx); await cx.last; }
+  assert.deepEqual(valueCalls(log), []);
+  assert.deepEqual(clips, []);
+});

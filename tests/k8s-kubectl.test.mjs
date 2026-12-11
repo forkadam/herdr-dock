@@ -4,6 +4,7 @@ import {
   kubectlArgs, contextsArgs, podsCall, deploymentsCall, namespacesCall, eventsCall, podCall, runKubectl, classifyError,
   logsCall, deletePodCall, rsOwnerCall, rolloutRestartCall, deploymentCall, podsBySelectorCall, terminalArgv, followRest, shellRest,
   PODS_TEMPLATE, DEPLOYMENTS_TEMPLATE, NAMESPACES_TEMPLATE,
+  configMapsCall, secretsCall, configMapCall, secretKeysCall, secretValueCall, CONFIG_LIST_TEMPLATE, SECRET_KEYS_TEMPLATE, KEY_OK,
 } from "../src/shared/k8s/kubectl.js";
 
 const cluster = (o = {}) => ({ id: "c1", name: "dev", kubeconfig: "", context: "ctx", namespace: "ns1", ...o });
@@ -183,4 +184,31 @@ test("runKubectl hands what the call is about to the error", async () => {
   const io = { exec: async () => fail('Error from server (NotFound): pods "p" not found') };
   const r = await runKubectl(io, { kubectl: "kubectl", timeoutSeconds: 15 }, cluster(), ["delete", "pod", "p"], { object: "p" });
   assert.deepEqual(r, { ok: false, error: { kind: "not-found", text: "p is already gone" } });
+});
+
+// ---- Phase 3 ----
+
+test("phase 3 calls", () => {
+  assert.deepEqual(configMapsCall("ns1"), ["get", "configmaps", "-n", "ns1", "-o", "go-template=" + CONFIG_LIST_TEMPLATE]);
+  assert.deepEqual(secretsCall("ns1"), ["get", "secrets", "-n", "ns1", "-o", "go-template=" + CONFIG_LIST_TEMPLATE]);
+  assert.deepEqual(configMapCall("ns1", "web"), ["get", "configmap", "web", "-n", "ns1", "-o", "json"]);
+  assert.deepEqual(secretKeysCall("ns1", "db"), ["get", "secret", "db", "-n", "ns1", "-o", "go-template=" + SECRET_KEYS_TEMPLATE]);
+  assert.deepEqual(secretValueCall("ns1", "db", "pass.word"),
+    ["get", "secret", "db", "-n", "ns1", "-o", 'go-template={{range $k, $v := .data}}{{if eq $k "pass.word"}}V{{$v | base64decode}}{{end}}{{end}}']);
+});
+
+test("the list and keys templates print key names, never values", () => {
+  for (const t of [CONFIG_LIST_TEMPLATE, SECRET_KEYS_TEMPLATE]) {
+    assert.ok(t.includes("{{$k}}"));
+    assert.ok(!t.includes("{{$v"));
+    assert.ok(!t.includes("base64decode"));
+  }
+});
+
+test("a key that could break out of the template is refused", () => {
+  assert.throws(() => secretValueCall("ns1", "db", 'a" }}{{ .data'), /key/);
+  assert.throws(() => secretValueCall("ns1", "db", ""), /key/);
+  assert.equal(KEY_OK.test("tls.crt"), true);
+  assert.equal(KEY_OK.test("A_b-1"), true);
+  assert.equal(KEY_OK.test("a b"), false);
 });

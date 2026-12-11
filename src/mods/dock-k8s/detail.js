@@ -14,18 +14,18 @@ import { confirmBox } from "./confirm.js";
 const LABEL_W = 116;
 const CONDITION_W = 180; // "PodReadyToStartContainers" on one line
 
-const heading = (t, text) => div().pt(12).pb(4).flex_none().text_size(11).text_color(t.dim).child(text);
-const line = (t, text, color) => div().flex_none().text_size(12.5).whitespace_normal().text_color(color ?? t.dim).child(text);
+export const heading = (t, text) => div().pt(12).pb(4).flex_none().text_size(11).text_color(t.dim).child(text);
+export const line = (t, text, color) => div().flex_none().text_size(12.5).whitespace_normal().text_color(color ?? t.dim).child(text);
 
 // One "label  value" line; the value wraps.
-function field(t, label, value, color) {
+export function field(t, label, value, color) {
   return h_flex().flex_none().gap(10).items_start().text_size(12.5)
     .child(div().w(LABEL_W).flex_none().text_color(t.dim).child(label))
     .child(div().flex_1().min_w(0).whitespace_normal().text_color(color ?? t.foreground).child(value));
 }
 
 // "2026-06-01 10:00:00 UTC · 2h ago" from the pod's startTime.
-function startedText(iso, now) {
+export function startedText(iso, now) {
   if (!iso) return "";
   const ago = age(iso, now);
   const when = iso.replace("T", " ").replace(/Z$/, " UTC");
@@ -92,13 +92,13 @@ function eventLines(d, t, now, what = "pod") {
 
 // Whether what the panel shows is loading, or how long ago it loaded (`state`: { loading, loadedAt }): at the right
 // end of the row under the title (the title row has no room beside a pod's name).
-function loadedText(page, t, state) {
+export function loadedText(page, t, state) {
   const when = state?.loading ? "Loading…" : state?.loadedAt ? `loaded ${agoOf(state.loadedAt, page.now())} ago` : "";
   return div().id("k8s-detail-when").flex_1().min_w(0).truncate().text_right().text_size(11.5).text_color(t.dim).child(when);
 }
 
 // The panel's first row: the object's name and namespace, ⟳ and ×.
-function titleRow(page, t, tip) {
+export function titleRow(page, t, tip) {
   return h_flex().id("k8s-detail-header").h(40).px(14).gap(8).flex_none().items_center().border_b(1).border_color(t.border)
     .child(div().min_w(0).truncate().text_size(13).font_semibold().child(page.selected ?? ""))
     .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(`· ${page.namespace ?? ""}`))

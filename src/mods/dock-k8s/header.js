@@ -9,7 +9,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import { warningsLastHour } from "../../shared/k8s/events.js";
 import { fitHeight } from "../../shared/fit-height.js";
-import { WARN, bad, shownDeployments, shownEvents, shownPods } from "./tables.js";
+import { WARN, bad, shownConfigMaps, shownDeployments, shownEvents, shownPods, shownSecrets } from "./tables.js";
 
 const SCRIM = "#00000033";
 const HEADER_H = 44;
@@ -28,10 +28,14 @@ export function ageText(page) {
   return isStale(page) ? `stale · ${n}s ago` : `${n}s ago`;
 }
 
+const counted = (n, what) => `${n} ${what}${n === 1 ? "" : "s"}`;
+
 // The count of the list shown: "142 pods".
 function countText(page) {
   if (page.tab === "deployments") return page.loaded.deployments ? `${shownDeployments(page).length} deployments` : "";
   if (page.tab === "events") return page.loaded.events ? `${shownEvents(page).length} events` : "";
+  if (page.tab === "configmaps") return page.loaded.configmaps ? counted(shownConfigMaps(page).length, "config map") : "";
+  if (page.tab === "secrets") return page.loaded.secrets ? counted(shownSecrets(page).length, "secret") : "";
   return page.loaded.pods ? `${page.tab === "pods" ? shownPods(page).length : page.rows.pods.length} pods` : "";
 }
 
