@@ -181,7 +181,7 @@ time, for the whole window (not per space or tab), so a page is never open twice
   first), as cards; click one to go to it. Its Pages badge counts the agents that need you.
 - **Notes** (`dock-notes`) keeps quick notes and a to-do list as Markdown files in a folder you pick, for you and
   your agents. Its Pages badge is the number of open to-dos. See [Notes page](#notes-page).
-- **Kubernetes** (`dock-k8s`) shows a cluster's pods, deployments, events, pod logs, ConfigMaps and Secrets through `kubectl`, and restarts a pod or a deployment when you confirm it, with a
+- **Kubernetes** (`dock-k8s`) shows a cluster's pods, deployments, events, pod logs, ConfigMaps and Secrets through `kubectl`, restarts a pod or a deployment and changes one ConfigMap or Secret value when you confirm it, with a
   row's detail beside them. Its Pages badge counts the pods that need a look. See [Kubernetes page](#kubernetes-page).
 - A page mod gets `props().dockRegion === "pages"`. It may show a badge in the Pages bar by setting the shared key
   `dock.page.badge.<its mod id>` (a number, a short string, or `{ "count": 3, "tone": "bad" | "warn" | "info" }`), and can call `showTerminal()` (`src/mods/_page.js`)
@@ -557,7 +557,7 @@ them when you say "put that in my notes" or "add a to-do: ...". Obsidian is opti
 ## Kubernetes page
 
 `dock-k8s` is a dock page for looking at a Kubernetes cluster through `kubectl`: pods, deployments, events,
-ConfigMaps and Secrets of one namespace, a pod's logs, and a restart of a pod or a deployment when you confirm it. It needs `kubectl` on the PC (or its path in the settings) and a kubeconfig that already works.
+ConfigMaps and Secrets of one namespace, a pod's logs, a restart of a pod or a deployment when you confirm it, and an edit of one ConfigMap or Secret value that you review before it is written. It needs `kubectl` on the PC (or its path in the settings) and a kubeconfig that already works.
 
 - **Add it** on a PC in the Dock layout dialog (Pages section), like Overview. It isn't in the shared config.
 - **Tabs**: **Overview**, **Pods**, **Deployments**, **Events**, **ConfigMaps**, **Secrets** and **Settings**. With no cluster yet, Settings opens
@@ -601,7 +601,7 @@ ConfigMaps and Secrets of one namespace, a pod's logs, and a restart of a pod or
     The lists ask `kubectl` for names and key names only (a go-template), so no value reaches the page; `kubectl`
     itself still receives the objects from the cluster. On a narrow page they drop AGE, TYPE and KEYS in that
     order; beside a panel on a narrow page they keep NAME.
-  - **ConfigMap detail**: a click opens its panel: each key with its value as text, read-only. A long value shows
+  - **ConfigMap detail**: a click opens its panel: each key with its value as text. A long value shows
     its first 20 lines (within 2000 characters) until **Show all** (at most 2000 lines, a line cut at 2000
     characters); **Copy** always copies the whole value. A `binaryData` key shows its size.
   - **Secret detail**: a click opens its panel with the key names, every value hidden; opening it fetches no
@@ -612,6 +612,28 @@ ConfigMaps and Secrets of one namespace, a pod's logs, and a restart of a pod or
     when the page is hidden. A value that isn't text says "binary value, not shown" and can't be copied. When a
     Secret call fails the panel says why in its own words, never `kubectl`'s output. No command (`herdr-app do`)
     shows or copies a value.
+  - **Editing one value**: each key of a ConfigMap or Secret has **Edit**, which opens an editor where the value
+    was (a Secret's value and its version are fetched by one call, for that key). **Review** shows what would
+    change: the key, the object, the namespace and the cluster, and the line diff. **Apply** writes it; **Back to
+    editing** and **Cancel** don't. Nothing is written before Apply.
+    - The write is `kubectl patch --type merge --patch-file <file>`: that one key, with the `resourceVersion` the
+      value was read at. If the object changed on the cluster since then (any key of it), the cluster refuses the
+      patch, nothing is written, and **Reload** reads the key again and keeps your typed text in the editor, so
+      Review compares it with the new value. Reload is also offered after a write that failed or got no answer.
+    - The patch goes to `kubectl` as a file, never on its command line:
+      `<app home>/herdr-dock/secrets/k8s-apply-<time>-<n>.json`, in the private folder the Jira token uses (the
+      folder `0700`, the file `0600`; on Windows the profile folder is private already). It exists while that one
+      `kubectl` call runs and is deleted when it returns, whatever the answer; if the delete fails the page names
+      the file. Files a crash left there are deleted the next time the page loads. If you close the panel or switch
+      namespace while Apply is still running, how it went is shown under the header until you press **Dismiss**.
+    - A Secret is written through `stringData`, so the page never encodes it. The typed text and the fetched value
+      live in the open editor and in that file only: never in the shared state, a message or `kubectl`'s arguments.
+      Review draws both in its diff. When a Secret write fails the panel says why in its own words.
+    - An open edit stays while the page is hidden; Cancel, ×, another row, tab, namespace or cluster, and a saved
+      change end it and empty the editor. **A Secret's editor left open is on screen when you come back.**
+    - Not edited here: a key's name, adding or removing a key, `binaryData`, a value that isn't text, a value over
+      256 KB, and a value whose line endings the editor would change on its own (the key says so when you press
+      Edit).
 - **One cluster at a time**, with one namespace shown. The header has a cluster menu and a namespace menu (the
   cluster's default namespace to start; the namespaces `kubectl` lists, or type one when the cluster forbids listing
   them; when listing fails otherwise, the default and the shown namespace, asked again on ⟳ and after the next
@@ -645,7 +667,7 @@ ConfigMaps and Secrets of one namespace, a pod's logs, and a restart of a pod or
 - **The page never changes kubectl's state.** Every call to a cluster carries `--context` and `--request-timeout`, so
   another terminal's current context is untouched; listing contexts (`config get-contexts`) isn't tied to a context
   and uses a call timeout instead. It never runs `config use-context` or any `config set-*`, and never
-  writes a kubeconfig. Its only writes to a cluster are the two restarts above, each behind its confirm; everything
+  writes a kubeconfig. Its only writes to a cluster are the two restarts above, each behind its confirm, and the one-key patch behind its Review; everything
   else reads (`get`, `logs`, `config get-contexts` and the like). A terminal tab it opens carries the same
   `--kubeconfig` and `--context`.
 - **Settings** (one **Save** and one **Revert**; **Open k8s.json** opens the file):
@@ -665,7 +687,9 @@ ConfigMaps and Secrets of one namespace, a pod's logs, and a restart of a pod or
   Secrets, `next` and `prev` open the next or previous row's panel and bring the row into view; `close` closes the panel; `refresh` is ⟳. With a pod's panel open:
   `detail` and `logs` (its tabs), `logs-container` (the next container), `logs-previous`. `restart` opens the panel's
   restart confirm and `cancel` closes it; no command answers a confirm yes. `value-all` opens or closes the first long
-  value of a ConfigMap's panel (a Secret's only once shown); no command shows or copies a Secret value.
+  value of a ConfigMap's panel (a Secret's only once shown); no command shows or copies a Secret value. `edit` opens the
+  editor on a ConfigMap's first key, `review` shows its diff and `cancel` ends it; no command applies an edit or opens a
+  Secret's editor.
 - **Where it lives** (per PC, never in git or `config/dock.json`): `<app home>/herdr-dock/k8s.json`. The page reads it
   again when it changes, so editing it by hand works. Every key, with its default:
 
@@ -696,8 +720,6 @@ ConfigMaps and Secrets of one namespace, a pod's logs, and a restart of a pod or
   | `no permission: <kubectl's message>` | Forbidden |
   | `<namespace> doesn't exist on this cluster; pick another` | the namespace isn't there |
   | kubectl's first stderr line, or `kubectl exit <code>` | anything else |
-
-- Planned, not in the page yet: logs and restart, ConfigMaps and Secrets, editing.
 
 ## Render
 
