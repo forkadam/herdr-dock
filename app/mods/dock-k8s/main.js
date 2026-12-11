@@ -1,6 +1,6 @@
 // src/mods/dock-k8s/main.js
-import { View, div as div10 } from "gpui-kit";
-import { h_flex as h_flex9, v_flex as v_flex10, InputState, ScrollHandle } from "gpui-base";
+import { View, div as div11 } from "gpui-kit";
+import { h_flex as h_flex10, v_flex as v_flex11, InputState, ScrollHandle } from "gpui-base";
 import { appHome, checking, exec, home, nextCommand, pickFiles, readTextFile, run, setShared as setShared2, theme, window, writeTextFile } from "herdr";
 
 // src/mods/_page.js
@@ -254,6 +254,22 @@ function secretValueCall(ns, name, key) {
   if (!KEY_OK.test(String(key ?? ""))) throw new Error("key");
   return ["get", "secret", name, "-n", ns, "-o", `go-template={{range $k, $v := .data}}{{if eq $k "${key}"}}V{{$v | base64decode}}{{end}}{{end}}`];
 }
+function secretEditCall(ns, name, key) {
+  if (!KEY_OK.test(String(key ?? ""))) throw new Error("key");
+  return [
+    "get",
+    "secret",
+    name,
+    "-n",
+    ns,
+    "-o",
+    `go-template={{.metadata.resourceVersion}}{{"\\n"}}{{range $k, $v := .data}}{{if eq $k "${key}"}}V{{$v | base64decode}}.{{end}}{{end}}`
+  ];
+}
+function patchCall(kind, ns, name, file) {
+  if (kind !== "configmap" && kind !== "secret") throw new Error("kind");
+  return ["patch", kind, name, "-n", ns, "--type", "merge", "--patch-file", file];
+}
 var terminalArgv = (settings, cluster, rest) => [
   settings.kubectl,
   ...cluster.kubeconfig ? ["--kubeconfig", cluster.kubeconfig] : [],
@@ -293,6 +309,7 @@ function classifyError(failure, c) {
   if (/deadline exceeded|Client\.Timeout|i\/o timeout/.test(stderr)) return timeout;
   if (/previous terminated container .* not found/.test(stderr)) return { kind: "no-previous", text: `No previous run of ${c.container ?? "this container"}` };
   if (/is waiting to start|ContainerCreating|PodInitializing/.test(stderr)) return { kind: "no-logs", text: `${c.container ?? "The container"} hasn't started yet` };
+  if (/\(Conflict\)|the object has been modified/.test(stderr)) return { kind: "conflict", text: `${c.object ?? "It"} changed on the cluster since it was read` };
   if (/\(NotFound\)/.test(stderr)) return { kind: "not-found", text: `${c.object ?? "It"} is already gone` };
   return { kind: "other", text: first || `kubectl exit ${failure?.code}` };
 }
@@ -619,6 +636,8 @@ function configMapDetail(jsonText) {
     name: m.name ?? "",
     namespace: m.namespace ?? "",
     created: m.creationTimestamp ?? "",
+    resourceVersion: String(m.resourceVersion ?? ""),
+    // what an edit of one of its values is checked against
     data: Object.keys(o.data || {}).sort(byName2).map((key) => ({ key, value: String(o.data[key] ?? "") })),
     binary: Object.keys(o.binaryData || {}).sort(byName2).map((key) => ({ key, bytes: base64Bytes(o.binaryData[key]) }))
   };
@@ -662,6 +681,184 @@ function valueView(text, all) {
   return { lines, cut, total: { lines: every.length, chars: s.length } };
 }
 var isBinaryText = (text) => /[�\0]/.test(String(text ?? ""));
+var KEY_NAME = /^[-._a-zA-Z0-9]+$/;
+function secretEditOf(stdout) {
+  const s = String(stdout ?? "");
+  const nl = s.indexOf("\n");
+  const resourceVersion = (nl < 0 ? s : s.slice(0, nl)).replace(/\r$/, "").trim();
+  let rest = nl < 0 ? "" : s.slice(nl + 1);
+  if (!rest.endsWith(".")) rest = rest.replace(/\.\r?\n$/, ".");
+  if (!rest.startsWith("V") || !rest.endsWith(".")) return { resourceVersion, found: false, value: "" };
+  return { resourceVersion, found: true, value: rest.slice(1, -1) };
+}
+function patchBody(kind, resourceVersion, key, text) {
+  if (kind !== "configmap" && kind !== "secret") throw new Error("kind");
+  if (!KEY_NAME.test(String(key ?? ""))) throw new Error("key");
+  if (!resourceVersion) throw new Error("resourceVersion");
+  return JSON.stringify({ metadata: { resourceVersion: String(resourceVersion) }, [kind === "secret" ? "stringData" : "data"]: { [key]: String(text ?? "") } });
+}
+var EDIT_MAX_BYTES = 262144;
+var utf8Bytes = (s) => {
+  let n3 = 0;
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    n3 += c < 128 ? 1 : c < 2048 ? 2 : c < 65536 ? 3 : 4;
+  }
+  return n3;
+};
+function editRefusal(text) {
+  const s = String(text ?? "");
+  if (isBinaryText(s)) return "binary value: it can't be edited here";
+  if (s.length > EDIT_MAX_BYTES || utf8Bytes(s) > EDIT_MAX_BYTES) return "over 256 KB: it can't be edited here";
+  return null;
+}
+
+// src/shared/k8s/apply.js
+var NODE_MKDIR2 = "const fs=require('fs');fs.mkdirSync(process.argv[1],{recursive:true,mode:process.argv[2]==='private'?0o700:0o755});if(process.argv[2]==='private')fs.chmodSync(process.argv[1],0o700)";
+var NODE_CHMOD = "require('fs').chmodSync(process.argv[1],0o600)";
+var NODE_RM = "const fs=require('fs');for(const p of process.argv.slice(1)){try{fs.unlinkSync(p)}catch(e){if(e.code!=='ENOENT'){console.error(e.code||'failed');process.exitCode=1}}}";
+var NODE_SWEEP = "const fs=require('fs'),path=require('path');let n=0;try{for(const f of fs.readdirSync(process.argv[1])){if(/^k8s-apply-[-0-9]+\\.json$/.test(f)){try{fs.unlinkSync(path.join(process.argv[1],f));n++}catch(e){}}}}catch(e){}console.log(n)";
+function applyPaths(appHome2) {
+  const secretsDir = slashPath(appHome2).replace(/\/+$/, "") + "/herdr-dock/secrets";
+  return { secretsDir, file: (ms2, n3) => `${secretsDir}/k8s-apply-${ms2}-${n3}.json` };
+}
+async function node(io, script, args) {
+  try {
+    const r = await io.exec("node", ["-e", script, ...args]);
+    return r && r.code === 0 ? null : `node exit ${r?.code}`;
+  } catch {
+    return "couldn't run node";
+  }
+}
+var fileError = (text) => ({ ok: false, error: { kind: "file", text } });
+async function applyPatch(io, settings, cluster, what, stamp2) {
+  let body;
+  try {
+    body = patchBody(what.kind, what.resourceVersion, what.key, what.text);
+  } catch (e) {
+    return fileError(`this change can't be written (${e?.message ?? e})`);
+  }
+  const paths = applyPaths(io.appHome);
+  const file = paths.file(stamp2.ms, stamp2.n);
+  if (await node(io, NODE_MKDIR2, [paths.secretsDir, "private"])) return fileError("couldn't make the private folder for the change; nothing was written");
+  try {
+    await io.writeTextFile(file, body, null);
+  } catch {
+    return fileError("couldn't write the change's file; nothing was sent to the cluster");
+  }
+  let out;
+  try {
+    if (io.platform !== "windows" && await node(io, NODE_CHMOD, [file])) out = fileError("couldn't make the change's file private; nothing was sent to the cluster");
+    else {
+      const r = await runKubectl(io, settings, { ...cluster, namespace: what.namespace }, patchCall(what.kind, what.namespace, what.name, file), { object: what.name });
+      out = r.ok ? { ok: true } : { ok: false, error: r.error };
+    }
+  } finally {
+    if (await node(io, NODE_RM, [file])) out = { ...out ?? fileError("the change failed"), leftover: file };
+  }
+  return out;
+}
+async function sweepApplyFiles(io) {
+  try {
+    const r = await io.exec("node", ["-e", NODE_SWEEP, applyPaths(io.appHome).secretsDir]);
+    const n3 = r && r.code === 0 ? Number.parseInt(String(r.stdout).trim(), 10) : 0;
+    return Number.isFinite(n3) ? n3 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// src/shared/jira/diff.js
+var MAX_CELLS = 2e3 * 2e3;
+var toLines = (text) => typeof text === "string" && text !== "" ? text.replace(/\r\n/g, "\n").split("\n") : [];
+function lineDiff(before, after) {
+  const a = toLines(before), b = toLines(after);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start++;
+  let endA = a.length, endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  const ops = [];
+  for (let i = 0; i < start; i++) ops.push({ op: "same", text: a[i] });
+  const midA = a.slice(start, endA), midB = b.slice(start, endB);
+  for (const o of diffMiddle(midA, midB)) ops.push(o);
+  for (let i = endA; i < a.length; i++) ops.push({ op: "same", text: a[i] });
+  return ops;
+}
+function diffStats(ops) {
+  let added = 0, removed = 0;
+  for (const o of Array.isArray(ops) ? ops : []) {
+    if (o?.op === "add") added++;
+    else if (o?.op === "del") removed++;
+  }
+  return { added, removed };
+}
+function foldDiff(ops, context = 2) {
+  const all = Array.isArray(ops) ? ops : [];
+  const keep = all.map((o) => o?.op === "add" || o?.op === "del");
+  all.forEach((o, i) => {
+    if (o?.op !== "add" && o?.op !== "del") return;
+    for (let j = Math.max(0, i - context); j <= Math.min(all.length - 1, i + context); j++) keep[j] = true;
+  });
+  const out = [];
+  for (let i = 0; i < all.length; ) {
+    if (keep[i]) {
+      out.push(all[i++]);
+      continue;
+    }
+    let j = i;
+    while (j < all.length && !keep[j]) j++;
+    if (j - i === 1) out.push(all[i]);
+    else out.push({ op: "skip", count: j - i });
+    i = j;
+  }
+  return out;
+}
+var dels = (lines) => lines.map((text) => ({ op: "del", text }));
+var adds = (lines) => lines.map((text) => ({ op: "add", text }));
+function diffMiddle(a, b) {
+  if (!a.length) return adds(b);
+  if (!b.length) return dels(a);
+  if (a.length * b.length > MAX_CELLS) return [...dels(a), ...adds(b)];
+  const ids = /* @__PURE__ */ new Map();
+  const num2 = (line2) => {
+    let n3 = ids.get(line2);
+    if (n3 === void 0) ids.set(line2, n3 = ids.size);
+    return n3;
+  };
+  const x = a.map(num2), y = b.map(num2);
+  const w = y.length + 1;
+  const lcs = new Uint16Array((x.length + 1) * w);
+  for (let i2 = x.length - 1; i2 >= 0; i2--) {
+    for (let j2 = y.length - 1; j2 >= 0; j2--) {
+      lcs[i2 * w + j2] = x[i2] === y[j2] ? lcs[(i2 + 1) * w + j2 + 1] + 1 : Math.max(lcs[(i2 + 1) * w + j2], lcs[i2 * w + j2 + 1]);
+    }
+  }
+  const ops = [];
+  let del = [], add = [];
+  const flush = () => {
+    for (const o of dels(del)) ops.push(o);
+    for (const o of adds(add)) ops.push(o);
+    del = [];
+    add = [];
+  };
+  let i = 0, j = 0;
+  while (i < x.length && j < y.length) {
+    if (x[i] === y[j]) {
+      flush();
+      ops.push({ op: "same", text: a[i] });
+      i++;
+      j++;
+    } else if (lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) del.push(a[i++]);
+    else add.push(b[j++]);
+  }
+  while (i < x.length) del.push(a[i++]);
+  while (j < y.length) add.push(b[j++]);
+  flush();
+  return ops;
+}
 
 // src/mods/dock-k8s/sidebar.js
 import { div } from "gpui-kit";
@@ -1192,31 +1389,98 @@ function detailPanel(page, t) {
 }
 
 // src/mods/dock-k8s/config-detail.js
+import { div as div10 } from "gpui-kit";
+import { h_flex as h_flex9, v_flex as v_flex10 } from "gpui-base";
+
+// src/mods/dock-k8s/edit-view.js
 import { div as div9 } from "gpui-kit";
-import { h_flex as h_flex8, v_flex as v_flex9 } from "gpui-base";
+import { h_flex as h_flex8, v_flex as v_flex9, Editor, EditorState } from "gpui-base";
+var EDITOR_H = 280;
+var CONTEXT = 2;
+var DIFF_ROWS = 400;
+var green = (t) => t.ansi2 ?? "#46a758";
+var red = (t) => t.ansi1 ?? "#e5484d";
+var makeValueEditor = (text) => EditorState.new({ value: text, soft_wrap: true, line_numbers: true, folding: false });
+function releaseValueEditor(state) {
+  try {
+    state.set_value("");
+  } catch {
+  }
+  state.release?.();
+}
+var cutLine = (s) => s.length > VALUE_MAX_LINE ? s.slice(0, VALUE_MAX_LINE - 1) + "\u2026" : s;
+function diffRows(page, t, ops) {
+  const folded = foldDiff(ops, CONTEXT);
+  const shown = folded.slice(0, DIFF_ROWS);
+  const row2 = (o) => {
+    if (o.op === "skip") return div9().flex_none().px(8).py(2).text_color(t.dim).child(`\u22EF ${o.count} unchanged line${o.count === 1 ? "" : "s"}`);
+    const add = o.op === "add", del = o.op === "del";
+    return h_flex8().flex_none().items_start().gap(6).px(8).min_h(18).when(add, (el) => el.bg(`${green(t)}18`)).when(del, (el) => el.bg(`${red(t)}18`)).child(div9().w(10).flex_none().text_color(add ? green(t) : del ? red(t) : t.dim).child(add ? "+" : del ? "\u2212" : " ")).child(div9().flex_1().min_w(0).whitespace_normal().text_color(add || del ? t.foreground : t.muted).when(del, (el) => el.line_through()).child(cutLine(o.text) || " "));
+  };
+  return v_flex9().id("k8s-edit-diff").flex_none().py(4).rounded(6).border_1().border_color(t.border).bg(t.background).font_family(page.mono).text_size(11.5).children(shown.map(row2)).when(folded.length > shown.length, (el) => el.child(div9().flex_none().px(8).py(2).text_color(t.dim).child(`\u2026 ${folded.length - shown.length} more rows not drawn`)));
+}
+var errorLine = (t, e) => div9().id("k8s-edit-error").flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(e.error.text);
+function editBox(page, t) {
+  const e = page.valueEdit;
+  const idle = !e.applying && !e.loading;
+  const cancel = page.button(t, "k8s-edit-cancel", "Cancel", (cx) => page.cancelEdit(cx), { enabled: idle, tip: "Forget the typed text" });
+  const reload = () => page.button(
+    t,
+    "k8s-edit-reload",
+    e.loading ? "Loading\u2026" : "Reload",
+    (cx) => page.run(cx, (cx2) => page.reloadEdit(cx2)),
+    { enabled: idle, tip: "Read this key again; the typed text stays in the editor" }
+  );
+  if (e.step === "edit") {
+    return v_flex9().id("k8s-edit").flex_none().gap(6).child(Editor.new(e.state).h(EDITOR_H).w_full().rounded(6).border_1().border_color(t.border).bg(t.background).text_size(12)).when(e.error !== null, (el) => el.child(errorLine(t, e))).child(h_flex8().flex_none().gap(8).items_center().child(page.button(t, "k8s-edit-review", "Review", (cx) => page.reviewEdit(cx), { primary: true, enabled: idle, tip: "See what would change; nothing is written yet" })).children(e.error !== null ? [reload()] : []).child(cancel).child(div9().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child("Nothing is written until Apply")));
+  }
+  const d = page.editDiff();
+  const stale = e.error?.kind === "conflict";
+  const what = !d.changed ? "No changes" : d.added + d.removed === 0 ? "Only line endings differ" : `+${d.added} \u2212${d.removed} lines`;
+  return v_flex9().id("k8s-edit-review-box").flex_none().p(10).gap(6).rounded(6).border_1().border_color(t.border).bg(t.hover).child(div9().flex_none().text_size(12.5).font_semibold().whitespace_normal().text_color(WARN).child(`Change ${e.key} in ${e.name}?`)).child(div9().flex_none().text_size(12).whitespace_normal().text_color(t.dim).child(`Namespace ${e.namespace} \xB7 cluster ${e.clusterName}`)).child(div9().flex_none().text_size(12).child(what)).when(d.changed, (el) => el.child(diffRows(page, t, d.ops))).when(e.error !== null, (el) => el.child(errorLine(t, e))).child(h_flex8().flex_none().pt(2).gap(8).items_center().child(page.button(
+    t,
+    "k8s-edit-apply",
+    e.applying ? "Working\u2026" : "Apply",
+    (cx) => page.run(cx, (cx2) => page.applyEdit(cx2)),
+    { primary: true, enabled: idle && d.changed && !stale, tip: stale ? "It changed on the cluster: Reload first" : "Write this one key to the cluster" }
+  )).children(e.error !== null ? [reload()] : []).child(page.button(t, "k8s-edit-back", "Back to editing", (cx) => page.backToEdit(cx), { enabled: idle })).child(cancel));
+}
+
+// src/mods/dock-k8s/config-detail.js
 var DOTS = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
 var plural = (n3, what) => `${n3} ${what}${n3 === 1 ? "" : "s"}`;
 function valueBox(page, t, key, text) {
   const all = page.valueAll.has(key);
   const v = valueView(text, all);
   const long = all || v.cut;
-  return v_flex9().flex_none().gap(4).child(v_flex9().flex_none().p(8).rounded(6).bg(t.raised ?? t.selected).font_family(page.mono).text_size(11.5).children(v.lines.map((l) => div9().flex_none().whitespace_normal().child(l === "" ? " " : l)))).when(long, (el) => el.child(h_flex8().flex_none().gap(8).items_center().child(page.button(t, `k8s-cfg-all-${key}`, all ? "Show less" : "Show all", (cx) => page.toggleValueAll(key, cx))).child(div9().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(all && v.cut ? `The first ${v.lines.length} of ${plural(v.total.lines, "line")}; Copy takes all of it` : `${plural(v.total.lines, "line")} \xB7 ${v.total.chars} chars`))));
+  return v_flex10().flex_none().gap(4).child(v_flex10().flex_none().p(8).rounded(6).bg(t.raised ?? t.selected).font_family(page.mono).text_size(11.5).children(v.lines.map((l) => div10().flex_none().whitespace_normal().child(l === "" ? " " : l)))).when(long, (el) => el.child(h_flex9().flex_none().gap(8).items_center().child(page.button(t, `k8s-cfg-all-${key}`, all ? "Show less" : "Show all", (cx) => page.toggleValueAll(key, cx))).child(div10().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(all && v.cut ? `The first ${v.lines.length} of ${plural(v.total.lines, "line")}; Copy takes all of it` : `${plural(v.total.lines, "line")} \xB7 ${v.total.chars} chars`))));
 }
-var keyBlock = (t, id, key, right, under) => v_flex9().id(id).flex_none().pt(10).gap(4).child(h_flex8().flex_none().gap(6).items_center().child(div9().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(key)).children(right)).children(under);
+var keyBlock = (t, id, key, right, under) => v_flex10().id(id).flex_none().pt(10).gap(4).child(h_flex9().flex_none().gap(6).items_center().child(div10().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(key)).children(right)).children(under);
+var editOf = (page) => page.valueEdit && page.valueEdit.kind === page.selectedKind && page.valueEdit.name === page.selected ? page.valueEdit : null;
+var canEdit = (page) => page.valueEdit === null && page.editBusy === null && page.secretBusy === null && !page.detail?.gone;
+var editNote = (page, t, key) => page.editNote?.key === key ? [div10().id(`k8s-edit-note-${key}`).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(page.editNote.text)] : [];
 function configMapKeys(page, m, t) {
+  const e = editOf(page);
   return [
-    ...m.data.map(({ key, value }) => keyBlock(
+    ...e && !m.data.some((x) => x.key === e.key) ? [keyBlock(t, `k8s-cfg-${e.key}`, e.key, [], [editBox(page, t)])] : [],
+    // its key left the object: the typed text stays reachable
+    ...m.data.map(({ key, value }) => e?.key === key ? keyBlock(t, `k8s-cfg-${key}`, key, [], [editBox(page, t)]) : keyBlock(
       t,
       `k8s-cfg-${key}`,
       key,
-      [page.button(t, `k8s-cfg-copy-${key}`, page.copied === key ? "Copied" : "Copy", (cx) => page.copyValue(key, cx), { tip: "Copy the whole value" })],
-      [valueBox(page, t, key, value)]
+      [
+        ...KEY_OK.test(key) ? [page.button(t, `k8s-cfg-edit-${key}`, "Edit", (cx) => page.run(cx, (cx2) => page.startValueEdit(key, cx2)), { enabled: canEdit(page), tip: "Edit this value; nothing is written until Apply" })] : [],
+        page.button(t, `k8s-cfg-copy-${key}`, page.copied === key ? "Copied" : "Copy", (cx) => page.copyValue(key, cx), { tip: "Copy the whole value" })
+      ],
+      [valueBox(page, t, key, value), ...editNote(page, t, key)]
     )),
     ...m.binary.map(({ key, bytes }) => keyBlock(t, `k8s-cfg-${key}`, key, [], [line(t, `binary, ${plural(bytes, "byte")}`)]))
   ];
 }
 function secretKey(page, key, t) {
   if (!KEY_OK.test(key)) return keyBlock(t, `k8s-sec-${key}`, key, [], [line(t, "This key's name can't be read here")]);
+  if (editOf(page)?.key === key) return keyBlock(t, `k8s-sec-${key}`, key, [], [editBox(page, t)]);
+  const free = page.editBusy === null;
   const shown = page.secretValues.has(key);
   const busy = page.secretBusy === key;
   const note2 = page.secretNote?.key === key ? page.secretNote.text : null;
@@ -1226,18 +1490,26 @@ function secretKey(page, key, t) {
       `k8s-sec-eye-${key}`,
       busy ? "\u2026" : shown ? "Hide" : "Show",
       (cx) => shown ? page.hideSecret(key, cx) : page.run(cx, (cx2) => page.revealSecret(key, cx2)),
-      { enabled: shown || page.secretBusy === null, primary: shown, tip: shown ? "Hide this value and forget it" : "Fetch this one key's value and show it" }
+      { enabled: free && (shown || page.secretBusy === null), primary: shown, tip: shown ? "Hide this value and forget it" : "Fetch this one key's value and show it" }
     ),
     page.button(
       t,
       `k8s-sec-copy-${key}`,
       page.copied === key ? "Copied" : "Copy",
       (cx) => page.run(cx, (cx2) => page.copySecret(key, cx2)),
-      { enabled: page.secretBusy === null, tip: shown ? "Copy this value" : "Fetch this one key's value and copy it; it isn't shown or kept" }
+      { enabled: free && page.secretBusy === null, tip: shown ? "Copy this value" : "Fetch this one key's value and copy it; it isn't shown or kept" }
+    ),
+    page.button(
+      t,
+      `k8s-sec-edit-${key}`,
+      page.editBusy === key ? "\u2026" : "Edit",
+      (cx) => page.run(cx, (cx2) => page.startValueEdit(key, cx2)),
+      { enabled: canEdit(page), tip: "Fetch this one key's value into an editor; nothing is written until Apply" }
     )
   ], [
     shown ? valueBox(page, t, key, page.secretValues.get(key)) : line(t, DOTS),
-    ...note2 ? [div9().id(`k8s-sec-note-${key}`).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(note2)] : []
+    ...note2 ? [div10().id(`k8s-sec-note-${key}`).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(note2)] : [],
+    ...editNote(page, t, key)
   ]);
 }
 function configPanel(page, t) {
@@ -1247,8 +1519,8 @@ function configPanel(page, t) {
   const m = d.model;
   const now = page.now();
   const count = m === null ? 0 : secret ? m.keys.length : m.data.length + m.binary.length;
-  const body = () => v_flex9().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div9().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(`This ${what} is gone from the namespace`))).when(Boolean(d.error), (el) => el.child(div9().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div9().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div9().pt(10).flex_none()).children(secret ? [field2(t, "Type", m.type)] : []).child(field2(t, "Created", startedText(m.created, now))).child(field2(t, "Keys", plural(count, "key"))).child(heading2(t, secret ? "KEYS \xB7 VALUES HIDDEN UNTIL SHOWN" : "DATA")).when(count === 0, (x) => x.child(line(t, "No keys"))).children(secret ? m.keys.map((key) => secretKey(page, key, t)) : configMapKeys(page, m, t)));
-  return v_flex9().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border).child(titleRow(page, t, d.loading ? "Loading\u2026" : `Load this ${what} again`)).child(h_flex8().id("k8s-panel-when").h(28).px(14).flex_none().items_center().border_b(1).border_color(t.border).child(loadedText(page, t, d))).child(scrollContent("k8s-detail-body", body()));
+  const body = () => v_flex10().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div10().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(`This ${what} is gone from the namespace`))).when(Boolean(d.error), (el) => el.child(div10().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div10().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div10().pt(10).flex_none()).children(secret ? [field2(t, "Type", m.type)] : []).child(field2(t, "Created", startedText(m.created, now))).child(field2(t, "Keys", plural(count, "key"))).child(heading2(t, secret ? "KEYS \xB7 VALUES HIDDEN UNTIL SHOWN" : "DATA")).when(count === 0 && !editOf(page), (x) => x.child(line(t, "No keys"))).children(secret ? [...editOf(page) && !m.keys.includes(editOf(page).key) ? [editOf(page).key] : [], ...m.keys].map((key) => secretKey(page, key, t)) : configMapKeys(page, m, t)));
+  return v_flex10().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border).child(titleRow(page, t, d.loading ? "Loading\u2026" : `Load this ${what} again`)).child(h_flex9().id("k8s-panel-when").h(28).px(14).flex_none().items_center().border_b(1).border_color(t.border).child(loadedText(page, t, d))).when(page.panelMessage != null, (el) => el.child(message(page, t))).child(scrollContent("k8s-detail-body", body()));
 }
 
 // src/mods/dock-k8s/main.js
@@ -1310,6 +1582,13 @@ var K8s = class extends View {
     this.secretSeq = 0;
     this.secretBusy = null;
     this.secretNote = null;
+    this.valueEdit = null;
+    this.editSeq = 0;
+    this.editBusy = null;
+    this.editNote = null;
+    this.writeOutcome = null;
+    this.applyN = 0;
+    this.swept = false;
     this.panelTab = "detail";
     this.logs = null;
     this.panelMessage = null;
@@ -1393,7 +1672,9 @@ var K8s = class extends View {
   // refresh; with a pod's panel open: detail / logs (its tabs), logs-container (the next container's logs),
   // logs-previous (toggles the previous run); restart (opens the panel's Restart confirm: the pod's, or the
   // deployment's on its panel; nothing here answers it yes), cancel (closes it); value-all (the first long value of a
-  // config map's panel, or of a secret's shown values, opens or closes). Nothing here shows or copies a secret's value.
+  // config map's panel, or of a secret's shown values, opens or closes); edit (the editor on a config map's first key),
+  // review (its diff), cancel (also closes an edit). Nothing here shows or copies a secret's value, opens a secret's
+  // editor, or applies an edit.
   command(c, cx) {
     if (c.startsWith("tab-")) {
       const id = c.slice(4);
@@ -1418,7 +1699,13 @@ var K8s = class extends View {
     } else if (c === "restart") {
       if (this.selectedKind === "deployment") this.askRestartDeployment(cx);
       else this.askRestartPod(cx);
-    } else if (c === "cancel") this.cancelConfirm(cx);
+    } else if (c === "cancel") {
+      if (this.valueEdit) this.cancelEdit(cx);
+      else this.cancelConfirm(cx);
+    } else if (c === "edit") {
+      const key = this.selectedKind === "configmap" && this.detail?.kind === "configmap" ? this.detail.model?.data.find((x) => KEY_OK.test(x.key))?.key : null;
+      if (key) this.run(cx, (cx2) => this.startValueEdit(key, cx2));
+    } else if (c === "review") this.reviewEdit(cx);
     else if (c === "value-all") this.toggleFirstLongValue(cx);
     else if (c === "close") this.closeDetail(cx);
     else if (c === "refresh") this.refreshNow(cx);
@@ -1450,12 +1737,17 @@ var K8s = class extends View {
     this.menu = null;
     this.confirm = null;
     this.dropSecretValues();
+    if (changed) this.dropEdit();
     if (changed) this.refreshNow(cx);
     cx.notify();
   }
   // The settings; the first-run page (no clusters) opens on Settings.
   async load(_cx) {
     const first = this.settings === null;
+    if (!this.swept) {
+      this.swept = true;
+      sweepApplyFiles(this.io());
+    }
     this.applyLoaded(await loadK8sSettings(this.io()));
     if (first && this.settings.clusters.length === 0) this.tab = "settings";
   }
@@ -1908,6 +2200,7 @@ var K8s = class extends View {
     this.confirm = null;
     this.valueAll = /* @__PURE__ */ new Set();
     this.dropSecretValues();
+    this.dropEdit();
   }
   // ---- a config map's or a secret's values ----
   // Whatever of a secret is shown, or on its way, is forgotten.
@@ -1997,6 +2290,199 @@ var K8s = class extends View {
     if (value === null || value === void 0) return;
     cx.write_to_clipboard(value);
     this.copied = key;
+    cx.notify();
+  }
+  // ---- editing one key's value ----
+  // The edit, its typed text and a fetch for it still running are forgotten.
+  dropEdit() {
+    if (this.valueEdit) releaseValueEditor(this.valueEdit.state);
+    this.valueEdit = null;
+    this.editBusy = null;
+    this.editNote = null;
+    this.editSeq++;
+  }
+  // Whether the edit still names what is shown: the same cluster (and kubeconfig and context), namespace and object.
+  editHolds(e) {
+    const c = this.cluster();
+    return Boolean(c) && c.id === e.clusterId && targetOf(c) === e.target && this.namespace === e.namespace && this.selected === e.name && this.selectedKind === e.kind;
+  }
+  // A secret key's value with the version it was read at, by one call -> { ok: true, value, resourceVersion } or
+  // { ok: false, text } in the page's own words (never kubectl's output).
+  async readSecretKey(c, ns, name, key) {
+    try {
+      const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, secretEditCall(ns, name, key), { object: name });
+      if (!r.ok) return { ok: false, text: secretErrorText(r.error, "key") };
+      const v = secretEditOf(r.stdout);
+      if (!v.found || !v.resourceVersion) return { ok: false, text: `${key} couldn't be read from ${name}: it may be gone; \u27F3 loads its keys again` };
+      return { ok: true, value: v.value, resourceVersion: v.resourceVersion };
+    } catch {
+      return { ok: false, text: "kubectl couldn't read this key" };
+    }
+  }
+  // Edit on one key of the panel's config map (its value and version from the panel's own read) or secret (both
+  // fetched now, by one call). One edit at a time. A value that can't be edited says why under its key.
+  async startValueEdit(key, cx) {
+    const c = this.cluster();
+    const name = this.selected;
+    const kind = this.selectedKind;
+    if (!c || !name || kind !== "configmap" && kind !== "secret" || this.valueEdit || this.editBusy !== null || this.secretBusy !== null) return;
+    if (!KEY_OK.test(String(key ?? ""))) return;
+    const m = this.detail?.kind === kind ? this.detail.model : null;
+    if (!m || m.name !== name || this.detail.gone) return;
+    const ns = this.namespace;
+    const refuse = (text) => {
+      this.editNote = { key, text };
+      cx.notify();
+    };
+    this.editNote = null;
+    let base;
+    let resourceVersion;
+    if (kind === "configmap") {
+      const entry2 = m.data.find((x) => x.key === key);
+      if (!entry2) return;
+      base = entry2.value;
+      resourceVersion = m.resourceVersion;
+    } else {
+      if (!m.keys.includes(key)) return;
+      const place = this.placeKey();
+      const seq = this.editSeq;
+      this.editBusy = key;
+      cx.notify();
+      const got = await this.readSecretKey(c, ns, name, key);
+      if (seq !== this.editSeq || this.selected !== name || this.selectedKind !== kind || this.placeKey() !== place) {
+        cx.notify();
+        return;
+      }
+      this.editBusy = null;
+      if (!got.ok) return refuse(got.text);
+      base = got.value;
+      resourceVersion = got.resourceVersion;
+    }
+    if (!resourceVersion) return refuse("This object's version couldn't be read: it can't be edited here");
+    const why = editRefusal(base);
+    if (why) return refuse(why);
+    const state = makeValueEditor(base);
+    if (state.value() !== base) {
+      releaseValueEditor(state);
+      return refuse("The editor would change this value's line endings: it can't be edited here");
+    }
+    this.panelMessage = null;
+    this.valueEdit = { kind, name, namespace: ns, clusterId: c.id, clusterName: c.name, target: targetOf(c), key, base, resourceVersion, state, step: "edit", applying: false, loading: false, error: null };
+    cx.notify();
+  }
+  // What Apply would change: the line diff of the value as read against the editor's text.
+  editDiff() {
+    const e = this.valueEdit;
+    if (!e) return { ops: [], added: 0, removed: 0, changed: false };
+    const text = e.state.value();
+    const ops = lineDiff(e.base, text);
+    return { ops, ...diffStats(ops), changed: text !== e.base };
+  }
+  reviewEdit(cx) {
+    const e = this.valueEdit;
+    if (!e || e.applying || e.loading || e.step !== "edit") return;
+    e.step = "review";
+    cx.notify();
+  }
+  backToEdit(cx) {
+    const e = this.valueEdit;
+    if (!e || e.applying || e.loading) return;
+    e.step = "edit";
+    cx.notify();
+  }
+  cancelEdit(cx) {
+    if (!this.valueEdit || this.valueEdit.applying) return;
+    this.dropEdit();
+    cx.notify();
+  }
+  // The review step's own button: one patch of the one key, carrying the version the value was read at, so the API
+  // server refuses it when the object changed since. Never repeated: a press while it runs, off the review step, with
+  // nothing changed, or after a conflict (until Reload) does nothing; an edit that no longer names what is shown is
+  // dropped unrun.
+  async applyEdit(cx) {
+    const e = this.valueEdit;
+    if (!e || e.step !== "review" || e.applying || e.loading) return;
+    if (!this.editHolds(e)) {
+      this.dropEdit();
+      cx.notify();
+      return;
+    }
+    if (e.error?.kind === "conflict") return;
+    const text = e.state.value();
+    if (text === e.base) return;
+    if (this.detail?.gone) {
+      e.error = { kind: "gone", text: `${e.name} is gone from the namespace. Nothing was written.` };
+      cx.notify();
+      return;
+    }
+    const why = editRefusal(text);
+    if (why) {
+      e.error = { kind: "refused", text: `The new text can't be written (${why.split(":")[0]}). Nothing was written.` };
+      cx.notify();
+      return;
+    }
+    const c = this.cluster();
+    e.applying = true;
+    e.error = null;
+    this.panelMessage = null;
+    this.writeOutcome = null;
+    cx.notify();
+    let r;
+    try {
+      r = await applyPatch(this.io(), this.settings, c, { kind: e.kind, namespace: e.namespace, name: e.name, key: e.key, resourceVersion: e.resourceVersion, text }, { ms: this.now(), n: ++this.applyN });
+    } catch {
+      r = { ok: false, error: { kind: "other", text: "the change couldn't be sent" } };
+    }
+    e.applying = false;
+    const live = this.valueEdit === e;
+    const left = r.leftover ? ` Its temporary file couldn't be deleted: ${r.leftover}` : "";
+    if (r.ok) {
+      const said = r.leftover ? { ok: false, text: `Saved ${e.key} in ${e.name}, but its temporary file couldn't be deleted: ${r.leftover}` } : { ok: true, text: `Saved ${e.key} in ${e.name}` };
+      if (live) {
+        this.dropEdit();
+        this.panelMessage = said;
+        this.run(cx, (cx2) => this.loadDetail(cx2));
+      } else this.writeOutcome = said;
+    } else {
+      const error = { kind: r.error.kind, text: editErrorText(r.error, e.kind) + left };
+      if (live) e.error = error;
+      else this.writeOutcome = { ok: false, text: `${e.key} in ${e.name} was not saved: ${error.text}` };
+    }
+    cx.notify();
+  }
+  dismissWriteOutcome(cx) {
+    this.writeOutcome = null;
+    cx.notify();
+  }
+  // Reload, after a write was refused or failed: the key's value and version are read again and become what the
+  // typed text is compared with; the typed text stays in the editor.
+  async reloadEdit(cx) {
+    const e = this.valueEdit;
+    if (!e || e.applying || e.loading) return;
+    if (!this.editHolds(e)) {
+      this.dropEdit();
+      cx.notify();
+      return;
+    }
+    const c = this.cluster();
+    e.loading = true;
+    cx.notify();
+    let got;
+    if (e.kind === "configmap") {
+      const used = await this.loadConfig(cx);
+      const d = this.detail;
+      const entry2 = d?.kind === "configmap" && !d.error ? d.model?.data.find((x) => x.key === e.key) : null;
+      got = !used ? { ok: false, text: "another load took over; Reload again" } : d?.error ? { ok: false, text: d.error } : entry2 ? { ok: true, value: entry2.value, resourceVersion: d.model.resourceVersion } : { ok: false, text: `${e.name} has no key ${e.key} now` };
+    } else got = await this.readSecretKey(c, e.namespace, e.name, e.key);
+    if (this.valueEdit !== e) return;
+    e.loading = false;
+    if (!got.ok || !got.resourceVersion) e.error = { kind: e.error?.kind ?? "other", text: `Couldn't load it again: ${got.ok ? "its version couldn't be read" : got.text}` };
+    else {
+      e.base = got.value;
+      e.resourceVersion = got.resourceVersion;
+      e.step = "edit";
+      e.error = null;
+    }
     cx.notify();
   }
   // The panel's ⟳: the tab shown loads again.
@@ -2269,15 +2755,18 @@ var K8s = class extends View {
     const current = () => seq === this.detailSeq && this.selected === name && this.selectedKind === kind && this.placeKey() === place;
     try {
       const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, secret ? secretKeysCall(ns, name) : configMapCall(ns, name), { object: name });
-      if (!current()) return;
+      if (!current()) return false;
       if (!r.ok) {
         this.detail.error = secret ? secretErrorText(r.error, "secret") : r.error.text;
-        return;
+        return true;
       }
       this.detail.model = secret ? secretDetail(r.stdout) : configMapDetail(r.stdout);
       this.detail.loadedAt = this.now();
+      return true;
     } catch (err) {
-      if (current()) this.detail.error = secret ? "kubectl couldn't read this secret" : msg3(err);
+      if (!current()) return false;
+      this.detail.error = secret ? "kubectl couldn't read this secret" : msg3(err);
+      return true;
     } finally {
       if (current()) this.detail.loading = false;
       cx.notify();
@@ -2471,11 +2960,11 @@ var K8s = class extends View {
   }
   // ---- drawing ----
   button(t, id, label, onClick, { primary = false, enabled = true, tip } = {}) {
-    return h_flex9().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
+    return h_flex10().id(id).h(28).px(12).flex_none().items_center().rounded(7).text_size(12.5).when(primary, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!primary, (el) => el.border_1().border_color(t.border).text_color(t.foreground)).when(enabled, (el) => el.cursor_pointer().on_click((_e, cx) => onClick(cx)).hover((s) => primary ? s.opacity(0.9) : s.bg(t.hover))).when(!enabled, (el) => el.opacity(0.45)).when(Boolean(tip), (el) => el.tooltip(tip)).child(label);
   }
   // No cluster yet: what to do first.
   noClusters(t) {
-    return v_flex10().id("k8s-no-clusters").flex_1().min_w(0).p(24).gap(6).child(div10().text_size(18).font_semibold().child("Kubernetes")).child(div10().text_size(12.5).text_color(t.dim).child("No clusters yet: add one in Settings"));
+    return v_flex11().id("k8s-no-clusters").flex_1().min_w(0).p(24).gap(6).child(div11().text_size(18).font_semibold().child("Kubernetes")).child(div11().text_size(12.5).text_color(t.dim).child("No clusters yet: add one in Settings"));
   }
   body(t) {
     if (this.tab === "pods") return podsTable(this, t);
@@ -2489,12 +2978,12 @@ var K8s = class extends View {
     if (this.tab === "settings") return settingsTab(this, t);
     if (!this.cluster()) return this.noClusters(t);
     const panel = this.selected !== null && this.tab === TAB_OF[this.selectedKind];
-    return v_flex10().id("k8s-main").flex_1().min_w(0).min_h(0).on_size_change((size, cx) => {
+    return v_flex11().id("k8s-main").flex_1().min_w(0).min_h(0).on_size_change((size, cx) => {
       if (Math.abs((size?.width ?? 0) - (this.mainW ?? 0)) > 2) {
         this.mainW = size.width;
         cx.notify();
       }
-    }).child(header(this, t)).when(!panel, (el) => el.child(this.body(t))).when(panel, (el) => el.child(h_flex9().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch().child(this.body(t)).child(this.selectedKind === "configmap" || this.selectedKind === "secret" ? configPanel(this, t) : detailPanel(this, t))));
+    }).child(header(this, t)).when(this.writeOutcome !== null, (el) => el.child(h_flex10().id("k8s-write-outcome").flex_none().px(14).py(6).gap(10).items_center().border_b(1).border_color(t.border).bg(t.hover).child(div11().flex_1().min_w(0).text_size(12).whitespace_normal().text_color(this.writeOutcome.ok ? t.foreground : bad(t)).child(this.writeOutcome.text)).child(this.button(t, "k8s-write-outcome-dismiss", "Dismiss", (cx) => this.dismissWriteOutcome(cx))))).when(!panel, (el) => el.child(this.body(t))).when(panel, (el) => el.child(h_flex10().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch().child(this.body(t)).child(this.selectedKind === "configmap" || this.selectedKind === "secret" ? configPanel(this, t) : detailPanel(this, t))));
   }
   render(cx) {
     const t = theme();
@@ -2503,7 +2992,7 @@ var K8s = class extends View {
     } catch {
       this.mono = "monospace";
     }
-    return div10().id("dock-k8s").relative().flex().flex_row().size_full().min_h(0).bg(t.background).text_color(t.foreground).child(sidebar(this, t)).child(this.main(t)).when(this.menu !== null && this.tab !== "settings" && this.cluster() !== null, (el) => el.child(switchMenu(this, t)));
+    return div11().id("dock-k8s").relative().flex().flex_row().size_full().min_h(0).bg(t.background).text_color(t.foreground).child(sidebar(this, t)).child(this.main(t)).when(this.menu !== null && this.tab !== "settings" && this.cluster() !== null, (el) => el.child(switchMenu(this, t)));
   }
 };
 function secretErrorText(e, what) {
@@ -2511,6 +3000,14 @@ function secretErrorText(e, what) {
   if (e.kind === "forbidden") return "no permission to read this secret";
   if (e.kind === "unauthorized") return "signed out: run kubectl in a terminal to sign in, then press \u27F3";
   return `kubectl couldn't read this ${what}`;
+}
+function editErrorText(e, kind) {
+  if (e.kind === "conflict") return `${e.text}. Nothing was written.`;
+  if (e.kind === "timeout") return `${e.text}: the change may or may not have gone through; Reload shows what is there now`;
+  if (kind !== "secret" || ["missing", "no-kubeconfig", "no-namespace", "not-found", "file"].includes(e.kind)) return e.text;
+  if (e.kind === "forbidden") return "no permission to change this secret";
+  if (e.kind === "unauthorized") return "signed out: run kubectl in a terminal to sign in, then Apply again";
+  return "kubectl couldn't change this secret";
 }
 var targetOf = (c) => `${c.kubeconfig || ""}
 ${c.context}`;
