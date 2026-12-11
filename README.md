@@ -181,8 +181,8 @@ time, for the whole window (not per space or tab), so a page is never open twice
   first), as cards; click one to go to it. Its Pages badge counts the agents that need you.
 - **Notes** (`dock-notes`) keeps quick notes and a to-do list as Markdown files in a folder you pick, for you and
   your agents. Its Pages badge is the number of open to-dos. See [Notes page](#notes-page).
-- **Kubernetes** (`dock-k8s`) shows a cluster's pods, deployments, events and pod logs through `kubectl`, and restarts a pod or a deployment when you confirm it, with a
-  pod's detail beside them. Its Pages badge counts the pods that need a look. See [Kubernetes page](#kubernetes-page).
+- **Kubernetes** (`dock-k8s`) shows a cluster's pods, deployments, events, pod logs, ConfigMaps and Secrets through `kubectl`, and restarts a pod or a deployment when you confirm it, with a
+  row's detail beside them. Its Pages badge counts the pods that need a look. See [Kubernetes page](#kubernetes-page).
 - A page mod gets `props().dockRegion === "pages"`. It may show a badge in the Pages bar by setting the shared key
   `dock.page.badge.<its mod id>` (a number, a short string, or `{ "count": 3, "tone": "bad" | "warn" | "info" }`), and can call `showTerminal()` (`src/mods/_page.js`)
   to hand the work area back.
@@ -556,11 +556,11 @@ them when you say "put that in my notes" or "add a to-do: ...". Obsidian is opti
 
 ## Kubernetes page
 
-`dock-k8s` is a dock page for looking at a Kubernetes cluster through `kubectl`: pods, deployments and events of one
-namespace, a pod's logs, and a restart of a pod or a deployment when you confirm it. It needs `kubectl` on the PC (or its path in the settings) and a kubeconfig that already works.
+`dock-k8s` is a dock page for looking at a Kubernetes cluster through `kubectl`: pods, deployments, events,
+ConfigMaps and Secrets of one namespace, a pod's logs, and a restart of a pod or a deployment when you confirm it. It needs `kubectl` on the PC (or its path in the settings) and a kubeconfig that already works.
 
 - **Add it** on a PC in the Dock layout dialog (Pages section), like Overview. It isn't in the shared config.
-- **Tabs**: **Overview**, **Pods**, **Deployments**, **Events** and **Settings**. With no cluster yet, Settings opens
+- **Tabs**: **Overview**, **Pods**, **Deployments**, **Events**, **ConfigMaps**, **Secrets** and **Settings**. With no cluster yet, Settings opens
   as "Set up Kubernetes".
   - **Overview**: pod counts by status (Running, Pending, Failed, Succeeded, Not ready, Crash looping; click one to
     open Pods filtered by it), one count of the deployments not at their desired replicas (click it to open Deployments), and the newest five Warning events of the last hour.
@@ -597,6 +597,21 @@ namespace, a pod's logs, and a restart of a pod or a deployment when you confirm
   - **Deployment detail**: a click on a deployment opens its panel: replicas, strategy, images, conditions, its pods
     (a click opens that pod on Pods), its events and **Restart deployment**. Beside it on a narrow page the table
     keeps NAME and READY.
+  - **ConfigMaps** and **Secrets**: a table each (name, a Secret's type, the key names, age) with the search box.
+    The lists ask `kubectl` for names and key names only (a go-template), so no value reaches the page; `kubectl`
+    itself still receives the objects from the cluster. On a narrow page they drop AGE, TYPE and KEYS in that
+    order; beside a panel on a narrow page they keep NAME.
+  - **ConfigMap detail**: a click opens its panel: each key with its value as text, read-only. A long value shows
+    its first 20 lines (within 2000 characters) until **Show all** (at most 2000 lines, a line cut at 2000
+    characters); **Copy** always copies the whole value. A `binaryData` key shows its size.
+  - **Secret detail**: a click opens its panel with the key names, every value hidden; opening it fetches no
+    value. **Show** asks `kubectl` for that one key's value, decoded (`kubectl` receives the Secret; the page receives the
+    one value), and draws it; **Hide** forgets it. **Copy** copies a shown value, or fetches a hidden one, copies it and keeps nothing.
+    A shown value lives in the open panel only: it is never written to a file, the shared state or a message, and
+    it is forgotten on Hide, ×, the panel's ⟳, another row, tab, namespace or cluster, when the secret goes from the list, and
+    when the page is hidden. A value that isn't text says "binary value, not shown" and can't be copied. When a
+    Secret call fails the panel says why in its own words, never `kubectl`'s output. No command (`herdr-app do`)
+    shows or copies a value.
 - **One cluster at a time**, with one namespace shown. The header has a cluster menu and a namespace menu (the
   cluster's default namespace to start; the namespaces `kubectl` lists, or type one when the cluster forbids listing
   them; when listing fails otherwise, the default and the shown namespace, asked again on ⟳ and after the next
@@ -646,10 +661,11 @@ namespace, a pod's logs, and a restart of a pod or a deployment when you confirm
     offers **Load file** or **Keep editing**, and a save over the changed file is refused. A file that isn't valid
     JSON is shown with its error and never overwritten.
 - **Commands** (`herdr-app do dock-k8s.<name>`, or a key in `keys.json`): `tab-overview`, `tab-pods`,
-  `tab-deployments`, `tab-events`, `tab-settings`; on Pods and Deployments, `next` and `prev` open the next or previous
-  row's panel and bring the row into view; `close` closes the panel; `refresh` is ⟳. With a pod's panel open:
+  `tab-deployments`, `tab-events`, `tab-configmaps`, `tab-secrets`, `tab-settings`; on Pods, Deployments, ConfigMaps and
+  Secrets, `next` and `prev` open the next or previous row's panel and bring the row into view; `close` closes the panel; `refresh` is ⟳. With a pod's panel open:
   `detail` and `logs` (its tabs), `logs-container` (the next container), `logs-previous`. `restart` opens the panel's
-  restart confirm and `cancel` closes it; no command answers a confirm yes.
+  restart confirm and `cancel` closes it; no command answers a confirm yes. `value-all` opens or closes the first long
+  value of a ConfigMap's panel (a Secret's only once shown); no command shows or copies a Secret value.
 - **Where it lives** (per PC, never in git or `config/dock.json`): `<app home>/herdr-dock/k8s.json`. The page reads it
   again when it changes, so editing it by hand works. Every key, with its default:
 
