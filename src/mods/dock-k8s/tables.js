@@ -113,7 +113,11 @@ function fitCols(all, drop, width, small = null) {
 }
 // The detail panel's width (detail.js): wider (its log lines read better) only where the whole pod table still fits
 // beside it.
-export const panelWidth = (mainW) => (mainW !== null && mainW - 560 >= colsWidth(POD_COLS) ? 560 : 400);
+// A main area under PANEL_ALONE_BELOW px has no room for a list beside it (400 for the panel, 120 for names): the
+// panel then stands alone, as wide as the area, so it is never cut at the right edge.
+const PANEL_ALONE_BELOW = 520;
+export const panelAlone = (mainW) => mainW !== null && mainW < PANEL_ALONE_BELOW;
+export const panelWidth = (mainW) => (panelAlone(mainW) ? mainW : mainW !== null && mainW - 560 >= colsWidth(POD_COLS) ? 560 : 400);
 export const podCols = (width) => fitCols(POD_COLS, POD_DROP, width, POD_SMALL_COLS);
 
 function filterBar(page, t) {

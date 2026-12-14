@@ -3496,3 +3496,44 @@ test("a changed line cut in the diff says how much isn't drawn", async () => {
   typeIn(p, long + "A\nshorter\n"); // the long line is unchanged: nothing to warn about
   assert.ok(!fresh(p).includes("Long lines are cut"));
 });
+
+// ---- a main area too narrow for the list beside the panel ----
+test("below 520 px the panel is as wide as the main area, never wider", () => {
+  assert.equal(panelWidth(520), 400);
+  assert.equal(panelWidth(519), 519);
+  assert.equal(panelWidth(362), 362);
+  assert.equal(panelWidth(null), 400);
+});
+
+test("a config map's panel stands alone on a main area under 520 px, and the list comes back at 520 and on ×", async () => {
+  const { p } = await cfgPage("configmaps");
+  p.render(cx);
+  click("k8s-cm-web");
+  await cx.last;
+  fresh(p);
+  handlers()["k8s-main:on_size_change"]({ width: 362, height: 900 }, cx);
+  fresh(p);
+  assert.ok(has("k8s-detail-close") && !has("k8s-cm-web") && !has("k8s-cm-api"), Object.keys(handlers()).join(" "));
+  assert.ok(!texts().includes("NAME"));
+  assert.ok(texts().includes("a.conf")); // the panel itself is drawn
+  p.command("next", cx); await cx.last; // rows are still walked with the list hidden
+  assert.equal(p.selected, "web");
+  handlers()["k8s-main:on_size_change"]({ width: 520, height: 900 }, cx);
+  fresh(p);
+  assert.ok(has("k8s-detail-close") && has("k8s-cm-web") && has("k8s-cm-api"));
+  handlers()["k8s-main:on_size_change"]({ width: 362, height: 900 }, cx);
+  fresh(p);
+  click("k8s-detail-close");
+  fresh(p);
+  assert.ok(has("k8s-cm-web") && has("k8s-cm-api") && texts().includes("NAME"));
+});
+
+test("a pod's panel stands alone on a main area under 520 px", async () => {
+  const { p } = await logsPage();
+  p.render(cx);
+  handlers()["k8s-main:on_size_change"]({ width: 400, height: 900 }, cx);
+  assert.deepEqual(podTitles(p), []);
+  assert.ok(Object.keys(handlers()).includes("k8s-detail-close:on_click"));
+  handlers()["k8s-main:on_size_change"]({ width: 700, height: 900 }, cx);
+  assert.ok(podTitles(p).includes("NAME"));
+});

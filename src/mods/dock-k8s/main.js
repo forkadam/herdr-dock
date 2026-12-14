@@ -27,7 +27,7 @@ import { diffStats, lineDiff } from "../../shared/jira/diff.js";
 import { TABS, sidebar } from "./sidebar.js";
 import { settingsTab } from "./settings-tab.js";
 import { header, switchMenu } from "./header.js";
-import { bad, configMapsTable, deploymentsTable, eventsTable, podsTable, secretsTable, shownConfigMaps, shownDeployments, shownPods, shownSecrets } from "./tables.js";
+import { bad, configMapsTable, deploymentsTable, eventsTable, panelAlone, podsTable, secretsTable, shownConfigMaps, shownDeployments, shownPods, shownSecrets } from "./tables.js";
 import { overviewTab } from "./overview.js";
 import { detailPanel } from "./detail.js";
 import { configPanel } from "./config-detail.js";
@@ -1578,7 +1578,7 @@ export default class K8s extends View {
       // items_stretch: h_flex centers its children vertically, so the table and the panel got their content's height
       // (rows spilled over the header, or the table collapsed to its titles) instead of the split's.
       .when(panel, (el) => el.child(h_flex().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch()
-        .child(this.body(t))
+        .children(panelAlone(this.mainW) ? [] : [this.body(t)]) // too narrow for both: the panel alone, × brings the list back
         .child(this.selectedKind === "configmap" || this.selectedKind === "secret" ? configPanel(this, t) : detailPanel(this, t))));
   }
 
