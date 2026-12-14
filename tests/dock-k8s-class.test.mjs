@@ -3554,3 +3554,17 @@ test("under 520 px a pod condition's reason is on its own line, and beside it fr
   assert.ok(!drawnIds(p).has("k8s-cond-reason-0"));
   assert.ok(texts().includes("ContainersNotReady"));
 });
+
+test("under 520 px a deployment condition's reason is on its own line, and beside it from 520 px", async () => {
+  const { p } = await depsPage();
+  p.command("next", cx);
+  await cx.last;
+  assert.equal(p.selectedKind, "deployment");
+  p.render(cx);
+  handlers()["k8s-main:on_size_change"]({ width: 362, height: 900 }, cx);
+  assert.ok(drawnIds(p).has("k8s-dep-cond-reason-0"), [...globalThis.__ids].join(" "));
+  for (const s of ["Available", "False", "MinimumReplicasUnavailable", "not enough"]) assert.ok(texts().includes(s), s);
+  handlers()["k8s-main:on_size_change"]({ width: 520, height: 900 }, cx);
+  assert.ok(!drawnIds(p).has("k8s-dep-cond-reason-0"));
+  assert.ok(texts().includes("MinimumReplicasUnavailable"));
+});

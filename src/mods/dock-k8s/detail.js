@@ -134,8 +134,17 @@ function deploymentPods(page, d, t) {
   return d.pods.map((p) => deploymentPod(page, p, t));
 }
 
-function deploymentConditions(m, t) {
+// `stacked`: as conditions() above, the reason under the condition, then its message.
+function deploymentConditions(m, t, stacked) {
   if (m.conditions.length === 0) return [line(t, "None")];
+  if (stacked) {
+    return m.conditions.map((c, i) => v_flex().flex_none().gap(2).pb(4)
+      .child(h_flex().flex_none().gap(10).items_start().text_size(12.5)
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.type))
+        .child(div().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status)))
+      .when(Boolean(c.reason), (el) => el.child(div().id(`k8s-dep-cond-reason-${i}`).flex_none().text_size(12.5).whitespace_normal().text_color(t.dim).child(c.reason)))
+      .when(Boolean(c.message), (el) => el.child(line(t, c.message))));
+  }
   return m.conditions.map((c) => v_flex().flex_none().gap(2).pb(4)
     .child(h_flex().flex_none().gap(10).items_start().text_size(12.5)
       .child(div().w(LABEL_W).flex_none().truncate().text_color(t.foreground).child(c.type))
@@ -162,7 +171,7 @@ function deploymentPanel(page, t) {
       .children(m.images.map((image, i) => field(t, i === 0 ? (m.images.length > 1 ? "Images" : "Image") : "", image)))
       .child(field(t, "Created", startedText(m.created, now)))
       .child(heading(t, "CONDITIONS"))
-      .children(deploymentConditions(m, t))
+      .children(deploymentConditions(m, t, panelAlone(page.mainW)))
       .child(heading(t, "PODS"))
       .children(deploymentPods(page, d, t))
       .child(heading(t, "EVENTS"))
