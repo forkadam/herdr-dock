@@ -1367,8 +1367,11 @@ function deploymentPods(page, d, t) {
   if (d.pods.length === 0) return [line(t, "No pods match its selector")];
   return d.pods.map((p) => deploymentPod(page, p, t));
 }
-function deploymentConditions(m, t) {
+function deploymentConditions(m, t, stacked) {
   if (m.conditions.length === 0) return [line(t, "None")];
+  if (stacked) {
+    return m.conditions.map((c, i) => v_flex8().flex_none().gap(2).pb(4).child(h_flex7().flex_none().gap(10).items_start().text_size(12.5).child(div8().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.type)).child(div8().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status))).when(Boolean(c.reason), (el) => el.child(div8().id(`k8s-dep-cond-reason-${i}`).flex_none().text_size(12.5).whitespace_normal().text_color(t.dim).child(c.reason))).when(Boolean(c.message), (el) => el.child(line(t, c.message))));
+  }
   return m.conditions.map((c) => v_flex8().flex_none().gap(2).pb(4).child(h_flex7().flex_none().gap(10).items_start().text_size(12.5).child(div8().w(LABEL_W).flex_none().truncate().text_color(t.foreground).child(c.type)).child(div8().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status)).child(div8().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(c.reason))).when(Boolean(c.message), (el) => el.child(line(t, c.message))));
 }
 function deploymentPanel(page, t) {
@@ -1376,7 +1379,7 @@ function deploymentPanel(page, t) {
   const m = d.model;
   const now = page.now();
   const r = m?.replicas;
-  const body = () => v_flex8().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div8().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This deployment is gone from the namespace"))).when(Boolean(d.error), (el) => el.child(div8().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div8().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div8().pt(10).flex_none()).child(field2(t, "Replicas", `${r.ready}/${r.desired} ready \xB7 ${r.updated} up to date \xB7 ${r.available} available`, r.ready < r.desired ? WARN : null)).child(field2(t, "Strategy", m.strategy)).children(m.images.map((image, i) => field2(t, i === 0 ? m.images.length > 1 ? "Images" : "Image" : "", image))).child(field2(t, "Created", startedText(m.created, now))).child(heading2(t, "CONDITIONS")).children(deploymentConditions(m, t)).child(heading2(t, "PODS")).children(deploymentPods(page, d, t)).child(heading2(t, "EVENTS")).children(eventLines(d, t, now, "deployment")));
+  const body = () => v_flex8().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div8().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This deployment is gone from the namespace"))).when(Boolean(d.error), (el) => el.child(div8().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div8().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div8().pt(10).flex_none()).child(field2(t, "Replicas", `${r.ready}/${r.desired} ready \xB7 ${r.updated} up to date \xB7 ${r.available} available`, r.ready < r.desired ? WARN : null)).child(field2(t, "Strategy", m.strategy)).children(m.images.map((image, i) => field2(t, i === 0 ? m.images.length > 1 ? "Images" : "Image" : "", image))).child(field2(t, "Created", startedText(m.created, now))).child(heading2(t, "CONDITIONS")).children(deploymentConditions(m, t, panelAlone(page.mainW))).child(heading2(t, "PODS")).children(deploymentPods(page, d, t)).child(heading2(t, "EVENTS")).children(eventLines(d, t, now, "deployment")));
   const actions = () => h_flex7().id("k8s-panel-actions").flex_none().px(14).py(8).gap(6).items_center().border_b(1).border_color(t.border).child(page.button(
     t,
     "k8s-restart-deployment",
