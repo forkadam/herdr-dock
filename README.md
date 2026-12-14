@@ -580,7 +580,7 @@ ConfigMaps and Secrets of one namespace, a pod's logs, a restart of a pod or a d
   - **Logs** (the pod panel's second tab): the last `logLines` lines of one container, newest at the bottom and in
     view, long lines wrapped. A button per container picks it (at first the first one that isn't ready, else the
     first main one); **Previous run** shows the run before the container's last restart. A container that hasn't
-    started, or has no previous run, says so in one line. The text loads when the tab is first shown, on a container
+    started says so in one line with kubectl's reason (such as `ImagePullBackOff`); one with no previous run says so too. The text loads when the tab is first shown, on a container
     or Previous change and on the panel's ⟳, never on the refresh tick; it is cut to 256 KiB and 2000 characters a
     line, and stays in the page (never in a file or the shared state). **Follow in terminal** opens a Herdr terminal
     tab named `logs <pod>` running `kubectl logs -f` for that container.
@@ -591,9 +591,11 @@ ConfigMaps and Secrets of one namespace, a pod's logs, a restart of a pod or a d
     deployment** (shown when the pod's ReplicaSet belongs to a Deployment, and on a deployment's own panel) runs
     `kubectl rollout restart`. Each opens a confirm in the panel that names the object, the namespace and the
     cluster; the call runs once, only from that confirm's button, and the panel then says how it went (no
-    permission, already gone, or done). After one that went through, the panel loads again at once and for 20
+    permission, already gone, or done; when the cluster didn't answer in time it says the restart may still have
+    gone through). After one that went through, the panel loads again at once and for 20
     seconds the page refreshes every 2 seconds, panel included, so the old pod terminating and the new one starting
-    show as they happen. Another pod, namespace, cluster or tab closes an open confirm.
+    show as they happen. Another pod, namespace, cluster or tab closes an open confirm, and so does a refresh that
+    finds the object gone.
   - **Deployment detail**: a click on a deployment opens its panel: replicas, strategy, images, conditions, its pods
     (a click opens that pod on Pods), its events and **Restart deployment**. Beside it on a narrow page the table
     keeps NAME and READY.
@@ -728,6 +730,10 @@ ConfigMaps and Secrets of one namespace, a pod's logs, a restart of a pod or a d
   | `<name> is immutable: its values can't be changed` | an edit's Apply on an immutable ConfigMap or Secret |
   | `<namespace> doesn't exist on this cluster; pick another` | the namespace isn't there |
   | kubectl's first stderr line, or `kubectl exit <code>` | anything else |
+
+  The Secrets list says its failures in the page's own words instead (`no permission to list secrets in <namespace>`,
+  `kubectl couldn't list the secrets`), as every other Secret call does. A row whose name isn't a valid Kubernetes
+  object name (lowercase letters, digits, `-` and `.`) doesn't open, so no such name reaches `kubectl`'s arguments.
 
 ## Render
 
