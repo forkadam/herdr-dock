@@ -244,11 +244,11 @@ var rolloutRestartCall = (ns, deployment) => ["rollout", "restart", "deployment/
 var deploymentCall = (ns, name) => ["get", "deployment", name, "-n", ns, "-o", "json"];
 var podsBySelectorCall = (ns, selector) => ["get", "pods", "-n", ns, "-l", selector, "-o", "jsonpath=" + PODS_TEMPLATE];
 var CONFIG_LIST_TEMPLATE = String.raw`{{range .items}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}{{range $k, $v := .binaryData}}{{$k}},{{end}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\n"}}{{end}}`;
-var SECRET_KEYS_TEMPLATE = String.raw`{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}`;
+var SECRET_KEYS_TEMPLATE = String.raw`{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}{{"\t"}}{{range .metadata.managedFields}}{{.time}},{{end}}`;
 var KEY_OK = /^[-._a-zA-Z0-9]+$/;
 var configMapsCall = (ns) => ["get", "configmaps", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
 var secretsCall = (ns) => ["get", "secrets", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
-var configMapCall = (ns, name) => ["get", "configmap", name, "-n", ns, "-o", "json"];
+var configMapCall = (ns, name) => ["get", "configmap", name, "-n", ns, "-o", "json", "--show-managed-fields"];
 var secretKeysCall = (ns, name) => ["get", "secret", name, "-n", ns, "-o", "go-template=" + SECRET_KEYS_TEMPLATE];
 function secretValueCall(ns, name, key) {
   if (!KEY_OK.test(String(key ?? ""))) throw new Error("key");
@@ -619,6 +619,18 @@ function parseConfigList(stdout) {
   }
   return out.sort((a, b) => byName2(a.name, b.name));
 }
+function newestTime(times) {
+  let best = "";
+  let at = -Infinity;
+  for (const raw of times) {
+    const ms2 = typeof raw === "string" ? Date.parse(raw) : NaN;
+    if (Number.isFinite(ms2) && ms2 > at) {
+      at = ms2;
+      best = raw;
+    }
+  }
+  return best;
+}
 var base64Bytes = (s) => {
   const t = String(s ?? "").replace(/\s/g, "");
   return Math.max(0, Math.floor(t.length * 3 / 4) - (t.endsWith("==") ? 2 : t.endsWith("=") ? 1 : 0));
@@ -636,6 +648,7 @@ function configMapDetail(jsonText) {
     name: m.name ?? "",
     namespace: m.namespace ?? "",
     created: m.creationTimestamp ?? "",
+    changed: newestTime(Array.isArray(m.managedFields) ? m.managedFields.map((f) => f?.time) : []),
     resourceVersion: String(m.resourceVersion ?? ""),
     // what an edit of one of its values is checked against
     data: Object.keys(o.data || {}).sort(byName2).map((key) => ({ key, value: String(o.data[key] ?? "") })),
@@ -645,7 +658,7 @@ function configMapDetail(jsonText) {
 function secretDetail(stdout) {
   const f = String(stdout || "").replace(/\r/g, "").split("\n")[0].split("	");
   if (f.length < 4 || !f[0]) throw new Error("secret: unexpected output");
-  return { name: f[0], type: field(f[1]), created: field(f[2]), keys: keysOf(f[3]).sort(byName2) };
+  return { name: f[0], type: field(f[1]), created: field(f[2]), keys: keysOf(f[3]).sort(byName2), changed: newestTime(keysOf(f[4])) };
 }
 var secretValueOf = (stdout) => {
   const s = String(stdout ?? "");
@@ -1519,7 +1532,7 @@ function configPanel(page, t) {
   const m = d.model;
   const now = page.now();
   const count = m === null ? 0 : secret ? m.keys.length : m.data.length + m.binary.length;
-  const body = () => v_flex10().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div10().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(`This ${what} is gone from the namespace`))).when(Boolean(d.error), (el) => el.child(div10().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div10().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div10().pt(10).flex_none()).children(secret ? [field2(t, "Type", m.type)] : []).child(field2(t, "Created", startedText(m.created, now))).child(field2(t, "Keys", plural(count, "key"))).child(heading2(t, secret ? "KEYS \xB7 VALUES HIDDEN UNTIL SHOWN" : "DATA")).when(count === 0 && !editOf(page), (x) => x.child(line(t, "No keys"))).children(secret ? [...editOf(page) && !m.keys.includes(editOf(page).key) ? [editOf(page).key] : [], ...m.keys].map((key) => secretKey(page, key, t)) : configMapKeys(page, m, t)));
+  const body = () => v_flex10().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div10().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child(`This ${what} is gone from the namespace`))).when(Boolean(d.error), (el) => el.child(div10().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div10().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div10().pt(10).flex_none()).children(secret ? [field2(t, "Type", m.type)] : []).child(field2(t, "Created", startedText(m.created, now))).children(m.changed ? [field2(t, "Changed", startedText(m.changed, now))] : []).child(field2(t, "Keys", plural(count, "key"))).child(heading2(t, secret ? "KEYS \xB7 VALUES HIDDEN UNTIL SHOWN" : "DATA")).when(count === 0 && !editOf(page), (x) => x.child(line(t, "No keys"))).children(secret ? [...editOf(page) && !m.keys.includes(editOf(page).key) ? [editOf(page).key] : [], ...m.keys].map((key) => secretKey(page, key, t)) : configMapKeys(page, m, t)));
   return v_flex10().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border).child(titleRow(page, t, d.loading ? "Loading\u2026" : `Load this ${what} again`)).child(h_flex9().id("k8s-panel-when").h(28).px(14).flex_none().items_center().border_b(1).border_color(t.border).child(loadedText(page, t, d))).when(page.panelMessage != null, (el) => el.child(message(page, t))).child(scrollContent("k8s-detail-body", body()));
 }
 
