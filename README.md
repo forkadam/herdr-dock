@@ -627,7 +627,7 @@ ConfigMaps and Secrets of one namespace, a pod's logs, a restart of a pod or a d
       `<app home>/herdr-dock/secrets/k8s-apply-<time>-<n>.json`, in the private folder the Jira token uses (the
       folder `0700`, the file `0600`; on Windows the profile folder is private already). It exists while that one
       `kubectl` call runs and is deleted when it returns, whatever the answer; if the delete fails the page names
-      the file. Files a crash left there are deleted the next time the page loads. If you close the panel or switch
+      the file. Files a crash left there are deleted when the page loads, once they are 10 minutes old (a younger one may belong to a write another window is running). If you close the panel or switch
       namespace while Apply is still running, how it went is shown under the header until you press **Dismiss**.
     - A Secret is written through `stringData`, so the page never encodes it. The typed text and the fetched value
       live in the open editor and in that file only: never in the shared state, a message or `kubectl`'s arguments.
@@ -721,6 +721,8 @@ ConfigMaps and Secrets of one namespace, a pod's logs, a restart of a pod or a d
   | `kubeconfig not found: <path>` | the cluster's kubeconfig file is gone |
   | `<kubectl's message> — run kubectl --context <ctx> get ns in a terminal to sign in` | Unauthorized, or a credentials plugin failed |
   | `no permission: <kubectl's message>` | Forbidden |
+  | `<name> changed on the cluster since it was read` | an edit's Apply found the object changed since its value was read; nothing was written, **Reload** reads it again |
+  | `<name> is immutable: its values can't be changed` | an edit's Apply on an immutable ConfigMap or Secret |
   | `<namespace> doesn't exist on this cluster; pick another` | the namespace isn't there |
   | kubectl's first stderr line, or `kubectl exit <code>` | anything else |
 
