@@ -47,25 +47,25 @@ const editNote = (page, t, key) => (page.editNote?.key === key
 function configMapKeys(page, m, t) {
   const e = editOf(page);
   return [
-    ...(e && !m.data.some((x) => x.key === e.key) ? [keyBlock(t, `k8s-cfg-${e.key}`, e.key, [], [editBox(page, t)])] : []), // its key left the object: the typed text stays reachable
-    ...m.data.map(({ key, value }) => (e?.key === key ? keyBlock(t, `k8s-cfg-${key}`, key, [], [editBox(page, t)]) : keyBlock(t, `k8s-cfg-${key}`, key,
+    ...(e && !m.data.some((x) => x.key === e.key) ? [keyBlock(t, `k8s-cfg-key-${e.key}`, e.key, [], [editBox(page, t)])] : []), // its key left the object: the typed text stays reachable
+    ...m.data.map(({ key, value }) => (e?.key === key ? keyBlock(t, `k8s-cfg-key-${key}`, key, [], [editBox(page, t)]) : keyBlock(t, `k8s-cfg-key-${key}`, key,
       [
         ...(KEY_OK.test(key) ? [page.button(t, `k8s-cfg-edit-${key}`, "Edit", (cx) => page.run(cx, (cx) => page.startValueEdit(key, cx)), { enabled: canEdit(page), tip: "Edit this value; nothing is written until Apply" })] : []),
         page.button(t, `k8s-cfg-copy-${key}`, page.copied === key ? "Copied" : "Copy", (cx) => page.copyValue(key, cx), { tip: "Copy the whole value" }),
       ],
       [valueBox(page, t, key, value), ...editNote(page, t, key)]))),
-    ...m.binary.map(({ key, bytes }) => keyBlock(t, `k8s-cfg-${key}`, key, [], [line(t, `binary, ${plural(bytes, "byte")}`)])),
+    ...m.binary.map(({ key, bytes }) => keyBlock(t, `k8s-cfg-key-${key}`, key, [], [line(t, `binary, ${plural(bytes, "byte")}`)])),
   ];
 }
 
 function secretKey(page, key, t) {
-  if (!KEY_OK.test(key)) return keyBlock(t, `k8s-sec-${key}`, key, [], [line(t, "This key's name can't be read here")]);
-  if (editOf(page)?.key === key) return keyBlock(t, `k8s-sec-${key}`, key, [], [editBox(page, t)]);
+  if (!KEY_OK.test(key)) return keyBlock(t, `k8s-sec-key-${key}`, key, [], [line(t, "This key's name can't be read here")]);
+  if (editOf(page)?.key === key) return keyBlock(t, `k8s-sec-key-${key}`, key, [], [editBox(page, t)]);
   const free = page.editBusy === null; // a fetch for the editor holds this panel's other buttons
   const shown = page.secretValues.has(key);
   const busy = page.secretBusy === key;
   const note = page.secretNote?.key === key ? page.secretNote.text : null;
-  return keyBlock(t, `k8s-sec-${key}`, key, [
+  return keyBlock(t, `k8s-sec-key-${key}`, key, [
     page.button(t, `k8s-sec-eye-${key}`, busy ? "…" : shown ? "Hide" : "Show",
       (cx) => (shown ? page.hideSecret(key, cx) : page.run(cx, (cx) => page.revealSecret(key, cx))),
       { enabled: free && (shown || page.secretBusy === null), primary: shown, tip: shown ? "Hide this value and forget it" : "Fetch this one key's value and show it" }),

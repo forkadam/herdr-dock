@@ -173,7 +173,7 @@ test("the shell command picks bash when the container has it; plain sh on window
 
 test("classifies logs errors", () => {
   const c = ctx({ container: "api", object: "p" });
-  assert.deepEqual(classifyError(fail('Error from server (BadRequest): container "api" in pod "p" is waiting to start: ContainerCreating'), c), { kind: "no-logs", text: "api hasn't started yet" });
+  assert.deepEqual(classifyError(fail('Error from server (BadRequest): container "api" in pod "p" is waiting to start: ContainerCreating'), c), { kind: "no-logs", text: "api hasn't started yet (ContainerCreating)" });
   assert.deepEqual(classifyError(fail('Error from server (BadRequest): previous terminated container "api" in pod "p" not found'), c), { kind: "no-previous", text: "No previous run of api" });
   assert.deepEqual(classifyError(fail('Error from server (NotFound): pods "p" not found'), c), { kind: "not-found", text: "p is already gone" });
   assert.deepEqual(classifyError(fail('Error from server (NotFound): deployments.apps "web" not found'), ctx({ object: "web" })), { kind: "not-found", text: "web is already gone" });
@@ -244,4 +244,32 @@ test("an immutable object is its own error, not a missing permission", () => {
   const stderr = 'The Secret "db" is invalid: data: Forbidden: field is immutable when `immutable` is set';
   assert.deepEqual(classifyError({ code: 1, stdout: "", stderr }, c), { kind: "immutable", text: "db is immutable: its values can't be changed" });
   assert.equal(classifyError({ code: 1, stdout: "", stderr: 'Error from server (Forbidden): secrets "db" is forbidden' }, c).kind, "forbidden");
+});
+
+test("a waiting container's reason is said", () => {
+  const c = { kubectl: "kubectl", context: "ctx", namespace: "ns1", kubeconfig: "", timeoutS: 10, container: "app" };
+  const of = (stderr) => classifyError({ code: 1, stdout: "", stderr }, c).text;
+  assert.equal(of('Error from server (BadRequest): container "app" in pod "p" is waiting to start: ImagePullBackOff'), "app hasn't started yet (ImagePullBackOff)");
+  assert.equal(of('Error from server (BadRequest): container "app" in pod "p" is waiting to start: trying and failing to pull image'), "app hasn't started yet (trying and failing to pull image)");
+  assert.equal(of('Error from server (BadRequest): container "app" in pod "p" is waiting to start'), "app hasn't started yet");
+  assert.equal(of("Error from server (BadRequest): PodInitializing"), "app hasn't started yet");
+  assert.ok(of('is waiting to start: ' + "x".repeat(300)).length < 120); // a long reason is cut
+});
+
+test("every call builder refuses a name that breaks the name rule", async () => {
+  const k = await import("../src/shared/k8s/kubectl.js");
+  assert.ok(k.NAME_OK.test("web-66b.v1") && k.NAME_OK.test("a"));
+  for (const bad of ["--all", "-n", "Web", "a b", "a/b", "web-", ".web", "", "x".repeat(254)]) {
+    assert.ok(!k.NAME_OK.test(bad), bad);
+    const calls = [
+      () => k.podCall("ns1", bad), () => k.deletePodCall("ns1", bad), () => k.deploymentCall("ns1", bad), () => k.rolloutRestartCall("ns1", bad),
+      () => k.rsOwnerCall("ns1", bad), () => k.configMapCall("ns1", bad), () => k.secretKeysCall("ns1", bad), () => k.secretValueCall("ns1", bad, "key"),
+      () => k.secretEditCall("ns1", bad, "key"), () => k.patchCall("secret", "ns1", bad, "/f.json"), ...(bad === "" ? [] : [() => k.eventsCall("ns1", bad)]), // no name: the namespace's events
+      () => k.logsCall("ns1", bad, "app", 10, false), () => k.logsCall("ns1", "web", bad, 10, false),
+      () => k.followRest("ns1", bad, "app", 10), () => k.followRest("ns1", "web", bad, 10),
+      () => k.shellRest("ns1", bad, "app", "macos"), () => k.shellRest("ns1", "web", bad, "macos"),
+    ];
+    calls.forEach((f, i) => assert.throws(f, /name/, `call ${i} with ${JSON.stringify(bad)}`));
+  }
+  assert.deepEqual(k.eventsCall("ns1").slice(0, 4), ["get", "events", "-n", "ns1"]); // no name: the whole namespace
 });

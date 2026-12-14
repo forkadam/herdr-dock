@@ -23,24 +23,31 @@ export const contextsArgs = (kubeconfig) => ["config", "get-contexts", "-o", "na
 export const podsCall = (ns) => ["get", "pods", "-n", ns, "-o", "jsonpath=" + PODS_TEMPLATE];
 export const deploymentsCall = (ns) => ["get", "deployments", "-n", ns, "-o", "jsonpath=" + DEPLOYMENTS_TEMPLATE];
 export const namespacesCall = () => ["get", "namespaces", "-o", "jsonpath=" + NAMESPACES_TEMPLATE];
+// What Kubernetes allows as the name of a pod, deployment, ReplicaSet, ConfigMap, Secret or container (a DNS
+// subdomain). A name comes from the cluster's own answers; one that breaks the rule (a leading "-" would read as a
+// flag) never reaches kubectl's arguments: every builder below that takes one refuses it.
+export const NAME_OK = /^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/;
+const named = (...names) => { for (const n of names) if (!NAME_OK.test(String(n ?? ""))) throw new Error("name"); };
+const checked = (names, argv) => { named(...names); return argv; };
+
 // The namespace's events, or one object's (`name`, of `kind`).
-export const eventsCall = (ns, name, kind = "Pod") => [
+export const eventsCall = (ns, name, kind = "Pod") => checked(name ? [name] : [], [
   "get", "events", "-n", ns,
   ...(name ? ["--field-selector", `involvedObject.kind=${kind},involvedObject.name=${name}`] : []),
   "-o", "json",
-];
-export const podCall = (ns, name) => ["get", "pod", name, "-n", ns, "-o", "json"];
+]);
+export const podCall = (ns, name) => checked([name], ["get", "pod", name, "-n", ns, "-o", "json"]);
 
 // Phase 2. The page's only writes are deletePodCall and rolloutRestartCall.
-export const logsCall = (ns, pod, container, lines, previous) => [
+export const logsCall = (ns, pod, container, lines, previous) => checked([pod, container], [
   "logs", pod, "-c", container, "-n", ns, "--tail", String(lines), ...(previous ? ["--previous"] : []),
-];
-export const deletePodCall = (ns, name) => ["delete", "pod", name, "-n", ns, "--wait=false"];
-export const rsOwnerCall = (ns, rs) => [
+]);
+export const deletePodCall = (ns, name) => checked([name], ["delete", "pod", name, "-n", ns, "--wait=false"]);
+export const rsOwnerCall = (ns, rs) => checked([rs], [
   "get", "rs", rs, "-n", ns, "-o", "jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}",
-];
-export const rolloutRestartCall = (ns, deployment) => ["rollout", "restart", "deployment/" + deployment, "-n", ns];
-export const deploymentCall = (ns, name) => ["get", "deployment", name, "-n", ns, "-o", "json"];
+]);
+export const rolloutRestartCall = (ns, deployment) => checked([deployment], ["rollout", "restart", "deployment/" + deployment, "-n", ns]);
+export const deploymentCall = (ns, name) => checked([name], ["get", "deployment", name, "-n", ns, "-o", "json"]);
 export const podsBySelectorCall = (ns, selector) => ["get", "pods", "-n", ns, "-l", selector, "-o", "jsonpath=" + PODS_TEMPLATE];
 
 // Phase 3: ConfigMaps and Secrets, read only. The lists and a Secret's detail print key names, never values. A
@@ -54,11 +61,12 @@ export const KEY_OK = /^[-._a-zA-Z0-9]+$/; // what the API server allows in a ke
 export const configMapsCall = (ns) => ["get", "configmaps", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
 export const secretsCall = (ns) => ["get", "secrets", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
 // --show-managed-fields: kubectl leaves metadata.managedFields (the write times) out of -o json without it.
-export const configMapCall = (ns, name) => ["get", "configmap", name, "-n", ns, "-o", "json", "--show-managed-fields"];
-export const secretKeysCall = (ns, name) => ["get", "secret", name, "-n", ns, "-o", "go-template=" + SECRET_KEYS_TEMPLATE];
+export const configMapCall = (ns, name) => checked([name], ["get", "configmap", name, "-n", ns, "-o", "json", "--show-managed-fields"]);
+export const secretKeysCall = (ns, name) => checked([name], ["get", "secret", name, "-n", ns, "-o", "go-template=" + SECRET_KEYS_TEMPLATE]);
 // One key's value, decoded: "V" then the value, or nothing when the key isn't there (config.js secretValueOf).
 export function secretValueCall(ns, name, key) {
   if (!KEY_OK.test(String(key ?? ""))) throw new Error("key");
+  named(name);
   return ["get", "secret", name, "-n", ns, "-o", `go-template={{range $k, $v := .data}}{{if eq $k "${key}"}}V{{$v | base64decode}}{{end}}{{end}}`];
 }
 
@@ -67,6 +75,7 @@ export function secretValueCall(ns, name, key) {
 // mark, so the value's own last newline survives whatever exec trims.
 export function secretEditCall(ns, name, key) {
   if (!KEY_OK.test(String(key ?? ""))) throw new Error("key");
+  named(name);
   return ["get", "secret", name, "-n", ns, "-o",
     `go-template={{.metadata.resourceVersion}}{{"\\n"}}{{range $k, $v := .data}}{{if eq $k "${key}"}}V{{$v | base64decode}}.{{end}}{{end}}`];
 }
@@ -74,6 +83,7 @@ export function secretEditCall(ns, name, key) {
 // resourceVersion the value was read at, so the API server refuses it when the object changed since.
 export function patchCall(kind, ns, name, file) {
   if (kind !== "configmap" && kind !== "secret") throw new Error("kind");
+  named(name);
   return ["patch", kind, name, "-n", ns, "--type", "merge", "--patch-file", file];
 }
 
@@ -81,13 +91,13 @@ export function patchCall(kind, ns, name, file) {
 export const terminalArgv = (settings, cluster, rest) => [
   settings.kubectl, ...(cluster.kubeconfig ? ["--kubeconfig", cluster.kubeconfig] : []), "--context", cluster.context, ...rest,
 ];
-export const followRest = (ns, pod, container, lines) => ["logs", "-f", pod, "-c", container, "-n", ns, "--tail", String(lines)];
+export const followRest = (ns, pod, container, lines) => checked([pod, container], ["logs", "-f", pod, "-c", container, "-n", ns, "--tail", String(lines)]);
 // bash when the container has it, else sh. Windows runs a terminal's argv through PowerShell, whose quoting has
 // broken such an argument before: plain sh there.
-export const shellRest = (ns, pod, container, platform) => [
+export const shellRest = (ns, pod, container, platform) => checked([pod, container], [
   "exec", "-it", pod, "-c", container, "-n", ns, "--",
   ...(platform === "windows" ? ["sh"] : ["sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"]),
-];
+]);
 
 // -> { kind, text }. `failure` is { code, stdout, stderr } from a finished kubectl, or the Error exec rejected with.
 // c = { kubectl, context, namespace, kubeconfig, timeoutS, container?, object? } (the last two: what a logs call or a
@@ -116,7 +126,11 @@ export function classifyError(failure, c) {
   }
   if (/deadline exceeded|Client\.Timeout|i\/o timeout/.test(stderr)) return timeout;
   if (/previous terminated container .* not found/.test(stderr)) return { kind: "no-previous", text: `No previous run of ${c.container ?? "this container"}` };
-  if (/is waiting to start|ContainerCreating|PodInitializing/.test(stderr)) return { kind: "no-logs", text: `${c.container ?? "The container"} hasn't started yet` };
+  if (/is waiting to start|ContainerCreating|PodInitializing/.test(stderr)) {
+    // kubectl ends the line with why: "… is waiting to start: ImagePullBackOff".
+    const why = (/is waiting to start: *(.+)$/m.exec(stderr)?.[1] ?? "").trim();
+    return { kind: "no-logs", text: `${c.container ?? "The container"} hasn't started yet${why ? ` (${why.length > 80 ? why.slice(0, 79) + "…" : why})` : ""}` };
+  }
   if (/\(Conflict\)|the object has been modified/.test(stderr)) return { kind: "conflict", text: `${c.object ?? "It"} changed on the cluster since it was read` };
   if (/\(NotFound\)/.test(stderr)) return { kind: "not-found", text: `${c.object ?? "It"} is already gone` };
   return { kind: "other", text: first || `kubectl exit ${failure?.code}` };

@@ -1601,7 +1601,7 @@ test("previous with no earlier run says so; a container that hasn't started says
   await cx.last;
   p.setLogContainer("proxy", cx);
   await cx.last;
-  assert.equal(p.logs.note, "proxy hasn't started yet");
+  assert.equal(p.logs.note, "proxy hasn't started yet (ContainerCreating)");
 });
 
 test("a failed logs call shows its error in the tab", async () => {
@@ -1806,7 +1806,7 @@ test("a pod with no controller reads Delete pod and says it won't come back", as
 
 test("switching pod cancels the confirm; so do the namespace, the cluster, the tab and ×", async () => {
   const { p, log } = await logsPage();
-  const ask = async () => { if (p.selected !== "web-1") { p.tab = "pods"; await p.openPod("web-1", cx); } p.askRestartPod(cx); assert.ok(p.confirm); };
+  const ask = async () => { p.tab = "pods"; if (p.selected !== "web-1") await p.openPod("web-1", cx); p.askRestartPod(cx); assert.ok(p.confirm); }; // a confirm is asked on the panel's own tab
   await ask(); await p.openPod("api-1", cx); assert.equal(p.confirm, null);
   await ask(); p.selectNamespace("other", cx); assert.equal(p.confirm, null);
   p.selectNamespace("team", cx); await cx.last;
@@ -1839,6 +1839,7 @@ test("a refused delete says why", async () => {
   assert.equal(p.confirm, null);
   assert.equal(JSON.stringify(p.rows.pods), rows);
   assert.equal(writes(log).length, 1); // not tried again
+  assert.equal(log.filter((l) => l.includes(" get pods ")).length, 1); // the rows are asked again, once
   assert.ok(confirmTexts(p).includes(p.panelMessage.text));
 });
 
@@ -1969,8 +1970,10 @@ test("clicking a deployment loads it, its pods by selector and its events", asyn
     assert.ok(texts().includes(s) || shown.includes(s), `${s} in ${shown}`);
   }
   assert.equal(bgs()["k8s-deploy-web"], "selected");
-  const ids = Object.keys(handlers());
-  assert.ok(!ids.includes("k8s-panel-logs:on_click") || p.selectedKind === "deployment"); // (handlers pile up across renders)
+  globalThis.__handlers = {}; // handlers pile up across renders: only this render's count
+  p.render(cx);
+  assert.ok(!Object.keys(handlers()).includes("k8s-panel-logs:on_click"));
+  assert.ok(Object.keys(handlers()).includes("k8s-restart-deployment:on_click"));
   p.showPanelTab("logs", cx); // a deployment has no Logs tab
   assert.equal(p.panelTab, "detail");
 });
@@ -2280,6 +2283,7 @@ test("secrets list shows types and asks for no values", async () => {
 test("a forbidden secrets list says so, and Pods still works", async () => {
   const { p } = await cfgPage("secrets", (verb) => (verb === "secrets" ? { code: 1, stdout: "", stderr: 'Error from server (Forbidden): secrets is forbidden: User "u" cannot list resource "secrets"' } : null));
   assert.equal(p.error.kind, "forbidden");
+  assert.equal(p.error.text, "no permission to list secrets in team"); // the page's own words, as for every secret call
   assert.ok(!p.error.partial);
   assert.deepEqual(p.rows.secrets, []);
   p.showTab("pods", cx);
@@ -3567,4 +3571,147 @@ test("under 520 px a deployment condition's reason is on its own line, and besid
   handlers()["k8s-main:on_size_change"]({ width: 520, height: 900 }, cx);
   assert.ok(!drawnIds(p).has("k8s-dep-cond-reason-0"));
   assert.ok(texts().includes("MinimumReplicasUnavailable"));
+});
+
+// ---- Phase 2 and 3 deferred minors ----
+test("a restart that timed out says it may still have gone through", async () => {
+  const { p } = await logsPage((_v, _ns, args) => (isDelete(args) ? Promise.reject(new Error("timed out")) : null));
+  p.askRestartPod(cx);
+  await p.runConfirm(cx);
+  assert.equal(p.panelMessage.ok, false);
+  assert.match(p.panelMessage.text, /didn't answer in \d+ s: the restart may still have gone through; the list shows what is there now$/);
+  const d = await depsPage((_v, _ns, args) => (args.includes("rollout") ? { code: 1, stdout: "", stderr: "context deadline exceeded" } : null));
+  await d.p.openDeployment("web", cx);
+  d.p.askRestartDeployment(cx);
+  await d.p.runConfirm(cx);
+  assert.match(d.p.panelMessage.text, /may still have gone through/);
+});
+
+test("a refused restart is not called uncertain", async () => {
+  const { p } = await logsPage((_v, _ns, args) => (isDelete(args) ? { code: 1, stdout: "", stderr: 'Error from server (Forbidden): pods "web-1" is forbidden' } : null));
+  p.askRestartPod(cx);
+  await p.runConfirm(cx);
+  assert.ok(!p.panelMessage.text.includes("may still"));
+});
+
+test("the restart command opens no confirm while the panel isn't on screen", async () => {
+  const { p } = await logsPage();
+  p.showTab("events", cx);
+  assert.equal(p.selected, "web-1"); // the selection is kept; its panel isn't drawn on Events
+  p.command("restart", cx);
+  assert.equal(p.confirm, null);
+  p.showTab("pods", cx);
+  p.command("restart", cx);
+  assert.equal(p.confirm?.name, "web-1");
+});
+
+test("a confirm closes when its pod is gone from the list, but not while its call is out", async () => {
+  let listed = pods(POD("web-1"), POD("api-1"));
+  const { p } = await logsPage((verb) => (verb === "pods" ? ok(listed) : null));
+  p.askRestartPod(cx);
+  assert.ok(p.confirm);
+  listed = pods(POD("api-1"));
+  await p.refresh(cx);
+  assert.equal(p.detail.gone, true);
+  assert.equal(p.confirm, null);
+  // while the call is out the confirm stays: its answer closes it
+  listed = pods(POD("web-1"), POD("api-1"));
+  await p.refresh(cx);
+  p.askRestartPod(cx);
+  const k = p.confirm;
+  p.acting = true;
+  listed = pods(POD("api-1"));
+  await p.refresh(cx);
+  assert.equal(p.confirm, k);
+  p.acting = false;
+});
+
+test("a deployment's confirm closes when the deployment is gone from the list", async () => {
+  let gone = false;
+  const { p } = await depsPage((verb) => (verb === "deployments" && gone ? ok(DEP_ROW("api") + "\n") : null));
+  await p.openDeployment("web", cx);
+  p.askRestartDeployment(cx);
+  assert.ok(p.confirm);
+  gone = true;
+  await p.refresh(cx);
+  assert.equal(p.confirm, null);
+});
+
+test("a row whose name breaks the name rule doesn't open, and asks nothing", async () => {
+  const { p, log } = await podsPage();
+  for (const bad of ["--all", "-n", "Web", "a b", "a/b", "web-", ""]) {
+    await p.openPod(bad, cx);
+    await p.openDeployment(bad, cx);
+    await p.openConfig("secret", bad, cx);
+    await p.openConfig("configmap", bad, cx);
+  }
+  assert.equal(p.selected, null);
+  assert.deepEqual(log, []);
+});
+
+test("a deployment name from the cluster that breaks the name rule gives no Restart deployment", async () => {
+  const { p } = await logsPage(rsAnswer("Deployment/--all"));
+  assert.equal(p.detail.deployment, null);
+});
+
+test("a container whose name breaks the name rule opens no shell and no logs call", async () => {
+  const { p, log } = await logsPage();
+  const before = herdr.data.runs.length;
+  p.openShell("--help", cx);
+  assert.equal(herdr.data.runs.length, before);
+  p.showPanelTab("logs", cx);
+  await cx.last;
+  log.length = 0;
+  p.setLogContainer("-x", cx);
+  await cx.last;
+  assert.deepEqual(logCalls(log), []);
+  assert.notEqual(p.logs.container, "-x");
+});
+
+test("the secrets list's error is in the page's own words", async () => {
+  const other = await cfgPage("secrets", (verb) => (verb === "secrets" ? { code: 1, stdout: "", stderr: "error: something odd S3CR3T" } : null));
+  assert.deepEqual([other.p.error.kind, other.p.error.text], ["other", "kubectl couldn't list the secrets"]);
+  const out = await cfgPage("secrets", (verb) => (verb === "secrets" ? { code: 1, stdout: "", stderr: "error: You must be logged in to the server (Unauthorized)" } : null));
+  assert.deepEqual([out.p.error.kind, out.p.error.text], ["unauthorized", "signed out: run kubectl in a terminal to sign in, then press ⟳"]);
+  const cms = await cfgPage("configmaps", (verb) => (verb === "configmaps" ? { code: 1, stdout: "", stderr: "error: something odd" } : null));
+  assert.equal(cms.p.error.text, "error: something odd"); // other lists keep kubectl's line
+});
+
+test("a shown secret value is stored in the same step that frees the key's buttons", async () => {
+  const { p } = await cfgPage("secrets");
+  await p.openConfig("secret", "db", cx);
+  const seen = [];
+  const notify = cx.notify;
+  cx.notify = () => { seen.push([p.secretBusy, p.secretValues.has("password")]); return notify.call(cx); };
+  try { await p.revealSecret("password", cx); } finally { cx.notify = notify; }
+  assert.ok(seen.length >= 2, JSON.stringify(seen));
+  assert.deepEqual(seen.filter(([busy, has]) => busy === null && !has), []); // never "free, and still hidden"
+  assert.equal(p.secretValues.get("password"), `${MARK}-password`);
+});
+
+test("a copied secret value reaches the clipboard in the same step that frees the key's buttons", async () => {
+  const { p } = await cfgPage("secrets");
+  await p.openConfig("secret", "db", cx);
+  clips.length = 0;
+  const seen = [];
+  const notify = cx.notify;
+  cx.notify = () => { seen.push([p.secretBusy, clips.length]); return notify.call(cx); };
+  try { await p.copySecret("user", cx); } finally { cx.notify = notify; }
+  assert.deepEqual(seen.filter(([busy, n]) => busy === null && n === 0), []);
+  assert.deepEqual(clips, [`${MARK}-user`]);
+  assert.equal(p.secretValues.size, 0);
+});
+
+test("a key named like a button's id doesn't share an element id with it", async () => {
+  const data = { x: "1", "copy-x": "2", "edit-x": "3", "all-x": "4" };
+  const { p } = await cfgPage("configmaps", (verb) => (verb === "configmap" ? ok(JSON.stringify({ metadata: { name: "web", namespace: "team", resourceVersion: "1" }, data })) : null));
+  await p.openConfig("configmap", "web", cx);
+  const ids = drawnIds(p);
+  for (const key of Object.keys(data)) assert.ok(ids.has(`k8s-cfg-key-${key}`), key);
+  assert.ok(!ids.has("k8s-cfg-x"));
+  const s = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && !isValue(args) && !isEdit(args) ? ok(["db", "Opaque", "t", "x,copy-x,eye-x,edit-x,note-x,"].join("\t")) : null));
+  await s.p.openConfig("secret", "db", cx);
+  const sids = drawnIds(s.p);
+  for (const key of ["x", "copy-x", "eye-x", "edit-x", "note-x"]) assert.ok(sids.has(`k8s-sec-key-${key}`), key);
+  assert.ok(!sids.has("k8s-sec-x"));
 });
