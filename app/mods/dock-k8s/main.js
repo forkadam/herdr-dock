@@ -1330,8 +1330,11 @@ function podFields(m, t, now, row2) {
     field2(t, "Started", startedText(m.started, now))
   ];
 }
-function conditions(m, t) {
+function conditions(m, t, stacked) {
   if (m.conditions.length === 0) return [line(t, "None")];
+  if (stacked) {
+    return m.conditions.map((c, i) => v_flex8().flex_none().gap(2).pb(2).text_size(12.5).child(h_flex7().flex_none().gap(10).items_start().child(div8().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.type)).child(div8().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status))).when(Boolean(c.reason), (el) => el.child(div8().id(`k8s-cond-reason-${i}`).flex_none().whitespace_normal().text_color(t.dim).child(c.reason))));
+  }
   return m.conditions.map((c) => h_flex7().flex_none().gap(10).items_start().text_size(12.5).child(div8().w(CONDITION_W).flex_none().truncate().text_color(t.foreground).child(c.type)).child(div8().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status)).child(div8().flex_1().min_w(0).whitespace_normal().text_color(t.dim).child(c.reason)));
 }
 function container(page, c, t, i) {
@@ -1406,7 +1409,7 @@ function detailPanel(page, t) {
   const top = titleRow(page, t, logs ? page.logs?.loading ? "Loading\u2026" : "Load the logs again" : d.loading ? "Loading\u2026" : "Load this pod again");
   const row2 = page.rows.pods.find((p) => p.name === page.selected) ?? null;
   const next = page.replacementPod();
-  const body = () => v_flex8().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div8().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This pod is gone from the namespace"))).when(next !== null, (el) => el.child(v_flex8().id("k8s-detail-next").flex_none().pt(8).gap(6).items_start().child(line(t, `Newest pod of ${m.owner.kind} ${m.owner.name}:`)).child(page.button(t, "k8s-open-replacement", `Open ${next}`, (cx) => page.run(cx, (cx2) => page.openPod(next, cx2)), { primary: true })))).when(Boolean(d.error), (el) => el.child(div8().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div8().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div8().pt(10).flex_none()).children(podFields(m, t, now, row2)).child(heading2(t, "CONDITIONS")).children(conditions(m, t)).child(heading2(t, "CONTAINERS")).children(m.containers.map((c, i) => container(page, c, t, i))).child(heading2(t, "EVENTS")).children(eventLines(d, t, now)));
+  const body = () => v_flex8().px(14).pb(14).when(Boolean(d.gone), (el) => el.child(div8().id("k8s-detail-gone").pt(10).flex_none().text_size(12).whitespace_normal().text_color(WARN).child("This pod is gone from the namespace"))).when(next !== null, (el) => el.child(v_flex8().id("k8s-detail-next").flex_none().pt(8).gap(6).items_start().child(line(t, `Newest pod of ${m.owner.kind} ${m.owner.name}:`)).child(page.button(t, "k8s-open-replacement", `Open ${next}`, (cx) => page.run(cx, (cx2) => page.openPod(next, cx2)), { primary: true })))).when(Boolean(d.error), (el) => el.child(div8().id("k8s-detail-error").pt(10).flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(d.error))).when(m === null && d.loading, (el) => el.child(div8().pt(10).child(line(t, "Loading\u2026")))).when(m !== null, (el) => el.child(div8().pt(10).flex_none()).children(podFields(m, t, now, row2)).child(heading2(t, "CONDITIONS")).children(conditions(m, t, panelAlone(page.mainW))).child(heading2(t, "CONTAINERS")).children(m.containers.map((c, i) => container(page, c, t, i))).child(heading2(t, "EVENTS")).children(eventLines(d, t, now)));
   return v_flex8().id("k8s-detail").w(panelWidth(page.mainW)).flex_none().min_h(0).border_l(1).border_color(t.border).child(top).child(tabs).when(page.confirm != null, (el) => el.child(confirmBox(page, t))).when(page.confirm == null && m !== null && !logs, (el) => el.child(actions())).when(page.panelMessage != null, (el) => el.child(message(page, t))).when(logs, (el) => el.children(logsTab(page, t))).when(!logs, (el) => el.child(scrollContent("k8s-detail-body", body())));
 }
 
