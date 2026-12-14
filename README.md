@@ -612,6 +612,9 @@ ConfigMaps and Secrets of one namespace, a pod's logs, a restart of a pod or a d
     when the page is hidden. A value that isn't text says "binary value, not shown" and can't be copied. When a
     Secret call fails the panel says why in its own words, never `kubectl`'s output. No command (`herdr-app do`)
     shows or copies a value.
+  - Both panels show **Created** and, under it, **Changed**: the newest write time the cluster records for the
+    object (`metadata.managedFields`), so it moves on any write, a label or an annotation as much as a value. The
+    line is left out when the cluster gives no write time. AGE in the tables stays the creation time.
   - **Editing one value**: each key of a ConfigMap or Secret has **Edit**, which opens an editor where the value
     was (a Secret's value and its version are fetched by one call, for that key). **Review** shows what would
     change: the key, the object, the namespace and the cluster, and the line diff. **Apply** writes it; **Back to
