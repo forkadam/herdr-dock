@@ -302,6 +302,7 @@ function classifyError(failure, c) {
   if (/Unauthorized|getting credentials|exec plugin|You must be logged in/.test(stderr)) {
     return { kind: "unauthorized", text: `${first} \u2014 run kubectl --context ${c.context} get ns in a terminal to sign in, then press \u27F3` };
   }
+  if (/field is immutable/.test(stderr)) return { kind: "immutable", text: `${c.object ?? "It"} is immutable: its values can't be changed` };
   if (/Forbidden|forbidden:/.test(stderr)) return { kind: "forbidden", text: `no permission: ${first}` };
   if (/namespaces? "[^"]+" not found/.test(stderr)) {
     return { kind: "no-namespace", text: `${c.namespace} doesn't exist on this cluster; pick another` };
@@ -727,17 +728,20 @@ function editRefusal(text) {
 }
 
 // src/shared/k8s/apply.js
-var NODE_MKDIR2 = "const fs=require('fs');fs.mkdirSync(process.argv[1],{recursive:true,mode:process.argv[2]==='private'?0o700:0o755});if(process.argv[2]==='private')fs.chmodSync(process.argv[1],0o700)";
+var NODE_MKDIR2 = "const fs=require('fs');fs.mkdirSync(process.argv[1],{recursive:true,mode:process.argv[2]==='private'?0o700:0o755});if(process.argv[2]==='private')fs.chmodSync(process.argv[1],0o700);if(process.argv[3]&&fs.existsSync(process.argv[3]))process.exitCode=3";
 var NODE_CHMOD = "require('fs').chmodSync(process.argv[1],0o600)";
 var NODE_RM = "const fs=require('fs');for(const p of process.argv.slice(1)){try{fs.unlinkSync(p)}catch(e){if(e.code!=='ENOENT'){console.error(e.code||'failed');process.exitCode=1}}}";
-var NODE_SWEEP = "const fs=require('fs'),path=require('path');let n=0;try{for(const f of fs.readdirSync(process.argv[1])){if(/^k8s-apply-[-0-9]+\\.json$/.test(f)){try{fs.unlinkSync(path.join(process.argv[1],f));n++}catch(e){}}}}catch(e){}console.log(n)";
+var SWEEP_AGE_MS = 6e5;
+var NODE_SWEEP = `const fs=require('fs'),path=require('path');let n=0;try{for(const f of fs.readdirSync(process.argv[1])){if(/^k8s-apply-[-0-9]+\\.json$/.test(f)){try{const p=path.join(process.argv[1],f);if(Date.now()-fs.statSync(p).mtimeMs>${SWEEP_AGE_MS}){fs.unlinkSync(p);n++}}catch(e){}}}}catch(e){}console.log(n)`;
+var NODE_TIMEOUT_MS = 1e4;
+var EXISTS = "node exit 3";
 function applyPaths(appHome2) {
   const secretsDir = slashPath(appHome2).replace(/\/+$/, "") + "/herdr-dock/secrets";
   return { secretsDir, file: (ms2, n3) => `${secretsDir}/k8s-apply-${ms2}-${n3}.json` };
 }
 async function node(io, script, args) {
   try {
-    const r = await io.exec("node", ["-e", script, ...args]);
+    const r = await io.exec("node", ["-e", script, ...args], { timeout: NODE_TIMEOUT_MS });
     return r && r.code === 0 ? null : `node exit ${r?.code}`;
   } catch {
     return "couldn't run node";
@@ -753,11 +757,14 @@ async function applyPatch(io, settings, cluster, what, stamp2) {
   }
   const paths = applyPaths(io.appHome);
   const file = paths.file(stamp2.ms, stamp2.n);
-  if (await node(io, NODE_MKDIR2, [paths.secretsDir, "private"])) return fileError("couldn't make the private folder for the change; nothing was written");
+  const made = await node(io, NODE_MKDIR2, [paths.secretsDir, "private", file]);
+  if (made === EXISTS) return fileError("a file with this change's name is already there; nothing was written. Apply again");
+  if (made) return fileError("couldn't make the private folder for the change; nothing was written");
   try {
     await io.writeTextFile(file, body, null);
   } catch {
-    return fileError("couldn't write the change's file; nothing was sent to the cluster");
+    const failed = fileError("couldn't write the change's file; nothing was sent to the cluster");
+    return await node(io, NODE_RM, [file]) ? { ...failed, leftover: file } : failed;
   }
   let out;
   try {
@@ -773,7 +780,7 @@ async function applyPatch(io, settings, cluster, what, stamp2) {
 }
 async function sweepApplyFiles(io) {
   try {
-    const r = await io.exec("node", ["-e", NODE_SWEEP, applyPaths(io.appHome).secretsDir]);
+    const r = await io.exec("node", ["-e", NODE_SWEEP, applyPaths(io.appHome).secretsDir], { timeout: NODE_TIMEOUT_MS });
     const n3 = r && r.code === 0 ? Number.parseInt(String(r.stdout).trim(), 10) : 0;
     return Number.isFinite(n3) ? n3 : 0;
   } catch {
@@ -1421,7 +1428,8 @@ function releaseValueEditor(state) {
   }
   state.release?.();
 }
-var cutLine = (s) => s.length > VALUE_MAX_LINE ? s.slice(0, VALUE_MAX_LINE - 1) + "\u2026" : s;
+var isCut = (s) => s.length > VALUE_MAX_LINE;
+var cutLine = (s) => isCut(s) ? `${s.slice(0, VALUE_MAX_LINE - 1)}\u2026 ${s.length - (VALUE_MAX_LINE - 1)} more chars` : s;
 function diffRows(page, t, ops) {
   const folded = foldDiff(ops, CONTEXT);
   const shown = folded.slice(0, DIFF_ROWS);
@@ -1430,7 +1438,7 @@ function diffRows(page, t, ops) {
     const add = o.op === "add", del = o.op === "del";
     return h_flex8().flex_none().items_start().gap(6).px(8).min_h(18).when(add, (el) => el.bg(`${green(t)}18`)).when(del, (el) => el.bg(`${red(t)}18`)).child(div9().w(10).flex_none().text_color(add ? green(t) : del ? red(t) : t.dim).child(add ? "+" : del ? "\u2212" : " ")).child(div9().flex_1().min_w(0).whitespace_normal().text_color(add || del ? t.foreground : t.muted).when(del, (el) => el.line_through()).child(cutLine(o.text) || " "));
   };
-  return v_flex9().id("k8s-edit-diff").flex_none().py(4).rounded(6).border_1().border_color(t.border).bg(t.background).font_family(page.mono).text_size(11.5).children(shown.map(row2)).when(folded.length > shown.length, (el) => el.child(div9().flex_none().px(8).py(2).text_color(t.dim).child(`\u2026 ${folded.length - shown.length} more rows not drawn`)));
+  return v_flex9().id("k8s-edit-diff").flex_none().py(4).rounded(6).border_1().border_color(t.border).bg(t.background).font_family(page.mono).text_size(11.5).children(shown.map(row2)).when(folded.length > shown.length, (el) => el.child(div9().flex_none().px(8).py(2).text_color(t.dim).child(`\u2026 ${folded.length - shown.length} more rows not drawn`))).when(shown.some((o) => (o.op === "add" || o.op === "del") && isCut(o.text)), (el) => el.child(div9().id("k8s-edit-cut").flex_none().px(8).py(2).whitespace_normal().text_color(WARN).child("Long lines are cut; the change may be in the part not drawn")));
 }
 var errorLine = (t, e) => div9().id("k8s-edit-error").flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(e.error.text);
 function editBox(page, t) {
@@ -1449,7 +1457,7 @@ function editBox(page, t) {
   }
   const d = page.editDiff();
   const stale = e.error?.kind === "conflict";
-  const what = !d.changed ? "No changes" : d.added + d.removed === 0 ? "Only line endings differ" : `+${d.added} \u2212${d.removed} lines`;
+  const what = !d.changed ? "No changes" : d.added + d.removed === 0 ? "Only line endings differ" : `+${d.added} \u2212${d.removed} lines${d.endings ? ` \xB7 line endings change too (${d.endings})` : ""}`;
   return v_flex9().id("k8s-edit-review-box").flex_none().p(10).gap(6).rounded(6).border_1().border_color(t.border).bg(t.hover).child(div9().flex_none().text_size(12.5).font_semibold().whitespace_normal().text_color(WARN).child(`Change ${e.key} in ${e.name}?`)).child(div9().flex_none().text_size(12).whitespace_normal().text_color(t.dim).child(`Namespace ${e.namespace} \xB7 cluster ${e.clusterName}`)).child(div9().flex_none().text_size(12).child(what)).when(d.changed, (el) => el.child(diffRows(page, t, d.ops))).when(e.error !== null, (el) => el.child(errorLine(t, e))).child(h_flex8().flex_none().pt(2).gap(8).items_center().child(page.button(
     t,
     "k8s-edit-apply",
@@ -2386,10 +2394,11 @@ var K8s = class extends View {
   // What Apply would change: the line diff of the value as read against the editor's text.
   editDiff() {
     const e = this.valueEdit;
-    if (!e) return { ops: [], added: 0, removed: 0, changed: false };
+    if (!e) return { ops: [], added: 0, removed: 0, changed: false, endings: null };
     const text = e.state.value();
     const ops = lineDiff(e.base, text);
-    return { ops, ...diffStats(ops), changed: text !== e.base };
+    const crlf = (s) => s.includes("\r\n");
+    return { ops, ...diffStats(ops), changed: text !== e.base, endings: crlf(e.base) === crlf(text) ? null : crlf(e.base) ? "CRLF \u2192 LF" : "LF \u2192 CRLF" };
   }
   reviewEdit(cx) {
     const e = this.valueEdit;
@@ -3017,7 +3026,7 @@ function secretErrorText(e, what) {
 function editErrorText(e, kind) {
   if (e.kind === "conflict") return `${e.text}. Nothing was written.`;
   if (e.kind === "timeout") return `${e.text}: the change may or may not have gone through; Reload shows what is there now`;
-  if (kind !== "secret" || ["missing", "no-kubeconfig", "no-namespace", "not-found", "file"].includes(e.kind)) return e.text;
+  if (kind !== "secret" || ["missing", "no-kubeconfig", "no-namespace", "not-found", "immutable", "file"].includes(e.kind)) return e.text;
   if (e.kind === "forbidden") return "no permission to change this secret";
   if (e.kind === "unauthorized") return "signed out: run kubectl in a terminal to sign in, then Apply again";
   return "kubectl couldn't change this secret";
