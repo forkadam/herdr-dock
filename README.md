@@ -601,6 +601,9 @@ ConfigMaps and Secrets of one namespace, a pod's logs, a restart of a pod or a d
     The lists ask `kubectl` for names and key names only (a go-template), so no value reaches the page; `kubectl`
     itself still receives the objects from the cluster. On a narrow page they drop AGE, TYPE and KEYS in that
     order; beside a panel on a narrow page they keep NAME.
+  - **A very narrow page**: when the page's main area is under 520 px (a wide right panel open), a pod's,
+    deployment's, ConfigMap's or Secret's panel takes the whole area and the list isn't drawn; **×** brings the
+    list back, and `next` / `prev` still walk the rows.
   - **ConfigMap detail**: a click opens its panel: each key with its value as text. A long value shows
     its first 20 lines (within 2000 characters) until **Show all** (at most 2000 lines, a line cut at 2000
     characters); **Copy** always copies the whole value. A `binaryData` key shows its size.
