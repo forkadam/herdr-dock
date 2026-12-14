@@ -7,10 +7,14 @@ import { slashPath } from "../path.js";
 import { patchCall, runKubectl } from "./kubectl.js";
 import { patchBody } from "./config.js";
 
-const NODE_MKDIR = "const fs=require('fs');fs.mkdirSync(process.argv[1],{recursive:true,mode:process.argv[2]==='private'?0o700:0o755});if(process.argv[2]==='private')fs.chmodSync(process.argv[1],0o700)";
+const NODE_MKDIR = "const fs=require('fs');fs.mkdirSync(process.argv[1],{recursive:true,mode:process.argv[2]==='private'?0o700:0o755});if(process.argv[2]==='private')fs.chmodSync(process.argv[1],0o700);if(process.argv[3]&&fs.existsSync(process.argv[3]))process.exitCode=3";
 const NODE_CHMOD = "require('fs').chmodSync(process.argv[1],0o600)";
 const NODE_RM = "const fs=require('fs');for(const p of process.argv.slice(1)){try{fs.unlinkSync(p)}catch(e){if(e.code!=='ENOENT'){console.error(e.code||'failed');process.exitCode=1}}}";
-const NODE_SWEEP = "const fs=require('fs'),path=require('path');let n=0;try{for(const f of fs.readdirSync(process.argv[1])){if(/^k8s-apply-[-0-9]+\\.json$/.test(f)){try{fs.unlinkSync(path.join(process.argv[1],f));n++}catch(e){}}}}catch(e){}console.log(n)";
+// Only files older than SWEEP_AGE_MS: a younger one may belong to a write another window is running.
+const SWEEP_AGE_MS = 600000;
+const NODE_SWEEP = `const fs=require('fs'),path=require('path');let n=0;try{for(const f of fs.readdirSync(process.argv[1])){if(/^k8s-apply-[-0-9]+\\.json$/.test(f)){try{const p=path.join(process.argv[1],f);if(Date.now()-fs.statSync(p).mtimeMs>${SWEEP_AGE_MS}){fs.unlinkSync(p);n++}}catch(e){}}}}catch(e){}console.log(n)`;
+const NODE_TIMEOUT_MS = 10000; // a helper that hangs is a helper that failed
+const EXISTS = "node exit 3"; // NODE_MKDIR: a file is already there under the change's name
 
 export function applyPaths(appHome) {
   const secretsDir = slashPath(appHome).replace(/\/+$/, "") + "/herdr-dock/secrets";
@@ -20,7 +24,7 @@ export function applyPaths(appHome) {
 // node -e <script> <args…> -> null, or why it failed (never the file's text).
 async function node(io, script, args) {
   try {
-    const r = await io.exec("node", ["-e", script, ...args]);
+    const r = await io.exec("node", ["-e", script, ...args], { timeout: NODE_TIMEOUT_MS });
     return r && r.code === 0 ? null : `node exit ${r?.code}`;
   } catch {
     return "couldn't run node";
@@ -37,8 +41,14 @@ export async function applyPatch(io, settings, cluster, what, stamp) {
   try { body = patchBody(what.kind, what.resourceVersion, what.key, what.text); } catch (e) { return fileError(`this change can't be written (${e?.message ?? e})`); }
   const paths = applyPaths(io.appHome);
   const file = paths.file(stamp.ms, stamp.n);
-  if (await node(io, NODE_MKDIR, [paths.secretsDir, "private"])) return fileError("couldn't make the private folder for the change; nothing was written");
-  try { await io.writeTextFile(file, body, null); } catch { return fileError("couldn't write the change's file; nothing was sent to the cluster"); }
+  const made = await node(io, NODE_MKDIR, [paths.secretsDir, "private", file]);
+  if (made === EXISTS) return fileError("a file with this change's name is already there; nothing was written. Apply again"); // not ours: left alone
+  if (made) return fileError("couldn't make the private folder for the change; nothing was written");
+  try { await io.writeTextFile(file, body, null); } catch {
+    // The name was free a moment ago, so what is there now is this write's own part-written file.
+    const failed = fileError("couldn't write the change's file; nothing was sent to the cluster");
+    return (await node(io, NODE_RM, [file])) ? { ...failed, leftover: file } : failed;
+  }
   let out;
   try {
     if (io.platform !== "windows" && (await node(io, NODE_CHMOD, [file]))) out = fileError("couldn't make the change's file private; nothing was sent to the cluster");
@@ -52,10 +62,10 @@ export async function applyPatch(io, settings, cluster, what, stamp) {
   return out;
 }
 
-// Files a crash left behind (between write and delete) -> how many were deleted. Never throws.
+// Files a crash left behind (between write and delete), once they are 10 minutes old -> how many were deleted. Never throws.
 export async function sweepApplyFiles(io) {
   try {
-    const r = await io.exec("node", ["-e", NODE_SWEEP, applyPaths(io.appHome).secretsDir]);
+    const r = await io.exec("node", ["-e", NODE_SWEEP, applyPaths(io.appHome).secretsDir], { timeout: NODE_TIMEOUT_MS });
     const n = r && r.code === 0 ? Number.parseInt(String(r.stdout).trim(), 10) : 0;
     return Number.isFinite(n) ? n : 0;
   } catch {

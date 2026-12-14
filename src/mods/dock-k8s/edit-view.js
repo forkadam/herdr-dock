@@ -24,7 +24,8 @@ export function releaseValueEditor(state) {
   state.release?.();
 }
 
-const cutLine = (s) => (s.length > VALUE_MAX_LINE ? s.slice(0, VALUE_MAX_LINE - 1) + "…" : s);
+const isCut = (s) => s.length > VALUE_MAX_LINE;
+const cutLine = (s) => (isCut(s) ? `${s.slice(0, VALUE_MAX_LINE - 1)}… ${s.length - (VALUE_MAX_LINE - 1)} more chars` : s);
 
 // The folded line diff: added lines with "+", removed ones with "−" and struck through.
 function diffRows(page, t, ops) {
@@ -40,7 +41,8 @@ function diffRows(page, t, ops) {
   };
   return v_flex().id("k8s-edit-diff").flex_none().py(4).rounded(6).border_1().border_color(t.border).bg(t.background).font_family(page.mono).text_size(11.5)
     .children(shown.map(row))
-    .when(folded.length > shown.length, (el) => el.child(div().flex_none().px(8).py(2).text_color(t.dim).child(`… ${folded.length - shown.length} more rows not drawn`)));
+    .when(folded.length > shown.length, (el) => el.child(div().flex_none().px(8).py(2).text_color(t.dim).child(`… ${folded.length - shown.length} more rows not drawn`)))
+    .when(shown.some((o) => (o.op === "add" || o.op === "del") && isCut(o.text)), (el) => el.child(div().id("k8s-edit-cut").flex_none().px(8).py(2).whitespace_normal().text_color(WARN).child("Long lines are cut; the change may be in the part not drawn")));
 }
 
 const errorLine = (t, e) => div().id("k8s-edit-error").flex_none().text_size(12).whitespace_normal().text_color(bad(t)).child(e.error.text);
@@ -64,7 +66,7 @@ export function editBox(page, t) {
   }
   const d = page.editDiff();
   const stale = e.error?.kind === "conflict";
-  const what = !d.changed ? "No changes" : d.added + d.removed === 0 ? "Only line endings differ" : `+${d.added} −${d.removed} lines`;
+  const what = !d.changed ? "No changes" : d.added + d.removed === 0 ? "Only line endings differ" : `+${d.added} −${d.removed} lines${d.endings ? ` · line endings change too (${d.endings})` : ""}`;
   return v_flex().id("k8s-edit-review-box").flex_none().p(10).gap(6).rounded(6).border_1().border_color(t.border).bg(t.hover)
     .child(div().flex_none().text_size(12.5).font_semibold().whitespace_normal().text_color(WARN).child(`Change ${e.key} in ${e.name}?`))
     .child(div().flex_none().text_size(12).whitespace_normal().text_color(t.dim).child(`Namespace ${e.namespace} · cluster ${e.clusterName}`))

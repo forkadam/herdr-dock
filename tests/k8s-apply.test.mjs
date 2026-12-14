@@ -24,6 +24,7 @@ function fakeIo(on = () => undefined, platform = "macos") {
       const what = cmd === "node" ? (args[1].includes("mkdirSync") ? "mkdir" : args[1].includes("readdirSync") ? "sweep" : args[1].includes("unlinkSync") ? "rm" : "chmod") : "kubectl";
       calls.push({ op: what, cmd, args, opts });
       if (what === "rm") for (const p of args.slice(2)) files.delete(p);
+      if (what === "mkdir" && args[4] && files.has(args[4]) && on(what, args) === undefined) return { code: 3, stdout: "", stderr: "" }; // the real script: the file is already there
       const r = on(what, args);
       if (r instanceof Error) throw r;
       if (what === "rm" && r) for (const p of args.slice(2)) files.set(p, "left");
@@ -44,7 +45,7 @@ test("the patch file is written once, private, and deleted after kubectl", async
   assert.deepEqual(await applyPatch(io, SETTINGS, CLUSTER, WHAT, STAMP), { ok: true });
   assert.deepEqual(ops(io), ["mkdir", "write", "chmod", "kubectl", "rm"]);
   const mk = io.calls[0];
-  assert.deepEqual(mk.args.slice(2), ["/home/app/herdr-dock/secrets", "private"]);
+  assert.deepEqual(mk.args.slice(2), ["/home/app/herdr-dock/secrets", "private", FILE]);
   const w = io.calls[1];
   assert.equal(w.path, FILE);
   assert.equal(w.expected, null);
@@ -110,13 +111,62 @@ test("a folder that can't be made private writes nothing", async () => {
   assert.deepEqual(ops(io), ["mkdir"]);
 });
 
-test("a write that fails calls nothing after it, and leaves a file that isn't ours alone", async () => {
+test("a file already there under the change's name is left alone, and nothing is written", async () => {
   const io = fakeIo();
   io.files.set(FILE, "older");
   const r = await applyPatch(io, SETTINGS, CLUSTER, WHAT, STAMP);
   assert.equal(r.error.kind, "file");
-  assert.deepEqual(ops(io), ["mkdir", "write"]); // not ours: never deleted
+  assert.match(r.error.text, /already there/);
+  assert.deepEqual(ops(io), ["mkdir"]); // not ours: never written over, never deleted
   assert.equal(io.files.get(FILE), "older");
+  assert.equal(r.leftover, undefined);
+});
+
+test("a write that fails part-way deletes what it left", async () => {
+  const io = fakeIo();
+  io.writeTextFile = async (path) => { io.calls.push({ op: "write", path }); io.files.set(path, '{"metadata"'); throw new Error("disk full"); };
+  const r = await applyPatch(io, SETTINGS, CLUSTER, WHAT, STAMP);
+  assert.equal(r.error.kind, "file");
+  assert.deepEqual(ops(io), ["mkdir", "write", "rm"]);
+  assert.deepEqual(io.calls[2].args.slice(2), [FILE]);
+  assert.equal(io.files.size, 0);
+  assert.equal(r.leftover, undefined);
+});
+
+test("a part-written file that can't be deleted is reported with the path", async () => {
+  const io = fakeIo((what) => (what === "rm" ? { code: 1, stdout: "", stderr: "EBUSY" } : undefined));
+  io.writeTextFile = async (path) => { io.calls.push({ op: "write", path }); io.files.set(path, "{"); throw new Error("disk full"); };
+  const r = await applyPatch(io, SETTINGS, CLUSTER, WHAT, STAMP);
+  assert.equal(r.error.kind, "file");
+  assert.equal(r.leftover, FILE);
+  assert.ok(!ops(io).includes("kubectl"));
+});
+
+test("every node helper call has a 10 s limit", async () => {
+  const io = fakeIo();
+  await applyPatch(io, SETTINGS, CLUSTER, WHAT, STAMP);
+  await sweepApplyFiles(io);
+  const nodes = io.calls.filter((c) => c.cmd === "node");
+  assert.deepEqual(nodes.map((c) => c.op), ["mkdir", "chmod", "rm", "sweep"]);
+  for (const c of nodes) assert.deepEqual(c.opts, { timeout: 10000 }, c.op);
+});
+
+test("the mkdir script says when the file is already there (run for real)", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "k8s-apply-mk-"));
+  try {
+    let script = null;
+    await applyPatch({ appHome: home, platform: "macos", writeTextFile: async () => {}, exec: async (_c, args) => { script ??= args[1]; return { code: 0, stdout: "", stderr: "" }; } }, SETTINGS, CLUSTER, WHAT, STAMP);
+    const dir = path.join(home, "herdr-dock", "secrets");
+    const file = path.join(dir, "k8s-apply-1-1.json");
+    assert.equal(spawnSync(process.execPath, ["-e", script, dir, "private", file]).status, 0);
+    fs.writeFileSync(file, "x");
+    assert.equal(spawnSync(process.execPath, ["-e", script, dir, "private", file]).status, 3);
+    assert.equal(fs.readFileSync(file, "utf8"), "x");
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 
 test("a failed delete is reported with the path", async () => {
@@ -156,11 +206,14 @@ test("the sweep script deletes only k8s-apply files (run for real in a temp fold
   const { execFileSync } = await import("node:child_process");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "k8s-apply-"));
   try {
-    for (const f of ["k8s-apply-1-1.json", "k8s-apply-2-9.json", "jira-work.token", "k8s-apply-x.txt"]) fs.writeFileSync(path.join(dir, f), "x");
+    for (const f of ["k8s-apply-1-1.json", "k8s-apply-2-9.json", "k8s-apply-3-1.json", "k8s-apply-4-1.json", "jira-work.token", "k8s-apply-x.txt"]) fs.writeFileSync(path.join(dir, f), "x");
+    const minsAgo = (m) => new Date(Date.now() - m * 60000);
+    for (const f of ["k8s-apply-1-1.json", "k8s-apply-2-9.json", "jira-work.token", "k8s-apply-x.txt"]) fs.utimesSync(path.join(dir, f), minsAgo(60), minsAgo(60));
+    fs.utimesSync(path.join(dir, "k8s-apply-3-1.json"), minsAgo(9), minsAgo(9)); // another window's write may still be using it
     let script = null;
     await sweepApplyFiles({ appHome: "/h", exec: async (_c, args) => { script = args[1]; return { code: 0, stdout: "0", stderr: "" }; } });
     assert.equal(execFileSync(process.execPath, ["-e", script, dir]).toString().trim(), "2");
-    assert.deepEqual(fs.readdirSync(dir).sort(), ["jira-work.token", "k8s-apply-x.txt"]);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["jira-work.token", "k8s-apply-3-1.json", "k8s-apply-4-1.json", "k8s-apply-x.txt"]); // younger than 10 minutes: kept
     assert.equal(execFileSync(process.execPath, ["-e", script, path.join(dir, "missing")]).toString().trim(), "0");
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

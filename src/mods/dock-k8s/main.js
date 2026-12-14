@@ -956,10 +956,11 @@ export default class K8s extends View {
   // What Apply would change: the line diff of the value as read against the editor's text.
   editDiff() {
     const e = this.valueEdit;
-    if (!e) return { ops: [], added: 0, removed: 0, changed: false };
+    if (!e) return { ops: [], added: 0, removed: 0, changed: false, endings: null };
     const text = e.state.value();
     const ops = lineDiff(e.base, text);
-    return { ops, ...diffStats(ops), changed: text !== e.base };
+    const crlf = (s) => s.includes("\r\n"); // the diff counts "\r\n" as "\n", so a change of endings is told apart here
+    return { ops, ...diffStats(ops), changed: text !== e.base, endings: crlf(e.base) === crlf(text) ? null : crlf(e.base) ? "CRLF → LF" : "LF → CRLF" };
   }
 
   reviewEdit(cx) {
@@ -1604,7 +1605,7 @@ function secretErrorText(e, what) {
 function editErrorText(e, kind) {
   if (e.kind === "conflict") return `${e.text}. Nothing was written.`;
   if (e.kind === "timeout") return `${e.text}: the change may or may not have gone through; Reload shows what is there now`;
-  if (kind !== "secret" || ["missing", "no-kubeconfig", "no-namespace", "not-found", "file"].includes(e.kind)) return e.text;
+  if (kind !== "secret" || ["missing", "no-kubeconfig", "no-namespace", "not-found", "immutable", "file"].includes(e.kind)) return e.text;
   if (e.kind === "forbidden") return "no permission to change this secret";
   if (e.kind === "unauthorized") return "signed out: run kubectl in a terminal to sign in, then Apply again";
   return "kubectl couldn't change this secret";

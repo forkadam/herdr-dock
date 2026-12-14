@@ -108,6 +108,8 @@ export function classifyError(failure, c) {
   if (/Unauthorized|getting credentials|exec plugin|You must be logged in/.test(stderr)) {
     return { kind: "unauthorized", text: `${first} — run kubectl --context ${c.context} get ns in a terminal to sign in, then press ⟳` };
   }
+  // An immutable ConfigMap or Secret: the API server's validation words it "Forbidden: field is immutable…".
+  if (/field is immutable/.test(stderr)) return { kind: "immutable", text: `${c.object ?? "It"} is immutable: its values can't be changed` };
   if (/Forbidden|forbidden:/.test(stderr)) return { kind: "forbidden", text: `no permission: ${first}` };
   if (/namespaces? "[^"]+" not found/.test(stderr)) {
     return { kind: "no-namespace", text: `${c.namespace} doesn't exist on this cluster; pick another` };

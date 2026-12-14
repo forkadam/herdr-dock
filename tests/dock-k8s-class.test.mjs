@@ -2842,7 +2842,7 @@ test("Review with no change can't be applied", async () => {
   await p.startValueEdit("a.conf", cx);
   p.reviewEdit(cx);
   assert.equal(p.valueEdit.step, "review");
-  assert.deepEqual(p.editDiff(), { ops: p.editDiff().ops, added: 0, removed: 0, changed: false });
+  assert.deepEqual(p.editDiff(), { ops: p.editDiff().ops, added: 0, removed: 0, changed: false, endings: null });
   await p.applyEdit(cx);
   assert.deepEqual(applyWrites(), []);
   assert.deepEqual(patches(log), []);
@@ -3451,4 +3451,48 @@ test("a secret with no write time has no Changed line", async () => {
   fresh(p);
   assert.ok(texts().includes("Created"));
   assert.ok(!texts().includes("Changed"));
+});
+
+// ---- Phase 4 deferred minors ----
+test("an immutable secret says so, in the page's own words", async () => {
+  const { p } = await editPage("secret", (_v, _ns, args) => (isPatch(args) ? { code: 1, stdout: "", stderr: `The Secret "db" is invalid: data: Forbidden: field is immutable when \`immutable\` is set ${MARK}` } : null));
+  await p.startValueEdit("password", cx);
+  typeIn(p, "new-typed");
+  p.reviewEdit(cx);
+  await p.applyEdit(cx);
+  assert.deepEqual(p.valueEdit.error, { kind: "immutable", text: "db is immutable: its values can't be changed" });
+});
+
+test("the review says when line endings change along with lines", async () => {
+  const { p } = await editPage("secret", (verb, _ns, args) => (verb === "secret" && isEdit(args) ? ok("55\nVa\r\nb\r\n.") : null));
+  await p.startValueEdit("password", cx);
+  typeIn(p, "a\nb\nc\n");
+  p.reviewEdit(cx);
+  assert.equal(p.editDiff().endings, "CRLF → LF");
+  assert.ok(fresh(p).includes("+1 −0 lines · line endings change too (CRLF → LF)"), texts().join(" | "));
+  typeIn(p, "a\r\nb\r\nc\r\n");
+  assert.equal(p.editDiff().endings, null);
+  assert.ok(texts().length && fresh(p).includes("+1 −0 lines") && !texts().join(" | ").includes("line endings"));
+});
+
+test("LF to CRLF is named the other way round", async () => {
+  const { p } = await editPage("configmap");
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, "listen 9090\r\nworkers 2\r\n");
+  p.reviewEdit(cx);
+  assert.ok(fresh(p).includes("+1 −1 lines · line endings change too (LF → CRLF)"), texts().join(" | "));
+});
+
+test("a changed line cut in the diff says how much isn't drawn", async () => {
+  const long = "k=" + "x".repeat(2500);
+  const { p } = await editPage("configmap", (verb, _ns, args) => (verb === "configmap" ? ok(CM_RV(args[args.indexOf("configmap") + 1], "41", long + "A\nshort\n")) : null));
+  await p.reloadDetail(cx);
+  await p.startValueEdit("a.conf", cx);
+  typeIn(p, long + "B\nshort\n");
+  p.reviewEdit(cx);
+  const shown = fresh(p);
+  assert.ok(shown.includes("… 504 more chars"), shown.slice(-400));
+  assert.ok(shown.includes("Long lines are cut; the change may be in the part not drawn"));
+  typeIn(p, long + "A\nshorter\n"); // the long line is unchanged: nothing to warn about
+  assert.ok(!fresh(p).includes("Long lines are cut"));
 });

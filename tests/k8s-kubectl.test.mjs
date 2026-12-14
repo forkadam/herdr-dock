@@ -238,3 +238,10 @@ test("a Conflict is classified before NotFound", () => {
 test("the secret keys template ends with the object's write times", () => {
   assert.ok(SECRET_KEYS_TEMPLATE.endsWith(String.raw`{{range $k, $v := .data}}{{$k}},{{end}}{{"\t"}}{{range .metadata.managedFields}}{{.time}},{{end}}`), SECRET_KEYS_TEMPLATE);
 });
+
+test("an immutable object is its own error, not a missing permission", () => {
+  const c = { kubectl: "kubectl", context: "ctx", namespace: "ns1", kubeconfig: "", timeoutS: 10, object: "db" };
+  const stderr = 'The Secret "db" is invalid: data: Forbidden: field is immutable when `immutable` is set';
+  assert.deepEqual(classifyError({ code: 1, stdout: "", stderr }, c), { kind: "immutable", text: "db is immutable: its values can't be changed" });
+  assert.equal(classifyError({ code: 1, stdout: "", stderr: 'Error from server (Forbidden): secrets "db" is forbidden' }, c).kind, "forbidden");
+});
