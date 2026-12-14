@@ -17,9 +17,21 @@ export function parseConfigList(stdout) {
   return out.sort((a, b) => byName(a.name, b.name));
 }
 
+// The newest of the write times the API server keeps per manager (metadata.managedFields[].time), or "". It moves on
+// any write to the object: a label or an annotation as much as a value.
+function newestTime(times) {
+  let best = "";
+  let at = -Infinity;
+  for (const raw of times) {
+    const ms = typeof raw === "string" ? Date.parse(raw) : NaN;
+    if (Number.isFinite(ms) && ms > at) { at = ms; best = raw; }
+  }
+  return best;
+}
+
 const base64Bytes = (s) => { const t = String(s ?? "").replace(/\s/g, ""); return Math.max(0, Math.floor((t.length * 3) / 4) - (t.endsWith("==") ? 2 : t.endsWith("=") ? 1 : 0)); };
 
-// `get configmap <name> -o json` -> { name, namespace, created, data: [{ key, value }], binary: [{ key, bytes }] }
+// `get configmap <name> -o json` -> { name, namespace, created, changed, data: [{ key, value }], binary: [{ key, bytes }] }
 export function configMapDetail(jsonText) {
   let o;
   try { o = JSON.parse(jsonText); } catch { throw new Error("configmap: not JSON"); }
@@ -27,17 +39,19 @@ export function configMapDetail(jsonText) {
   const m = o.metadata || {};
   return {
     name: m.name ?? "", namespace: m.namespace ?? "", created: m.creationTimestamp ?? "",
+    changed: newestTime(Array.isArray(m.managedFields) ? m.managedFields.map((f) => f?.time) : []),
     resourceVersion: String(m.resourceVersion ?? ""), // what an edit of one of its values is checked against
     data: Object.keys(o.data || {}).sort(byName).map((key) => ({ key, value: String(o.data[key] ?? "") })),
     binary: Object.keys(o.binaryData || {}).sort(byName).map((key) => ({ key, bytes: base64Bytes(o.binaryData[key]) })),
   };
 }
 
-// `get secret <name> -o go-template=SECRET_KEYS_TEMPLATE` -> { name, type, created, keys }
+// `get secret <name> -o go-template=SECRET_KEYS_TEMPLATE` -> { name, type, created, keys, changed }
+// (the fifth field, the write times, may be missing: changed is then "")
 export function secretDetail(stdout) {
   const f = String(stdout || "").replace(/\r/g, "").split("\n")[0].split("\t");
   if (f.length < 4 || !f[0]) throw new Error("secret: unexpected output");
-  return { name: f[0], type: field(f[1]), created: field(f[2]), keys: keysOf(f[3]).sort(byName) };
+  return { name: f[0], type: field(f[1]), created: field(f[2]), keys: keysOf(f[3]).sort(byName), changed: newestTime(keysOf(f[4])) };
 }
 
 // The one-key call's reply: "V" then the value when the key is there, nothing when it isn't.

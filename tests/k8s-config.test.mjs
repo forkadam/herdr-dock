@@ -21,7 +21,7 @@ test("configMapDetail reads data and binaryData", () => {
 });
 
 test("secretDetail reads keys and never values", () => {
-  assert.deepEqual(secretDetail("db\tOpaque\t2026-01-01T00:00:00Z\tpassword,user,"), { name: "db", type: "Opaque", created: "2026-01-01T00:00:00Z", keys: ["password", "user"] });
+  assert.deepEqual(secretDetail("db\tOpaque\t2026-01-01T00:00:00Z\tpassword,user,"), { name: "db", type: "Opaque", created: "2026-01-01T00:00:00Z", keys: ["password", "user"], changed: "" });
   assert.deepEqual(secretDetail("db\t<no value>\tt\t").keys, []);
   assert.throws(() => secretDetail("db"), /secret: unexpected output/);
 });
@@ -99,4 +99,21 @@ test("editRefusal names a binary and an oversize value", () => {
   assert.equal(editRefusal("a".repeat(EDIT_MAX_BYTES)), null);
   assert.match(editRefusal("a".repeat(EDIT_MAX_BYTES + 1)), /256 KB/);
   assert.match(editRefusal("é".repeat(EDIT_MAX_BYTES / 2 + 1)), /256 KB/); // bytes, not characters
+});
+
+// ---- the "Changed" line: the newest write time in metadata.managedFields ----
+test("configMapDetail takes the newest write time as changed", () => {
+  const cm = (managedFields) => configMapDetail(JSON.stringify({ metadata: { name: "a", creationTimestamp: "2026-03-03T09:06:33Z", managedFields }, data: {} }));
+  assert.equal(cm([{ manager: "helm", time: "2026-03-03T09:06:33Z" }, { manager: "kubectl-patch", time: "2026-12-11T08:29:29Z" }, { manager: "x", time: "2026-10-01T00:00:00Z" }]).changed, "2026-12-11T08:29:29Z");
+  assert.equal(cm([{ manager: "x" }, { manager: "y", time: "nope" }, null]).changed, "");
+  assert.equal(cm(undefined).changed, "");
+  assert.equal(cm("not a list").changed, "");
+});
+
+test("secretDetail takes the newest write time from the fifth field", () => {
+  assert.equal(secretDetail("db\tOpaque\t2026-01-01T00:00:00Z\tuser,\t2026-01-01T00:00:00Z,2026-12-11T08:29:29Z,2026-02-01T00:00:00Z,").changed, "2026-12-11T08:29:29Z");
+  assert.equal(secretDetail("db\tOpaque\t2026-01-01T00:00:00Z\tuser,\t<no value>,").changed, "");
+  assert.equal(secretDetail("db\tOpaque\t2026-01-01T00:00:00Z\tuser,\t").changed, "");
+  assert.equal(secretDetail("db\tOpaque\t2026-01-01T00:00:00Z\tuser,").changed, ""); // a reply without the field
+  assert.deepEqual(secretDetail("db\tOpaque\t2026-01-01T00:00:00Z\tb,a,\t2026-12-11T08:29:29Z,").keys, ["a", "b"]);
 });

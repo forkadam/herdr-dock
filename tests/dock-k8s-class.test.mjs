@@ -2338,7 +2338,7 @@ test("a config map row opens its panel", async () => {
   click("k8s-cm-web");
   await cx.last;
   assert.deepEqual([p.selected, p.selectedKind], ["web", "configmap"]);
-  assert.deepEqual(log, [`${FLAGS} get configmap web -n team -o json`]);
+  assert.deepEqual(log, [`${FLAGS} get configmap web -n team -o json --show-managed-fields`]);
   assert.equal(p.detail.loading, false);
   clearBgs();
   const shown = fresh(p);
@@ -3403,4 +3403,52 @@ test("another cluster drops an edit", async () => {
   assert.equal(p.clusterId, "c2");
   assert.equal(p.valueEdit, null);
   assert.equal(state.released, true);
+});
+
+// ---- the "Changed" line in the ConfigMap and Secret panels ----
+const CM_CHANGED = (name, managedFields) => JSON.stringify({ metadata: { name, namespace: "team", resourceVersion: "42", creationTimestamp: "2026-05-01T00:00:00Z", managedFields }, data: { "a.conf": "x" } });
+const WROTE = [{ manager: "helm", time: "2026-05-01T00:00:00Z" }, { manager: "kubectl-patch", time: "2026-06-01T11:58:00Z" }];
+
+test("a config map's panel says when it last changed, under Created", async () => {
+  const { p } = await cfgPage("configmaps", (verb, _ns, args) => (verb === "configmap" ? ok(CM_CHANGED(args[args.indexOf("configmap") + 1], WROTE)) : null));
+  p.render(cx);
+  click("k8s-cm-web");
+  await cx.last;
+  fresh(p);
+  const t = texts();
+  assert.ok(t.includes("2026-06-01 11:58:00 UTC · 2m ago"), t.join(" | "));
+  assert.ok(t.indexOf("Created") < t.indexOf("Changed") && t.indexOf("Changed") < t.indexOf("Keys"), t.join(" | "));
+});
+
+test("a config map with no write time has no Changed line", async () => {
+  const { p } = await cfgPage("configmaps");
+  p.render(cx);
+  click("k8s-cm-web");
+  await cx.last;
+  fresh(p);
+  assert.ok(texts().includes("Created"));
+  assert.ok(!texts().includes("Changed"));
+});
+
+test("a secret's panel says when it last changed, and still asks for no value", async () => {
+  const { p, log } = await cfgPage("secrets", (verb, _ns, args) => (verb === "secret" && !isValue(args) && !isEdit(args)
+    ? ok([args[args.indexOf("secret") + 1], "Opaque", "2026-05-01T00:00:00Z", "password,user,", "2026-05-01T00:00:00Z,2026-06-01T11:58:00Z,"].join("\t")) : null));
+  p.render(cx);
+  click("k8s-secret-db");
+  await cx.last;
+  fresh(p);
+  const t = texts();
+  assert.ok(t.includes("2026-06-01 11:58:00 UTC · 2m ago"), t.join(" | "));
+  assert.ok(t.indexOf("Created") < t.indexOf("Changed") && t.indexOf("Changed") < t.indexOf("Keys"), t.join(" | "));
+  assert.ok(log.every((l) => !l.includes("base64decode")), log.join("\n"));
+});
+
+test("a secret with no write time has no Changed line", async () => {
+  const { p } = await cfgPage("secrets");
+  p.render(cx);
+  click("k8s-secret-db");
+  await cx.last;
+  fresh(p);
+  assert.ok(texts().includes("Created"));
+  assert.ok(!texts().includes("Changed"));
 });

@@ -49,11 +49,12 @@ export const podsBySelectorCall = (ns, selector) => ["get", "pods", "-n", ns, "-
 export const CONFIG_LIST_TEMPLATE =
   String.raw`{{range .items}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}{{range $k, $v := .binaryData}}{{$k}},{{end}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\n"}}{{end}}`;
 export const SECRET_KEYS_TEMPLATE =
-  String.raw`{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}`;
+  String.raw`{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}{{"\t"}}{{range .metadata.managedFields}}{{.time}},{{end}}`;
 export const KEY_OK = /^[-._a-zA-Z0-9]+$/; // what the API server allows in a key; anything else stays out of a template
 export const configMapsCall = (ns) => ["get", "configmaps", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
 export const secretsCall = (ns) => ["get", "secrets", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
-export const configMapCall = (ns, name) => ["get", "configmap", name, "-n", ns, "-o", "json"];
+// --show-managed-fields: kubectl leaves metadata.managedFields (the write times) out of -o json without it.
+export const configMapCall = (ns, name) => ["get", "configmap", name, "-n", ns, "-o", "json", "--show-managed-fields"];
 export const secretKeysCall = (ns, name) => ["get", "secret", name, "-n", ns, "-o", "go-template=" + SECRET_KEYS_TEMPLATE];
 // One key's value, decoded: "V" then the value, or nothing when the key isn't there (config.js secretValueOf).
 export function secretValueCall(ns, name, key) {

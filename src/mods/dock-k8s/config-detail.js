@@ -95,6 +95,7 @@ export function configPanel(page, t) {
       .child(div().pt(10).flex_none())
       .children(secret ? [field(t, "Type", m.type)] : [])
       .child(field(t, "Created", startedText(m.created, now)))
+      .children(m.changed ? [field(t, "Changed", startedText(m.changed, now))] : []) // the newest write; no line when the cluster gives none
       .child(field(t, "Keys", plural(count, "key")))
       .child(heading(t, secret ? "KEYS · VALUES HIDDEN UNTIL SHOWN" : "DATA"))
       .when(count === 0 && !editOf(page), (x) => x.child(line(t, "No keys")))

@@ -191,7 +191,7 @@ test("runKubectl hands what the call is about to the error", async () => {
 test("phase 3 calls", () => {
   assert.deepEqual(configMapsCall("ns1"), ["get", "configmaps", "-n", "ns1", "-o", "go-template=" + CONFIG_LIST_TEMPLATE]);
   assert.deepEqual(secretsCall("ns1"), ["get", "secrets", "-n", "ns1", "-o", "go-template=" + CONFIG_LIST_TEMPLATE]);
-  assert.deepEqual(configMapCall("ns1", "web"), ["get", "configmap", "web", "-n", "ns1", "-o", "json"]);
+  assert.deepEqual(configMapCall("ns1", "web"), ["get", "configmap", "web", "-n", "ns1", "-o", "json", "--show-managed-fields"]); // without the flag kubectl leaves the write times out of its JSON
   assert.deepEqual(secretKeysCall("ns1", "db"), ["get", "secret", "db", "-n", "ns1", "-o", "go-template=" + SECRET_KEYS_TEMPLATE]);
   assert.deepEqual(secretValueCall("ns1", "db", "pass.word"),
     ["get", "secret", "db", "-n", "ns1", "-o", 'go-template={{range $k, $v := .data}}{{if eq $k "pass.word"}}V{{$v | base64decode}}{{end}}{{end}}']);
@@ -233,4 +233,8 @@ test("a Conflict is classified before NotFound", () => {
   const stderr = 'Error from server (Conflict): Operation cannot be fulfilled on configmaps "web": the object has been modified; please apply your changes to the latest version and try again';
   assert.deepEqual(classifyError({ code: 1, stdout: "", stderr }, c), { kind: "conflict", text: "web changed on the cluster since it was read" });
   assert.equal(classifyError({ code: 1, stdout: "", stderr: "the object has been modified (NotFound)" }, c).kind, "conflict");
+});
+
+test("the secret keys template ends with the object's write times", () => {
+  assert.ok(SECRET_KEYS_TEMPLATE.endsWith(String.raw`{{range $k, $v := .data}}{{$k}},{{end}}{{"\t"}}{{range .metadata.managedFields}}{{.time}},{{end}}`), SECRET_KEYS_TEMPLATE);
 });
