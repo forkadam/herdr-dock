@@ -209,7 +209,15 @@ var contextsArgs = (kubeconfig) => ["config", "get-contexts", "-o", "name", ...k
 var podsCall = (ns) => ["get", "pods", "-n", ns, "-o", "jsonpath=" + PODS_TEMPLATE];
 var deploymentsCall = (ns) => ["get", "deployments", "-n", ns, "-o", "jsonpath=" + DEPLOYMENTS_TEMPLATE];
 var namespacesCall = () => ["get", "namespaces", "-o", "jsonpath=" + NAMESPACES_TEMPLATE];
-var eventsCall = (ns, name, kind = "Pod") => [
+var NAME_OK = /^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$/;
+var named = (...names) => {
+  for (const n3 of names) if (!NAME_OK.test(String(n3 ?? ""))) throw new Error("name");
+};
+var checked = (names, argv) => {
+  named(...names);
+  return argv;
+};
+var eventsCall = (ns, name, kind = "Pod") => checked(name ? [name] : [], [
   "get",
   "events",
   "-n",
@@ -217,9 +225,9 @@ var eventsCall = (ns, name, kind = "Pod") => [
   ...name ? ["--field-selector", `involvedObject.kind=${kind},involvedObject.name=${name}`] : [],
   "-o",
   "json"
-];
-var podCall = (ns, name) => ["get", "pod", name, "-n", ns, "-o", "json"];
-var logsCall = (ns, pod, container2, lines, previous) => [
+]);
+var podCall = (ns, name) => checked([name], ["get", "pod", name, "-n", ns, "-o", "json"]);
+var logsCall = (ns, pod, container2, lines, previous) => checked([pod, container2], [
   "logs",
   pod,
   "-c",
@@ -229,9 +237,9 @@ var logsCall = (ns, pod, container2, lines, previous) => [
   "--tail",
   String(lines),
   ...previous ? ["--previous"] : []
-];
-var deletePodCall = (ns, name) => ["delete", "pod", name, "-n", ns, "--wait=false"];
-var rsOwnerCall = (ns, rs) => [
+]);
+var deletePodCall = (ns, name) => checked([name], ["delete", "pod", name, "-n", ns, "--wait=false"]);
+var rsOwnerCall = (ns, rs) => checked([rs], [
   "get",
   "rs",
   rs,
@@ -239,23 +247,25 @@ var rsOwnerCall = (ns, rs) => [
   ns,
   "-o",
   "jsonpath={.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}"
-];
-var rolloutRestartCall = (ns, deployment) => ["rollout", "restart", "deployment/" + deployment, "-n", ns];
-var deploymentCall = (ns, name) => ["get", "deployment", name, "-n", ns, "-o", "json"];
+]);
+var rolloutRestartCall = (ns, deployment) => checked([deployment], ["rollout", "restart", "deployment/" + deployment, "-n", ns]);
+var deploymentCall = (ns, name) => checked([name], ["get", "deployment", name, "-n", ns, "-o", "json"]);
 var podsBySelectorCall = (ns, selector) => ["get", "pods", "-n", ns, "-l", selector, "-o", "jsonpath=" + PODS_TEMPLATE];
 var CONFIG_LIST_TEMPLATE = String.raw`{{range .items}}{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}{{range $k, $v := .binaryData}}{{$k}},{{end}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\n"}}{{end}}`;
 var SECRET_KEYS_TEMPLATE = String.raw`{{.metadata.name}}{{"\t"}}{{.type}}{{"\t"}}{{.metadata.creationTimestamp}}{{"\t"}}{{range $k, $v := .data}}{{$k}},{{end}}{{"\t"}}{{range .metadata.managedFields}}{{.time}},{{end}}`;
 var KEY_OK = /^[-._a-zA-Z0-9]+$/;
 var configMapsCall = (ns) => ["get", "configmaps", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
 var secretsCall = (ns) => ["get", "secrets", "-n", ns, "-o", "go-template=" + CONFIG_LIST_TEMPLATE];
-var configMapCall = (ns, name) => ["get", "configmap", name, "-n", ns, "-o", "json", "--show-managed-fields"];
-var secretKeysCall = (ns, name) => ["get", "secret", name, "-n", ns, "-o", "go-template=" + SECRET_KEYS_TEMPLATE];
+var configMapCall = (ns, name) => checked([name], ["get", "configmap", name, "-n", ns, "-o", "json", "--show-managed-fields"]);
+var secretKeysCall = (ns, name) => checked([name], ["get", "secret", name, "-n", ns, "-o", "go-template=" + SECRET_KEYS_TEMPLATE]);
 function secretValueCall(ns, name, key) {
   if (!KEY_OK.test(String(key ?? ""))) throw new Error("key");
+  named(name);
   return ["get", "secret", name, "-n", ns, "-o", `go-template={{range $k, $v := .data}}{{if eq $k "${key}"}}V{{$v | base64decode}}{{end}}{{end}}`];
 }
 function secretEditCall(ns, name, key) {
   if (!KEY_OK.test(String(key ?? ""))) throw new Error("key");
+  named(name);
   return [
     "get",
     "secret",
@@ -268,6 +278,7 @@ function secretEditCall(ns, name, key) {
 }
 function patchCall(kind, ns, name, file) {
   if (kind !== "configmap" && kind !== "secret") throw new Error("kind");
+  named(name);
   return ["patch", kind, name, "-n", ns, "--type", "merge", "--patch-file", file];
 }
 var terminalArgv = (settings, cluster, rest) => [
@@ -277,8 +288,8 @@ var terminalArgv = (settings, cluster, rest) => [
   cluster.context,
   ...rest
 ];
-var followRest = (ns, pod, container2, lines) => ["logs", "-f", pod, "-c", container2, "-n", ns, "--tail", String(lines)];
-var shellRest = (ns, pod, container2, platform) => [
+var followRest = (ns, pod, container2, lines) => checked([pod, container2], ["logs", "-f", pod, "-c", container2, "-n", ns, "--tail", String(lines)]);
+var shellRest = (ns, pod, container2, platform) => checked([pod, container2], [
   "exec",
   "-it",
   pod,
@@ -288,7 +299,7 @@ var shellRest = (ns, pod, container2, platform) => [
   ns,
   "--",
   ...platform === "windows" ? ["sh"] : ["sh", "-c", "command -v bash >/dev/null && exec bash || exec sh"]
-];
+]);
 function classifyError(failure, c) {
   const timeout = { kind: "timeout", text: `cluster didn't answer in ${c.timeoutS} s` };
   if (failure instanceof Error) {
@@ -309,7 +320,10 @@ function classifyError(failure, c) {
   }
   if (/deadline exceeded|Client\.Timeout|i\/o timeout/.test(stderr)) return timeout;
   if (/previous terminated container .* not found/.test(stderr)) return { kind: "no-previous", text: `No previous run of ${c.container ?? "this container"}` };
-  if (/is waiting to start|ContainerCreating|PodInitializing/.test(stderr)) return { kind: "no-logs", text: `${c.container ?? "The container"} hasn't started yet` };
+  if (/is waiting to start|ContainerCreating|PodInitializing/.test(stderr)) {
+    const why = (/is waiting to start: *(.+)$/m.exec(stderr)?.[1] ?? "").trim();
+    return { kind: "no-logs", text: `${c.container ?? "The container"} hasn't started yet${why ? ` (${why.length > 80 ? why.slice(0, 79) + "\u2026" : why})` : ""}` };
+  }
   if (/\(Conflict\)|the object has been modified/.test(stderr)) return { kind: "conflict", text: `${c.object ?? "It"} changed on the cluster since it was read` };
   if (/\(NotFound\)/.test(stderr)) return { kind: "not-found", text: `${c.object ?? "It"} is already gone` };
   return { kind: "other", text: first || `kubectl exit ${failure?.code}` };
@@ -1491,11 +1505,11 @@ var editNote = (page, t, key) => page.editNote?.key === key ? [div10().id(`k8s-e
 function configMapKeys(page, m, t) {
   const e = editOf(page);
   return [
-    ...e && !m.data.some((x) => x.key === e.key) ? [keyBlock(t, `k8s-cfg-${e.key}`, e.key, [], [editBox(page, t)])] : [],
+    ...e && !m.data.some((x) => x.key === e.key) ? [keyBlock(t, `k8s-cfg-key-${e.key}`, e.key, [], [editBox(page, t)])] : [],
     // its key left the object: the typed text stays reachable
-    ...m.data.map(({ key, value }) => e?.key === key ? keyBlock(t, `k8s-cfg-${key}`, key, [], [editBox(page, t)]) : keyBlock(
+    ...m.data.map(({ key, value }) => e?.key === key ? keyBlock(t, `k8s-cfg-key-${key}`, key, [], [editBox(page, t)]) : keyBlock(
       t,
-      `k8s-cfg-${key}`,
+      `k8s-cfg-key-${key}`,
       key,
       [
         ...KEY_OK.test(key) ? [page.button(t, `k8s-cfg-edit-${key}`, "Edit", (cx) => page.run(cx, (cx2) => page.startValueEdit(key, cx2)), { enabled: canEdit(page), tip: "Edit this value; nothing is written until Apply" })] : [],
@@ -1503,17 +1517,17 @@ function configMapKeys(page, m, t) {
       ],
       [valueBox(page, t, key, value), ...editNote(page, t, key)]
     )),
-    ...m.binary.map(({ key, bytes }) => keyBlock(t, `k8s-cfg-${key}`, key, [], [line(t, `binary, ${plural(bytes, "byte")}`)]))
+    ...m.binary.map(({ key, bytes }) => keyBlock(t, `k8s-cfg-key-${key}`, key, [], [line(t, `binary, ${plural(bytes, "byte")}`)]))
   ];
 }
 function secretKey(page, key, t) {
-  if (!KEY_OK.test(key)) return keyBlock(t, `k8s-sec-${key}`, key, [], [line(t, "This key's name can't be read here")]);
-  if (editOf(page)?.key === key) return keyBlock(t, `k8s-sec-${key}`, key, [], [editBox(page, t)]);
+  if (!KEY_OK.test(key)) return keyBlock(t, `k8s-sec-key-${key}`, key, [], [line(t, "This key's name can't be read here")]);
+  if (editOf(page)?.key === key) return keyBlock(t, `k8s-sec-key-${key}`, key, [], [editBox(page, t)]);
   const free = page.editBusy === null;
   const shown = page.secretValues.has(key);
   const busy = page.secretBusy === key;
   const note2 = page.secretNote?.key === key ? page.secretNote.text : null;
-  return keyBlock(t, `k8s-sec-${key}`, key, [
+  return keyBlock(t, `k8s-sec-key-${key}`, key, [
     page.button(
       t,
       `k8s-sec-eye-${key}`,
@@ -2190,7 +2204,7 @@ var K8s = class extends View {
   }
   // A pod row clicked: the panel opens on it and loads it (a newer click takes over from a load still running).
   async openPod(name, cx) {
-    if (!this.cluster() || !name) return;
+    if (!this.cluster() || !NAME_OK.test(String(name ?? ""))) return;
     if (name !== this.selected || this.selectedKind !== "pod") this.dropPanelState();
     this.selected = name;
     this.selectedKind = "pod";
@@ -2198,7 +2212,7 @@ var K8s = class extends View {
   }
   // A deployment row clicked: its panel, beside the Deployments table.
   async openDeployment(name, cx) {
-    if (!this.cluster() || !name) return;
+    if (!this.cluster() || !NAME_OK.test(String(name ?? ""))) return;
     if (name !== this.selected || this.selectedKind !== "deployment") this.dropPanelState();
     this.selected = name;
     this.selectedKind = "deployment";
@@ -2206,7 +2220,7 @@ var K8s = class extends View {
   }
   // A config map or secret row clicked (`kind`: "configmap" | "secret"): its panel, beside its table.
   async openConfig(kind, name, cx) {
-    if (!this.cluster() || !name) return;
+    if (!this.cluster() || !NAME_OK.test(String(name ?? ""))) return;
     if (name !== this.selected || this.selectedKind !== kind) this.dropPanelState();
     this.selected = name;
     this.selectedKind = kind;
@@ -2263,7 +2277,8 @@ var K8s = class extends View {
   // One key's value of the secret shown, by its own kubectl call -> the text, or null (secretNote says why, unless
   // the panel moved on meanwhile: that reply is dropped). One call at a time. The note is never kubectl's own output:
   // a template that fails makes kubectl print the object it was given.
-  async fetchSecretValue(key, cx) {
+  async fetchSecretValue(key, cx, use = () => {
+  }) {
     const c = this.cluster();
     const name = this.selected;
     if (!c || !name || this.selectedKind !== "secret" || this.secretBusy !== null || !KEY_OK.test(String(key ?? ""))) return null;
@@ -2295,15 +2310,15 @@ var K8s = class extends View {
     }
     this.secretBusy = null;
     if (note2) this.secretNote = { key, text: note2 };
+    if (value !== null) use(value);
     cx.notify();
     return value;
   }
   // Show: the key's value is fetched and kept while it is shown.
   async revealSecret(key, cx) {
-    const value = await this.fetchSecretValue(key, cx);
-    if (value === null) return;
-    this.secretValues.set(key, value);
-    cx.notify();
+    await this.fetchSecretValue(key, cx, (value) => {
+      this.secretValues.set(key, value);
+    });
   }
   // Hide: the value is forgotten (and a fetch still running is for nothing).
   hideSecret(key, cx) {
@@ -2315,11 +2330,16 @@ var K8s = class extends View {
   }
   // Copy: the shown value, or one fetched for this and not kept.
   async copySecret(key, cx) {
-    const value = this.secretValues.has(key) ? this.secretValues.get(key) : await this.fetchSecretValue(key, cx);
-    if (value === null || value === void 0) return;
-    cx.write_to_clipboard(value);
-    this.copied = key;
-    cx.notify();
+    const take = (value) => {
+      cx.write_to_clipboard(value);
+      this.copied = key;
+    };
+    if (this.secretValues.has(key)) {
+      take(this.secretValues.get(key));
+      cx.notify();
+      return;
+    }
+    await this.fetchSecretValue(key, cx, take);
   }
   // ---- editing one key's value ----
   // The edit, its typed text and a fetch for it still running are forgotten.
@@ -2538,7 +2558,7 @@ var K8s = class extends View {
   }
   // Another container's logs: the text shown goes at once (it was the other container's).
   setLogContainer(name, cx) {
-    if (!this.logs || this.logs.container === name) return;
+    if (!this.logs || this.logs.container === name || !NAME_OK.test(String(name ?? ""))) return;
     this.logs = { ...this.logs, container: name, lines: [], cut: false, note: null, error: null, loadedAt: null };
     this.logSeq++;
     this.run(cx, (cx2) => this.loadLogs(cx2));
@@ -2558,10 +2578,15 @@ var K8s = class extends View {
     const c = this.cluster();
     return { action, name, namespace: this.namespace, clusterId: c.id, clusterName: c.name, target: targetOf(c), ...more };
   }
+  // Whether the selected object's panel is drawn: on its own tab. A confirm is asked there and nowhere else (a
+  // command could otherwise open one nobody sees).
+  panelShown() {
+    return this.selected !== null && this.tab === TAB_OF[this.selectedKind];
+  }
   // "Restart pod" (the pod is deleted and its controller starts another), or "Delete pod" for one with no controller.
   askRestartPod(cx) {
     const m = this.detail?.model;
-    if (!this.cluster() || !this.selected || this.selectedKind !== "pod" || this.acting || m?.name !== this.selected) return;
+    if (!this.cluster() || !this.selected || this.selectedKind !== "pod" || this.acting || m?.name !== this.selected || !this.panelShown()) return;
     this.panelMessage = null;
     this.confirm = this.confirmFor("restart-pod", this.selected, { owned: m.owner !== null, ownerKind: m.owner?.kind ?? "" });
     cx.notify();
@@ -2570,7 +2595,7 @@ var K8s = class extends View {
   // restart.
   askRestartDeployment(cx) {
     const name = this.selectedKind === "deployment" ? this.detail?.model?.name === this.selected ? this.selected : null : this.detail?.deployment;
-    if (!this.cluster() || !this.selected || this.acting || !name) return;
+    if (!this.cluster() || !this.selected || this.acting || !name || !this.panelShown()) return;
     this.panelMessage = null;
     this.confirm = this.confirmFor("restart-deployment", name);
     cx.notify();
@@ -2582,6 +2607,11 @@ var K8s = class extends View {
     if (this.selectedKind !== "pod" || !this.detail?.gone || !owner) return null;
     const same2 = this.rows.pods.filter((p) => p.name !== this.selected && p.owner?.kind === owner.kind && p.owner?.name === owner.name);
     return same2.sort((a, b) => a.created < b.created ? 1 : a.created > b.created ? -1 : 0)[0]?.name ?? null;
+  }
+  // The object the panel shows is gone from its list: a confirm about it has nothing left to act on. One whose call
+  // is already out stays until its answer.
+  dropGoneConfirm() {
+    if (this.confirm !== null && !this.acting) this.confirm = null;
   }
   cancelConfirm(cx) {
     if (this.acting) return;
@@ -2616,7 +2646,7 @@ var K8s = class extends View {
       const call = pod ? deletePodCall(k.namespace, k.name) : rolloutRestartCall(k.namespace, k.name);
       const r = await runKubectl(this.io(), this.settings, { ...c, namespace: k.namespace }, call, { object: k.name });
       const done = !pod ? `Restart asked: ${k.name} is rolling out` : k.owned ? `Restart asked: a replacement for ${k.name} is starting` : `Pod ${k.name} deleted`;
-      result = r.ok ? { ok: true, text: done } : { ok: false, text: r.error.text };
+      result = r.ok ? { ok: true, text: done } : { ok: false, text: r.error.kind === "timeout" ? `${r.error.text}: the restart may still have gone through; the list shows what is there now` : r.error.text };
     } catch (err) {
       result = { ok: false, text: msg3(err) };
     }
@@ -2652,7 +2682,7 @@ var K8s = class extends View {
   }
   // "Shell": a shell in the container (bash when it has one).
   openShell(container2, cx) {
-    if (!this.selected) return;
+    if (!this.selected || !NAME_OK.test(String(container2 ?? ""))) return;
     this.openTab(`sh ${this.selected}`, shellRest(this.namespace, this.selected, container2, this.io().platform), cx);
   }
   // The last `logLines` lines of the chosen container (at first: the first one not ready, else the first main one).
@@ -2757,7 +2787,7 @@ var K8s = class extends View {
         const o = await runKubectl(this.io(), this.settings, at, rsOwnerCall(ns, owner.name));
         if (!current()) return;
         const found = o.ok ? /^Deployment\/(.+)$/.exec(o.stdout.trim()) : null;
-        this.detail.deployment = found ? found[1] : null;
+        this.detail.deployment = found && NAME_OK.test(found[1]) ? found[1] : null;
         if (o.ok) this.detail.rs = owner.name;
       }
     } catch (err) {
@@ -2929,7 +2959,7 @@ var K8s = class extends View {
         const r = await runKubectl(this.io(), this.settings, { ...c, namespace: ns }, CALLS[kind](ns));
         if (this.view !== view || this.viewKey() !== view) return;
         if (!r.ok) {
-          error = failed(kind, r.error);
+          error = failed(kind, kind === "secrets" ? { ...r.error, text: secretListErrorText(r.error, ns) } : r.error);
           break;
         }
         let list2;
@@ -2955,7 +2985,10 @@ var K8s = class extends View {
       const before = new Map(this.rows.pods.map((p) => [p.name, p.restarts]));
       this.prevRestarts = before;
       this.rows.pods = sortPods(list2, before);
-      if (this.selected && this.detail && this.selectedKind === "pod") this.detail.gone = !list2.some((p) => p.name === this.selected);
+      if (this.selected && this.detail && this.selectedKind === "pod") {
+        this.detail.gone = !list2.some((p) => p.name === this.selected);
+        if (this.detail.gone) this.dropGoneConfirm();
+      }
       setShared2(BADGE_KEY, podBadge(list2));
     } else {
       this.rows[kind] = list2;
@@ -2963,6 +2996,7 @@ var K8s = class extends View {
       if (sel && this.selected && this.detail && this.selectedKind === sel) {
         this.detail.gone = !list2.some((d) => d.name === this.selected);
         if (this.detail.gone && sel === "secret") this.dropSecretValues();
+        if (this.detail.gone && sel === "deployment") this.dropGoneConfirm();
       }
     }
     this.loaded[kind] = true;
@@ -3030,6 +3064,12 @@ function secretErrorText(e, what) {
   if (e.kind === "forbidden") return "no permission to read this secret";
   if (e.kind === "unauthorized") return "signed out: run kubectl in a terminal to sign in, then press \u27F3";
   return `kubectl couldn't read this ${what}`;
+}
+function secretListErrorText(e, ns) {
+  if (["timeout", "missing", "no-kubeconfig", "no-namespace"].includes(e.kind)) return e.text;
+  if (e.kind === "forbidden") return `no permission to list secrets in ${ns}`;
+  if (e.kind === "unauthorized") return "signed out: run kubectl in a terminal to sign in, then press \u27F3";
+  return "kubectl couldn't list the secrets";
 }
 function editErrorText(e, kind) {
   if (e.kind === "conflict") return `${e.text}. Nothing was written.`;
