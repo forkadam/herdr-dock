@@ -7,7 +7,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { age } from "../../shared/k8s/age.js";
 import { isBad } from "../../shared/k8s/pods.js";
-import { WARN, agoOf, bad, panelWidth, scrollContent } from "./tables.js";
+import { WARN, agoOf, bad, panelAlone, panelWidth, scrollContent } from "./tables.js";
 import { logsTab } from "./logs-tab.js";
 import { confirmBox } from "./confirm.js";
 
@@ -49,8 +49,17 @@ function podFields(m, t, now, row) {
   ];
 }
 
-function conditions(m, t) {
+// `stacked` (a panel standing alone on a narrow main area): three columns would leave the reason a letter wide, so it
+// goes on its own line under the condition.
+function conditions(m, t, stacked) {
   if (m.conditions.length === 0) return [line(t, "None")];
+  if (stacked) {
+    return m.conditions.map((c, i) => v_flex().flex_none().gap(2).pb(2).text_size(12.5)
+      .child(h_flex().flex_none().gap(10).items_start()
+        .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.type))
+        .child(div().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status)))
+      .when(Boolean(c.reason), (el) => el.child(div().id(`k8s-cond-reason-${i}`).flex_none().whitespace_normal().text_color(t.dim).child(c.reason))));
+  }
   return m.conditions.map((c) => h_flex().flex_none().gap(10).items_start().text_size(12.5)
     .child(div().w(CONDITION_W).flex_none().truncate().text_color(t.foreground).child(c.type))
     .child(div().w(44).flex_none().text_color(c.status === "True" ? t.foreground : WARN).child(c.status))
@@ -200,7 +209,7 @@ export function detailPanel(page, t) {
       .child(div().pt(10).flex_none())
       .children(podFields(m, t, now, row))
       .child(heading(t, "CONDITIONS"))
-      .children(conditions(m, t))
+      .children(conditions(m, t, panelAlone(page.mainW)))
       .child(heading(t, "CONTAINERS"))
       .children(m.containers.map((c, i) => container(page, c, t, i)))
       .child(heading(t, "EVENTS"))

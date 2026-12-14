@@ -3537,3 +3537,20 @@ test("a pod's panel stands alone on a main area under 520 px", async () => {
   handlers()["k8s-main:on_size_change"]({ width: 700, height: 900 }, cx);
   assert.ok(podTitles(p).includes("NAME"));
 });
+
+// ---- a pod's conditions on a main area too narrow for three columns ----
+const drawnIds = (p) => { globalThis.__ids = new Set(); clearTexts(); p.render(cx); return globalThis.__ids; };
+
+test("under 520 px a pod condition's reason is on its own line, and beside it from 520 px", async () => {
+  const { p } = await podsPage();
+  p.render(cx);
+  handlers()["k8s-pod-web-1:on_click"]({}, cx);
+  await cx.last;
+  p.render(cx);
+  handlers()["k8s-main:on_size_change"]({ width: 362, height: 900 }, cx);
+  assert.ok(drawnIds(p).has("k8s-cond-reason-0"), [...globalThis.__ids].join(" "));
+  assert.ok(texts().includes("ContainersNotReady") && texts().includes("Ready"));
+  handlers()["k8s-main:on_size_change"]({ width: 520, height: 900 }, cx);
+  assert.ok(!drawnIds(p).has("k8s-cond-reason-0"));
+  assert.ok(texts().includes("ContainersNotReady"));
+});
