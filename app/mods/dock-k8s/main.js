@@ -994,7 +994,9 @@ function fitCols(all, drop, width, small = null) {
   }
   return colsWidth(cols) <= width ? cols : small ?? cols;
 }
-var panelWidth = (mainW) => mainW !== null && mainW - 560 >= colsWidth(POD_COLS) ? 560 : 400;
+var PANEL_ALONE_BELOW = 520;
+var panelAlone = (mainW) => mainW !== null && mainW < PANEL_ALONE_BELOW;
+var panelWidth = (mainW) => panelAlone(mainW) ? mainW : mainW !== null && mainW - 560 >= colsWidth(POD_COLS) ? 560 : 400;
 var podCols = (width) => fitCols(POD_COLS, POD_DROP, width, POD_SMALL_COLS);
 function filterBar(page, t) {
   if (!page.podFilter) return null;
@@ -3005,7 +3007,7 @@ var K8s = class extends View {
         this.mainW = size.width;
         cx.notify();
       }
-    }).child(header(this, t)).when(this.writeOutcome !== null, (el) => el.child(h_flex10().id("k8s-write-outcome").flex_none().px(14).py(6).gap(10).items_center().border_b(1).border_color(t.border).bg(t.hover).child(div11().flex_1().min_w(0).text_size(12).whitespace_normal().text_color(this.writeOutcome.ok ? t.foreground : bad(t)).child(this.writeOutcome.text)).child(this.button(t, "k8s-write-outcome-dismiss", "Dismiss", (cx) => this.dismissWriteOutcome(cx))))).when(!panel, (el) => el.child(this.body(t))).when(panel, (el) => el.child(h_flex10().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch().child(this.body(t)).child(this.selectedKind === "configmap" || this.selectedKind === "secret" ? configPanel(this, t) : detailPanel(this, t))));
+    }).child(header(this, t)).when(this.writeOutcome !== null, (el) => el.child(h_flex10().id("k8s-write-outcome").flex_none().px(14).py(6).gap(10).items_center().border_b(1).border_color(t.border).bg(t.hover).child(div11().flex_1().min_w(0).text_size(12).whitespace_normal().text_color(this.writeOutcome.ok ? t.foreground : bad(t)).child(this.writeOutcome.text)).child(this.button(t, "k8s-write-outcome-dismiss", "Dismiss", (cx) => this.dismissWriteOutcome(cx))))).when(!panel, (el) => el.child(this.body(t))).when(panel, (el) => el.child(h_flex10().id("k8s-split").flex_1().min_w(0).min_h(0).items_stretch().children(panelAlone(this.mainW) ? [] : [this.body(t)]).child(this.selectedKind === "configmap" || this.selectedKind === "secret" ? configPanel(this, t) : detailPanel(this, t))));
   }
   render(cx) {
     const t = theme();
