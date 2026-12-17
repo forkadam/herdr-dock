@@ -183,31 +183,32 @@ function foldRows(rows, folded) {
 }
 
 // src/shared/antigravity.js
-var AGY_CACHE_REL = ".gemini/antigravity-cli/statusline-cache/agy-statusline.json";
+var AGY_TERMINALS_REL = ".gemini/antigravity-cli/herdr-dock-terminals";
 var AGY_STALE_MS = 15 * 6e4;
 var isNum2 = (v) => typeof v === "number" && Number.isFinite(v);
 var isLocalAgy = (a) => !a.address.includes("/") && (a.app === "antigravity" || a.program?.key === "antigravity");
+function cleanAgyTitle(v) {
+  if (typeof v !== "string") return "";
+  const plain = v.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+/g, " ").replace(/\s+/g, " ").trim();
+  return [...plain].slice(0, 80).join("").trim();
+}
 async function readAgyNames(list, io, nowMs) {
   const out = /* @__PURE__ */ new Map();
-  const local = list.filter(isLocalAgy);
-  if (!local.length) return out;
-  let terminals = null;
-  try {
-    terminals = JSON.parse(await io.readCache() ?? "null")?.terminals ?? null;
-  } catch {
-    terminals = null;
-  }
-  if (!terminals || typeof terminals !== "object") return out;
-  for (const a of local) {
+  for (const a of list.filter(isLocalAgy)) {
     try {
       const info = await io.get(a.address);
       const pid = info?.foreground?.pid;
       const createdMs = info?.created_ms;
       if (!isNum2(pid) || !isNum2(createdMs)) continue;
-      const t = terminals[String(pid)];
-      if (!t || typeof t.title !== "string" || !t.title.trim() || !isNum2(t.seen)) continue;
+      const t = JSON.parse(await io.readTerminal(pid) ?? "null");
+      const name = cleanAgyTitle(t?.title);
+      if (!name || !isNum2(t.seen)) continue;
       if (t.seen * 1e3 < createdMs - 5e3 || t.seen * 1e3 > nowMs + 6e4) continue;
-      out.set(a.address, { sig: sigOf(a), pid, createdMs, name: t.title.trim().slice(0, 80) });
+      if (typeof t.started === "string" && t.started) {
+        const now = await io.started(pid);
+        if (now && now !== t.started) continue;
+      }
+      out.set(a.address, { sig: sigOf(a), pid, createdMs, name });
     } catch {
     }
   }
@@ -302,6 +303,8 @@ var Spaces = class extends View {
     cx.timer.every(250, (cx2) => this.checkNew(cx2));
     this.names = /* @__PURE__ */ new Map();
     this.namesKey = null;
+    this.notesWatch = null;
+    this.notesRetryMs = 0;
     this.drawsAgents = false;
     this.hoveredAgent = null;
     this.copiedAgent = null;
@@ -315,6 +318,7 @@ var Spaces = class extends View {
   // a session that ended or was restarted in its terminal never keeps its old name.
   refreshNames(cx) {
     if (!this.drawsAgents || checking()) return;
+    this.watchNotes(cx);
     this.namesKey = namesKeyOf(agents());
     if (this.fetchingNames) {
       this.namesAgain = true;
@@ -329,8 +333,17 @@ var Spaces = class extends View {
           return r.code === 0 ? JSON.parse(r.stdout) : null;
         },
         readRecord: (pid) => readTextFile(`${root}/.claude/sessions/${pid}.json`),
-        // Antigravity's status-line cache: each agy process's conversation title (herdr-agy-statusline.mjs).
-        readCache: () => readTextFile(`${root}/${AGY_CACHE_REL}`)
+        // Each agy process's note (its conversation title, start time), from herdr-agy-statusline.mjs.
+        readTerminal: (pid) => readTextFile(`${root}/${AGY_TERMINALS_REL}/${pid}.json`),
+        // That pid's start time as the writer noted it (`ps -o lstart=`, C locale); null with no ps (Windows).
+        started: async (pid) => {
+          try {
+            const r = await exec("env", ["LC_ALL=C", "ps", "-o", "lstart=", "-p", String(pid)], { timeout: 2e3 });
+            return r.code === 0 ? r.stdout.trim() || null : null;
+          } catch {
+            return null;
+          }
+        }
       };
       try {
         do {
@@ -345,6 +358,32 @@ var Spaces = class extends View {
         this.fetchingNames = false;
       }
     });
+  }
+  // Watches agy's notes folder while agent rows are drawn, so a new or changed title shows at once, not on the next
+  // 15-second pass. A folder that isn't there yet (agy hasn't run) is tried again after NAMES_MS; render stops it.
+  watchNotes(cx) {
+    if (this.notesWatch || Date.now() < this.notesRetryMs) return;
+    const w = watchFolder(`${slashPath(home())}/${AGY_TERMINALS_REL}`);
+    this.notesWatch = w;
+    cx.spawn(async (cx2) => {
+      let changed = [];
+      try {
+        changed = await w;
+      } catch {
+        this.notesRetryMs = Date.now() + NAMES_MS;
+      }
+      if (this.notesWatch !== w) return;
+      this.notesWatch = null;
+      if (changed?.length) this.refreshNames(cx2);
+    });
+  }
+  stopNotes() {
+    const w = this.notesWatch;
+    this.notesWatch = null;
+    try {
+      w?.cancel?.();
+    } catch {
+    }
   }
   // The agent's name (a Claude peer name, an agy conversation title), only while the entry is still the same local agent
   // it was read for.
@@ -797,6 +836,7 @@ var Spaces = class extends View {
     if (face !== "full") {
       this.drawsAgents = false;
       this.namesKey = null;
+      this.stopNotes();
       if (this.names.size) this.names = /* @__PURE__ */ new Map();
       this.ordered();
       if (face === "icon") return iconRail(t, "mods/dock-spaces/icon.svg", "Spaces", () => requestFocus(myId));
@@ -805,6 +845,7 @@ var Spaces = class extends View {
     this.drawsAgents = !collapsed;
     if (!this.drawsAgents) {
       this.namesKey = null;
+      this.stopNotes();
       if (this.names.size) this.names = /* @__PURE__ */ new Map();
     }
     const list = this.grouped(t, collapsed);
