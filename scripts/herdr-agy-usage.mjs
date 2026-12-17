@@ -1,18 +1,21 @@
 #!/usr/bin/env node
-// Antigravity's token use this month, from agy's own transcripts, for herdr-dock's Quotas while agy bills a Google Cloud
-// project (no quota to show, so Quotas shows the estimated spend). Prints one JSON line:
+// Antigravity's token use, from agy's own transcripts, for herdr-dock's Quotas while agy bills a Google Cloud project
+// (no quota to show, so Quotas shows the estimated spend) and for Overview's quota report. Prints one JSON line:
 //
 //   {"ok":true,"fetchedMs","today":"YYYY-MM-DD","month":"YYYY-MM","monthStartsMs","todayEndsMs","monthEndsMs",
-//    "cloud":{"today":{<family>:{"in","cached","out"}},"month":{...}},"other":{"today":{...},"month":{...}}}
+//    "cloud":{"today":{<family>:{"in","cached","out"}},"month":{...}},"other":{"today":{...},"month":{...}},
+//    "days":{"YYYY-MM-DD":{"cloud":{<family>:{...}},"other":{...}}}}   (days: this month and the 12 before it)
 //   or {"ok":false,"error":"..."}
 //
 // Reads ~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript.jsonl (never
-// transcript_full.jsonl, which repeats it) changed this month: its PLANNER_RESPONSE lines (created_at, model,
+// transcript_full.jsonl, which repeats it): its PLANNER_RESPONSE lines (created_at, model,
 // input_tokens, cache_read_tokens, output_tokens). A turn is "cloud" when it falls in one of its conversation's cloud
 // spans as herdr-agy-statusline.mjs recorded them (from 2 minutes before a span's first cloud event to its last; an open
 // span, the conversation still on Google Cloud, runs on), else "other". Days and the month are local time. Models are grouped by family (gemini-4-neon-high -> gemini-4-neon).
 // --cache <file>: sums kept per conversation, reused while the transcript's time, size and record are the same, and
-// each conversation's record as last seen (so a record the writer later loses still counts). Only
+// each conversation's record as last seen (so a record the writer later loses still counts); a conversation whose
+// transcript is gone keeps its last sums, so past days don't change. --tidy <dir>: delete the report's pie-*.svg there
+// older than 7 days. Only
 // numbers, dates, model families and conversation ids are kept: no text, no paths. HERDR_DOCK_NOW_MS: now (tests).
 // Never throws; exit 0.
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -26,6 +29,10 @@ const ID = /^[\w-]{1,64}$/;
 // A turn this long before the first cloud event of its conversation still counts as cloud (the status line reports
 // after the model answers).
 const LEAD_MS = 120e3;
+// How many months of days are kept: this one and the 12 before it.
+const KEEP_MONTHS = 13;
+// Report pies older than this are deleted (--tidy).
+const PIE_MAX_AGE_MS = 7 * 86400e3;
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isCount = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const pad = (n) => String(n).padStart(2, "0");
@@ -89,16 +96,29 @@ function recordOf(a, b) {
   return { spans, open: a ? x.open : y.open };
 }
 
+// The report's pies (pie-<key>.svg) not written for PIE_MAX_AGE_MS go; anything else in the folder stays.
+function tidyPies(dir, nowMs) {
+  let names = [];
+  try { names = readdirSync(dir); } catch { return; } // no folder yet
+  for (const name of names) {
+    if (!/^pie-[\w-]+\.svg$/.test(name)) continue;
+    try { if (nowMs - statSync(join(dir, name)).mtimeMs > PIE_MAX_AGE_MS) rmSync(join(dir, name), { force: true }); } catch {}
+  }
+}
+
 function main() {
   const nowMs = Number(process.env.HERDR_DOCK_NOW_MS) || Date.now();
-  const i = process.argv.indexOf("--cache");
-  const cacheFile = i > 0 ? process.argv[i + 1] : null;
+  const arg = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] ?? null : null; };
+  const cacheFile = arg("--cache");
+  const tidyDir = arg("--tidy");
   const now = new Date(nowMs);
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
   const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
   const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 1);
   const today = dayOf(now);
   const month = today.slice(0, 7);
+  const firstDay = dayOf(new Date(now.getFullYear(), now.getMonth() - (KEEP_MONTHS - 1), 1));
+  const keepDays = (days) => Object.fromEntries(Object.entries(days).filter(([d]) => d >= firstDay));
 
   const status = readJson(STATUS);
   const sessions = isObj(status?.sessions) ? status.sessions : {};
@@ -118,7 +138,7 @@ function main() {
     const file = join(BRAIN, id, ".system_generated", "logs", "transcript.jsonl");
     let st;
     try { st = statSync(file); } catch { continue; }
-    if (!st.isFile() || st.mtimeMs < monthStart.getTime()) continue;
+    if (!st.isFile()) continue;
     const rec = recordOf(isObj(sessions[id]) ? sessions[id] : null, isObj(oldRecords[id]) ? oldRecords[id] : null);
     if (rec) {
       const spans = rec.spans.map((p) => [...p]);
@@ -133,19 +153,33 @@ function main() {
       files[id] = old[id]?.key === key && isObj(old[id].days) ? old[id] : { key, days: sumsOf(file, rec) };
     } catch { /* unreadable now: left out this time */ }
   }
+  // A conversation whose transcript is gone (or unreadable this time) keeps its last sums and record.
+  for (const [id, f] of Object.entries(old)) {
+    if (files[id] || !ID.test(id) || !isObj(f?.days)) continue;
+    files[id] = f;
+    if (!records[id] && isObj(oldRecords[id])) records[id] = oldRecords[id];
+  }
+  for (const [id, f] of Object.entries(files)) {
+    const days = keepDays(f.days);
+    if (Object.keys(days).length) files[id] = { ...f, days };
+    else delete files[id];
+  }
 
   const out = { cloud: { today: {}, month: {} }, other: { today: {}, month: {} } };
+  const days = {};
   for (const f of Object.values(files)) {
     for (const [day, sides] of Object.entries(f.days)) {
-      if (!day.startsWith(month)) continue;
       for (const side of ["cloud", "other"]) {
         for (const [family, t] of Object.entries(sides[side] ?? {})) {
+          add(((days[day] ??= { cloud: {}, other: {} })[side]), family, t.in, t.cached, t.out);
+          if (!day.startsWith(month)) continue;
           add(out[side].month, family, t.in, t.cached, t.out);
           if (day === today) add(out[side].today, family, t.in, t.cached, t.out);
         }
       }
     }
   }
+  if (tidyDir) tidyPies(tidyDir, nowMs);
 
   if (cacheFile) {
     try {
@@ -154,7 +188,7 @@ function main() {
       try { writeFileSync(tmp, JSON.stringify({ v: 1, tz, files, records })); renameSync(tmp, cacheFile); } finally { try { rmSync(tmp, { force: true }); } catch {} }
     } catch { /* no cache this time: the next run reads the files again */ }
   }
-  return { ok: true, fetchedMs: nowMs, today, month, monthStartsMs: monthStart.getTime(), todayEndsMs: todayEnd.getTime(), monthEndsMs: monthEnd.getTime(), ...out };
+  return { ok: true, fetchedMs: nowMs, today, month, monthStartsMs: monthStart.getTime(), todayEndsMs: todayEnd.getTime(), monthEndsMs: monthEnd.getTime(), ...out, days };
 }
 
 let result;

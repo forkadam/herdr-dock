@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AGY_CACHE_REL } from "../src/shared/antigravity.js";
@@ -92,12 +92,52 @@ test("helper: skips junk lines, other types and transcript_full.jsonl", () => {
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test("helper: a file last changed before this month is skipped", () => {
+test("helper: a file last changed before this month still gives its days, outside the month", () => {
   const home = setup({});
   try {
-    const f = transcript(home, "old", [turn("2026-12-17T01:00:00Z", "gemini-4-neon-high", 4, 0, 0)]);
+    const f = transcript(home, "old", [turn("2026-11-20T01:00:00Z", "gemini-4-neon-high", 4, 0, 0)]);
     utimesSync(f, new Date("2026-11-30T00:00:00Z"), new Date("2026-11-30T00:00:00Z"));
-    assert.deepEqual(run(home).other.month, {});
+    const out = run(home);
+    assert.deepEqual(out.days["2026-11-20"].other, { "gemini-4-neon": { in: 4, cached: 0, out: 0 } });
+    assert.deepEqual(out.other.month, {});
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("helper: a conversation whose transcript is gone keeps its days from the cache", () => {
+  const home = setup({ aaa: { cloud_from: sec("2026-12-16T10:00:00Z"), quota_last: null, seen: 1 } });
+  try {
+    transcript(home, "aaa", [turn("2026-12-17T01:00:00Z", "gemini-4-neon-high", 100, 0, 3)]);
+    const first = run(home);
+    assert.deepEqual(first.days["2026-12-17"].cloud, { "gemini-4-neon": { in: 100, cached: 0, out: 3 } });
+    rmSync(join(home, ".gemini", "antigravity-cli", "brain", "aaa"), { recursive: true, force: true });
+    const again = run(home);
+    assert.deepEqual(again.days, first.days);
+    assert.deepEqual(again.cloud.month, first.cloud.month);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("helper: days before the 13-month window are dropped", () => {
+  const home = setup({});
+  try {
+    // Taipei: 2025-11-30T01:00Z is 30 Nov 2025 (out); 2025-11-30T17:00Z is 1 Dec 2025 (the window's first day).
+    transcript(home, "aaa", [turn("2025-11-30T01:00:00Z", "gemini-4-neon-high", 1, 0, 0), turn("2025-11-30T17:00:00Z", "gemini-4-neon-high", 2, 0, 0)]);
+    const out = run(home);
+    assert.equal(out.days["2025-11-30"], undefined);
+    assert.deepEqual(out.days["2025-12-01"].other, { "gemini-4-neon": { in: 2, cached: 0, out: 0 } });
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("helper: --tidy deletes pie files older than 7 days only", () => {
+  const home = setup({});
+  try {
+    const dir = join(home, "report");
+    mkdirSync(dir, { recursive: true });
+    const at = (name, daysAgo) => { const f = join(dir, name); writeFileSync(f, "<svg/>"); const t = new Date(NOW - daysAgo * 86400e3); utimesSync(f, t, t); };
+    at("pie-a.svg", 8); at("pie-b.svg", 1); at("other.svg", 8);
+    const r = spawnSync(process.execPath, [HELPER, "--cache", join(home, "usage-cache.json"), "--tidy", dir], { encoding: "utf8",
+      env: { ...process.env, HOME: home, USERPROFILE: home, TZ: "Asia/Taipei", HERDR_DOCK_NOW_MS: String(NOW) } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(readdirSync(dir).sort(), ["other.svg", "pie-b.svg"]);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 

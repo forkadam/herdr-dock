@@ -87,7 +87,7 @@ export function parseAgyUsageOutput(stdout) {
   try { d = JSON.parse(String(stdout ?? "").trim().split("\n").pop()); } catch { return null; }
   if (!isObj(d) || d.ok !== true) return null;
   const sums = (s) => isObj(s) && isObj(s.today) && isObj(s.month);
-  if (!sums(d.cloud) || !sums(d.other)) return null;
+  if (!sums(d.cloud) || !sums(d.other) || !isObj(d.days)) return null;
   if (![d.fetchedMs, d.monthStartsMs, d.todayEndsMs, d.monthEndsMs].every(Number.isFinite)) return null;
   return d;
 }

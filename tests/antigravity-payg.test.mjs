@@ -12,6 +12,7 @@ const usageOf = (over = {}) => ({
   monthStartsMs: Date.parse("2026-11-30T16:00:00Z"), todayEndsMs: Date.parse("2026-12-17T16:00:00Z"), monthEndsMs: Date.parse("2026-12-31T16:00:00Z"),
   cloud: { today: { "gemini-4-hydrogen": { in: 1e6, cached: 0, out: 0 } }, month: { f: { in: 1e6, cached: 0, out: 0 } } },
   other: { today: { "gemini-4-neon": { in: 1e6, cached: 0, out: 0 } }, month: {} },
+  days: {},
   ...over,
 });
 const RATES_F = (budget) => JSON.stringify({ rates: { f: { input: 10, cachedInput: 0, output: 1 } }, ...(budget ? { monthlyBudgetUsd: budget } : {}) });
@@ -116,6 +117,11 @@ test("parseAgyUsageOutput: the helper's last line; junk and ok:false are null", 
   assert.equal(parseAgyUsageOutput(""), null);
   assert.equal(parseAgyUsageOutput('{"ok":false,"error":"x"}'), null);
   assert.equal(parseAgyUsageOutput('{"ok":true}'), null); // no sums
+});
+
+test("parseAgyUsageOutput: no days → null", () => {
+  const { days, ...noDays } = usageOf();
+  assert.equal(parseAgyUsageOutput(JSON.stringify(noDays)), null);
 });
 
 test("withSpend: on the subscription the spend part isn't stale between the 10-minute sums", () => {
