@@ -2,7 +2,7 @@
 // Codex's (from its newest session log), each under its provider's icon.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { theme, shared, setShared, props, checking, home, appHome, readTextFile, watchFolder, exec, knownAgents, window } from "herdr";
+import { theme, shared, setShared, props, checking, home, appHome, readTextFile, writeTextFile, watchFolder, exec, knownAgents, notify, window } from "herdr";
 import { exitTitle, featureMode, focusedNow, iconRail, requestFocus } from "../_feature.js";
 import { parseStatusline } from "../../shared/claude.js";
 import { mergeClaude, parseUsageOutput } from "../../shared/claude-usage.js";
@@ -13,6 +13,7 @@ import { slashPath } from "../../shared/path.js";
 import { quotaGroups, iconBadge, topQuota, barLevel, setupNotice, agySetupNotice, agyCloudNotice, publishable } from "./view.js";
 import { AGY_CACHE_REL, parseAgyCache } from "../../shared/antigravity.js";
 import { agyUsageEveryMs, parseAgyUsageOutput, readRateSettings, withSpend } from "../../shared/antigravity-payg.js";
+import { alertToast, budgetAlerts, monthReport, reportShare } from "../../shared/quota-report.js";
 import { WARN, HIGH, groupHeaderEl, quotaRowEl } from "./draw.js";
 
 const REFRESH_MS = 30000;
@@ -23,6 +24,11 @@ const EMPTY_WATCH_MS = 1000;
 const TOP_KEY = "dock.quotas.top";
 // Quotas' readings for the bottom-bar strip (dock-limits): { claude, codex }, each publishable() or null.
 const READINGS_KEY = "dock.quotas.readings";
+// Antigravity's per-day history with its rates, limit and location, for Overview's quota report (quota-report.js
+// reportShare).
+const REPORT_KEY = "dock.quotas.agyReport";
+// Which of the monthly limit's thresholds were already announced (quota-report.js budgetAlerts), under the app home.
+const ALERTS_REL = "herdr-dock/agy-budget-alerts.json";
 // The tools whose status line feeds Quotas: where their settings live, the writer that line runs, how it's recognised,
 // the setup script's extra argument, and the self-check's wording.
 const TOOLS = {
@@ -282,12 +288,14 @@ export default class Quotas extends View {
     cx.spawn(async (cx) => {
       try {
         const root = slashPath(appHome());
-        const r = await exec("node", [`${root}/mods/dock-quotas/herdr-agy-usage.mjs`, "--cache", `${root}/herdr-dock/agy-usage-cache.json`], { timeout: 30000 });
+        const r = await exec("node", [`${root}/mods/dock-quotas/herdr-agy-usage.mjs`, "--cache", `${root}/herdr-dock/agy-usage-cache.json`,
+          "--tidy", `${root}/herdr-dock/report`], { timeout: 30000 });
         const usage = parseAgyUsageOutput(r.stdout);
         this.agyUsageError = usage ? null : (r.stdout || r.stderr || `exit ${r.code}`).trim().slice(0, 200);
         if (usage) this.agyUsage = usage;
         else console.log(`dock-quotas: Antigravity usage: ${(r.stdout || r.stderr || "").trim().slice(0, 200)}`);
         this.agySettings = readRateSettings(await readTextFile(`${root}/herdr-dock/antigravity.json`).catch(() => null));
+        if (usage) await this.afterAgyUsage(root, usage);
       } catch (e) {
         console.log(`dock-quotas: Antigravity usage failed: ${e}`);
         this.agyUsageError = String(e).slice(0, 200);
@@ -305,6 +313,26 @@ export default class Quotas extends View {
   // Written when any of p, stale, what or resetsMs changes,
   // and again once `at` is TOP_REFRESH_MS old (the 30 s timer calls this), so a reading that stops being
   // refreshed (this mod unmounted or stuck) ages out of the warnings after 120 s.
+  // After a good sum: share the history for Overview's report (when it changed), then check this month's spend against
+  // the limit and toast a threshold crossed for the first time this month. The state is written before the toast, so a
+  // failed write never repeats one.
+  async afterAgyUsage(root, usage) {
+    const share = reportShare(usage, this.agySettings, this.agyBase?.location ?? null);
+    const text = JSON.stringify(share);
+    if (text !== this.lastReport) { this.lastReport = text; setShared(REPORT_KEY, share); }
+    const budget = this.agySettings.budgetUsd;
+    if (!budget) return;
+    const path = `${root}/${ALERTS_REL}`;
+    const before = await readTextFile(path).catch(() => null);
+    let state = null;
+    try { state = before ? JSON.parse(before) : null; } catch { state = null; }
+    const usd = monthReport(usage.days, usage.month, share.rates, share.location, budget, usage.fetchedMs).usd;
+    const r = budgetAlerts(state ?? { month: null, budgetUsd: null, fired: [] }, usage.month, usd, budget);
+    if (JSON.stringify(r.state) === JSON.stringify(state)) return;
+    await writeTextFile(path, JSON.stringify(r.state) + "\n", before);
+    if (r.fire) notify(alertToast(r.fire, usd, budget));
+  }
+
   publishTop() {
     this.publishReadings();
     const now = Date.now();
