@@ -103,7 +103,9 @@ function main() {
   const status = readJson(STATUS);
   const sessions = isObj(status?.sessions) ? status.sessions : {};
   const prev = cacheFile ? readJson(cacheFile) : null;
-  const old = isObj(prev?.files) ? prev.files : {};
+  // Days are local: sums cached under another time zone are split again.
+  const tz = `${Intl.DateTimeFormat().resolvedOptions().timeZone}${now.getTimezoneOffset()}`;
+  const old = isObj(prev?.files) && prev.tz === tz ? prev.files : {};
   // Each conversation's attribution as this helper last saw it. The writer's record can be lost (two agy sessions
   // writing at once) or dropped (it keeps 200): its cloud spans are kept here, an open one as lasting until this run
   // (still on Google Cloud then), so turns already counted as cloud stay cloud.
@@ -149,7 +151,7 @@ function main() {
     try {
       mkdirSync(dirname(cacheFile), { recursive: true });
       const tmp = `${cacheFile}.${process.pid}.tmp`;
-      try { writeFileSync(tmp, JSON.stringify({ v: 1, files, records })); renameSync(tmp, cacheFile); } finally { try { rmSync(tmp, { force: true }); } catch {} }
+      try { writeFileSync(tmp, JSON.stringify({ v: 1, tz, files, records })); renameSync(tmp, cacheFile); } finally { try { rmSync(tmp, { force: true }); } catch {} }
     } catch { /* no cache this time: the next run reads the files again */ }
   }
   return { ok: true, fetchedMs: nowMs, today, month, monthStartsMs: monthStart.getTime(), todayEndsMs: todayEnd.getTime(), monthEndsMs: monthEnd.getTime(), ...out };

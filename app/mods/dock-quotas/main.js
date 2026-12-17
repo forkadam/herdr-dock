@@ -329,9 +329,15 @@ var DEFAULT_RATES = {
 var NON_GLOBAL_FACTOR = 1.1;
 var SPEND_STALE_MS = 10 * 6e4;
 var SPEND_IDLE_STALE_MS = 25 * 6e4;
+var AGY_USAGE_EVERY_MS = 6e4;
+var AGY_USAGE_IDLE_MS = 10 * 6e4;
+function agyUsageEveryMs(reading, usage) {
+  const busy = reading?.mode === "cloud" && (!usage || (reading.lastEventMs ?? Infinity) > usage.fetchedMs);
+  return busy ? AGY_USAGE_EVERY_MS : AGY_USAGE_IDLE_MS;
+}
 var isObj4 = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-var isRate = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
-var KINDS2 = ["input", "cachedInput", "output"];
+var isRate = (v, min0 = false) => typeof v === "number" && Number.isFinite(v) && (min0 ? v >= 0 : v > 0);
+var validRates = (r) => isObj4(r) && isRate(r.input) && isRate(r.output) && isRate(r.cachedInput, true);
 function readRateSettings(text) {
   const out = { rates: DEFAULT_RATES, budgetUsd: null, problem: null };
   if (text == null) return out;
@@ -346,8 +352,8 @@ function readRateSettings(text) {
   const rates = { ...DEFAULT_RATES };
   if (isObj4(d.rates)) {
     for (const [family, r] of Object.entries(d.rates)) {
-      if (isObj4(r) && KINDS2.every((k) => isRate(r[k]))) rates[family] = { input: r.input, cachedInput: r.cachedInput, output: r.output };
-      else problems.push(`rates.${family} needs input, cachedInput and output (USD per 1M tokens, 0 or more)`);
+      if (validRates(r)) rates[family] = { input: r.input, cachedInput: r.cachedInput, output: r.output };
+      else problems.push(`rates.${family} needs input and output above 0 and cachedInput 0 or more (USD per 1M tokens)`);
     }
   } else if ("rates" in d) problems.push("rates must be an object");
   let budgetUsd = null;
@@ -361,6 +367,7 @@ function costOf(tok, rates, location) {
   const factor = location && location !== "global" ? NON_GLOBAL_FACTOR : 1;
   const tokens = { in: 0, cached: 0, out: 0 };
   const unpriced = [];
+  const unpricedTokens = {};
   let usd = null;
   for (const [family, t] of Object.entries(tok ?? {})) {
     const n = { in: Number(t?.in) || 0, cached: Number(t?.cached) || 0, out: Number(t?.out) || 0 };
@@ -370,11 +377,12 @@ function costOf(tok, rates, location) {
     const r = rates?.[family];
     if (!r) {
       unpriced.push(family);
+      unpricedTokens[family] = n.in + n.cached + n.out;
       continue;
     }
     usd = (usd ?? 0) + (n.in * r.input + n.cached * r.cachedInput + n.out * r.output) / 1e6 * factor;
   }
-  return { usd, unpriced, tokens };
+  return { usd, unpriced, unpricedTokens, tokens };
 }
 function parseAgyUsageOutput(stdout) {
   let d;
@@ -411,7 +419,7 @@ function withSpend(reading, usage, settings, nowMs) {
   return {
     ...reading,
     windows: [...reading?.windows ?? [], ...spendWindows(usage, settings, reading?.location ?? null, nowMs)],
-    spend: { fetchedMs: usage.fetchedMs, stale: nowMs - usage.fetchedMs > (cloud ? SPEND_STALE_MS : SPEND_IDLE_STALE_MS), location: reading?.location ?? null, ratesProblem: settings?.problem ?? null }
+    spend: { fetchedMs: usage.fetchedMs, stale: nowMs - usage.fetchedMs > (agyUsageEveryMs(reading, usage) === AGY_USAGE_EVERY_MS ? SPEND_STALE_MS : SPEND_IDLE_STALE_MS), location: reading?.location ?? null, ratesProblem: settings?.problem ?? null }
   };
 }
 
@@ -440,7 +448,7 @@ function shortReset(resetsMs, nowMs) {
 }
 var tokensShort = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
 var tokenTotal = (t) => (t?.in ?? 0) + (t?.cached ?? 0) + (t?.out ?? 0);
-var costText = (c) => c.usd != null ? `$${c.usd.toFixed(2)}` : tokenTotal(c.tokens) ? `${tokensShort(tokenTotal(c.tokens))} tok` : "$0.00";
+var costText = (c) => c.usd != null ? `$${c.usd.toFixed(2)}${c.unpriced?.length ? "+" : ""}` : tokenTotal(c.tokens) ? `${tokensShort(tokenTotal(c.tokens))} tok` : "$0.00";
 function spendRow(usage, w, nowMs, provider) {
   const sp = usage.spend ?? {};
   const value = costText(w);
@@ -448,7 +456,7 @@ function spendRow(usage, w, nowMs, provider) {
   const pace = w.usedPercent != null && Number.isFinite(w.startsMs) && w.durationMs > 0 ? Math.max(0, Math.min(1, (nowMs - w.startsMs) / w.durationMs)) : null;
   const parts = [`${provider.title} \xB7 ${w.label}: ${value}${w.budgetUsd ? ` of $${w.budgetUsd} budget` : ""}`];
   if (tokenTotal(t)) parts.push(`${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`);
-  if (w.unpriced?.length) parts.push(`no rate for ${w.unpriced.join(", ")}`);
+  if (w.unpriced?.length) parts.push(`no rate for ${w.unpriced.map((fam) => `${fam} (${tokensShort(w.unpricedTokens?.[fam] ?? 0)} tok${w.usd != null ? ", not in the $" : ""})`).join(", ")}`);
   parts.push(`estimate at list prices (${sp.location ?? "global"}, ${PRICES_AS_OF})`);
   if (tokenTotal(w.other?.tokens)) parts.push(`not attributed: ${costText(w.other)}`);
   if (sp.ratesProblem) parts.push(sp.ratesProblem);
@@ -722,8 +730,6 @@ var TOOLS = {
 var CLI_EVERY_MS = 5 * 6e4;
 var TOP_REFRESH_MS = 55e3;
 var SETUP_CHECK_MS = 6e4;
-var AGY_USAGE_EVERY_MS = 6e4;
-var AGY_USAGE_IDLE_MS = 10 * 6e4;
 var Quotas = class extends View {
   init(_props, cx) {
     this.statusline = null;
@@ -945,8 +951,7 @@ var Quotas = class extends View {
         const reading = parseAgyCache(text, Date.now());
         this.agyBase = reading;
         this.agy = this.agyView(reading);
-        if (reading?.mode === "cloud") this.reloadAgyUsage(cx2, AGY_USAGE_EVERY_MS);
-        else if (reading?.cloudSeen) this.reloadAgyUsage(cx2, AGY_USAGE_IDLE_MS);
+        if (reading?.mode === "cloud" || reading?.cloudSeen) this.reloadAgyUsage(cx2, agyUsageEveryMs(reading, this.agyUsage));
         if (!reading) this.checkSetup(cx2, "agy");
       } catch (e) {
         console.log(`dock-quotas: Antigravity read failed: ${e}`);
