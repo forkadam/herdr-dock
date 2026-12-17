@@ -183,7 +183,14 @@ time, for the whole window (not per space or tab), so a page is never open twice
   switching is instant and a page keeps its scroll and state. The page shown is remembered per PC
   (`dock.page.active`), never in the config.
 - **Overview** (`dock-overview`) is the first page: every agent in every space, grouped by status (needs you
-  first), as cards; click one to go to it. Its Pages badge counts the agents that need you.
+  first), as cards; click one to go to it. Its Pages badge counts the agents that need you. Under the counts, the
+  **Quota report**: Claude and Codex in a line each (their windows' %), and Antigravity's estimated Google Cloud
+  spend for a month (‹ › steps between months; the last 13 are kept): the month's spend against your monthly limit
+  with its bar and "on pace for" the month-end amount, a column per day stacked by model (hover for the day's $ per
+  model; click one for that day), and a pie with a legend of each model's $ and % for the month or, with **Day**, the
+  day. Click the limit (or "Set a monthly limit") to type it; it is saved as `monthlyBudgetUsd` in
+  `<app home>/herdr-dock/antigravity.json`, which the Quotas month row uses too. A toast warns once a month at 80%
+  and again at 100% of it (remembered in `herdr-dock/agy-budget-alerts.json`; a new limit starts them again).
 - **Notes** (`dock-notes`) keeps quick notes and a to-do list as Markdown files in a folder you pick, for you and
   your agents. Its Pages badge is the number of open to-dos. See [Notes page](#notes-page).
 - **Kubernetes** (`dock-k8s`) shows a cluster's pods, deployments, events, pod logs, ConfigMaps and Secrets through `kubectl`, restarts a pod or a deployment and changes one ConfigMap or Secret value when you confirm it, with a
@@ -1239,7 +1246,8 @@ No Python is needed anywhere; everything runs on Node.
       and anything else on the project aren't in them.
     - **Rates and a budget** (optional, per PC): `<app home>/herdr-dock/antigravity.json`. A family given there
       replaces the built-in rate (USD per 1M tokens; input and output above 0, cachedInput 0 or more); with `monthlyBudgetUsd` the month row gets a bar and feeds the
-      bottom-bar warnings like any quota. A file Quotas can't use keeps the built-in rates and says why in the tooltip.
+      bottom-bar warnings like any quota, and the Overview quota report measures against it and toasts at 80% and 100%
+      (set it there by clicking the limit). A file Quotas can't use keeps the built-in rates and says why in the tooltip.
 
       ```json
       { "rates": { "gemini-4-neon": { "input": 3, "cachedInput": 0.15, "output": 15 } }, "monthlyBudgetUsd": 50 }

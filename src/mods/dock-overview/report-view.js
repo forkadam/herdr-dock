@@ -1,0 +1,86 @@
+// What Overview's quota report shows (pure; no host imports: node --test runs it). Its inputs: Quotas' shared
+// dock.quotas.agyReport (quota-report.js reportShare) and dock.quotas.readings, and the page's selection
+// sel = { month: "YYYY-MM" or null (follow the current month), mode: "month" | "day", day: "YYYY-MM-DD" or null
+// (today in the current month, else the month's last day with spend) }.
+import { dayReport, modelOrder, monthLabel, monthReport, monthsWithSpend } from "../../shared/quota-report.js";
+import { quotaGroups, stripItems } from "../dock-quotas/view.js";
+
+const pad = (n) => String(n).padStart(2, "0");
+const dayOf = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const currentMonth = (nowMs) => dayOf(new Date(nowMs)).slice(0, 7);
+const money = (usd) => `$${usd.toFixed(2)}`;
+const limitText = (usd) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
+
+export const defaultSel = () => ({ month: null, mode: "month", day: null });
+
+// The day Day mode shows when none was picked: today in the current month, else the month's last day with spend (its
+// last day when none).
+function dayFor(month, days, nowMs) {
+  if (month === currentMonth(nowMs)) return dayOf(new Date(nowMs));
+  const withSpend = Object.keys(days ?? {}).filter((d) => d.startsWith(month) && Object.keys(days[d]?.cloud ?? {}).length).sort();
+  if (withSpend.length) return withSpend[withSpend.length - 1];
+  const [y, m] = month.split("-").map(Number);
+  return `${month}-${pad(new Date(y, m, 0).getDate())}`;
+}
+
+// ‹ (dir -1, older) or › (dir 1, newer) among `months` (newest first); the whole month. Landing on the current month
+// follows it again; nothing that way: sel unchanged.
+export function stepMonth(sel, months, dir, nowMs) {
+  const shown = sel.month ?? currentMonth(nowMs);
+  const i = months.indexOf(shown);
+  const next = months[i - dir];
+  if (i < 0 || next === undefined) return sel;
+  return { month: next === currentMonth(nowMs) ? null : next, mode: "month", day: null };
+}
+
+// A day column clicked: that day, in Day mode.
+export const columnSel = (sel, day) => ({ month: sel.month, mode: "day", day });
+
+// Claude and Codex: one line each, their windows' short labels and %.
+function otherLines(readings, nowMs) {
+  return stripItems(quotaGroups({ claude: readings?.claude ?? null, codex: readings?.codex ?? null }, nowMs))
+    .map((g) => ({ id: g.id, title: g.title, items: g.items, text: g.items.map((i) => `${i.short} ${i.usage}`).join(" · ") }));
+}
+
+// -> { others, agy: null (no share) | { months, month, day, focus: { label, usd, models }, order, limit: { usd, text },
+// pace (0..1 or null), empty, fetchedMs, problem } }. months: newest first, the current month always in.
+export function reportView(share, readings, sel, nowMs) {
+  const others = otherLines(readings, nowMs);
+  if (!share?.days) return { others, agy: null };
+  const { days, rates, location, budgetUsd } = share;
+  const cur = currentMonth(nowMs);
+  const months = [...new Set([cur, ...monthsWithSpend(days)])].sort().reverse();
+  const shown = sel.month ?? cur;
+  const month = monthReport(days, shown, rates, location, budgetUsd, nowMs);
+  const day = sel.mode === "day" ? dayReport(days, sel.day ?? dayFor(shown, days, nowMs), rates, location) : null;
+  const focus = day ? { label: day.label, usd: day.usd, models: day.models } : { label: month.label, usd: month.usd, models: month.models };
+  const limit = budgetUsd ? { usd: budgetUsd, text: `${money(month.usd)} of ${limitText(budgetUsd)}` } : { usd: null, text: "Set a monthly limit" };
+  const empty = month.models.length ? null : `No Google Cloud spend in ${monthLabel(shown)}`;
+  // The limit bar's pace tick: how much of the current month has passed (local time); none for another month.
+  const [y, m] = shown.split("-").map(Number);
+  const from = new Date(y, m - 1, 1).getTime(), to = new Date(y, m, 1).getTime();
+  const pace = month.current ? (nowMs - from) / (to - from) : null;
+  return { others, agy: { months, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
+}
+
+// Overview's report commands (herdr-app do dock-overview.<name>; keys.json can bind them) -> { sel } (the new
+// selection), { edit: true | false } (open or close the limit field), or null (not one of them): report-older,
+// report-newer, report-month, report-day, report-col-<day of the month shown>, report-edit-limit, report-cancel-limit,
+// and report-limit-<amount> -> { limit: "<amount>" } (fill the limit field with it and save, as Enter does).
+export function reportCommand(sel, cmd, months, nowMs) {
+  if (cmd === "report-older") return { sel: stepMonth(sel, months, -1, nowMs) };
+  if (cmd === "report-newer") return { sel: stepMonth(sel, months, 1, nowMs) };
+  if (cmd === "report-month") return { sel: { ...sel, mode: "month", day: null } };
+  if (cmd === "report-day") return { sel: { ...sel, mode: "day" } };
+  if (cmd === "report-edit-limit") return { edit: true };
+  if (cmd === "report-cancel-limit") return { edit: false };
+  const limit = /^report-limit-(\d+(?:\.\d+)?)$/.exec(cmd ?? "");
+  if (limit) return { limit: limit[1] };
+  const col = /^report-col-(\d{1,2})$/.exec(cmd ?? "");
+  if (!col) return null;
+  const month = sel.month ?? currentMonth(nowMs);
+  const [y, m] = month.split("-").map(Number);
+  const n = Number(col[1]);
+  if (n < 1 || n > new Date(y, m, 0).getDate()) return null;
+  return { sel: columnSel(sel, `${month}-${pad(n)}`) };
+}

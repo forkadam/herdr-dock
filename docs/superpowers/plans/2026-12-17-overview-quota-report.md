@@ -149,7 +149,7 @@
 
 ### Task 7: Fallback polling (only if Task 5 Step 3 found Quotas stops while the left panel is collapsed)
 
-Result of the check: _to fill in Task 5_. If Quotas keeps running, skip this task.
+Result of the check (2026-12-17): Quotas keeps running with the left panel in `icons` and in `hidden` mode (dock.quotas.top.at refreshed 11 s and 22 s before each 150 s window ended). **Skipped.**
 
 **Files:**
 - Modify: `src/mods/dock-overview/main.js`; move the run-and-alert code from Task 5 into `src/mods/_agy-report.js` used by both mods.

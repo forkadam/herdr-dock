@@ -2,7 +2,7 @@
 // Codex's (from its newest session log), each under its provider's icon.
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { theme, shared, setShared, props, checking, home, appHome, readTextFile, writeTextFile, watchFolder, exec, knownAgents, notify, window } from "herdr";
+import { theme, shared, setShared, props, checking, home, appHome, readTextFile, writeTextFile, watchFolder, exec, knownAgents, nextCommand, notify, window } from "herdr";
 import { exitTitle, featureMode, focusedNow, iconRail, requestFocus } from "../_feature.js";
 import { parseStatusline } from "../../shared/claude.js";
 import { mergeClaude, parseUsageOutput } from "../../shared/claude-usage.js";
@@ -67,6 +67,14 @@ export default class Quotas extends View {
     this.codexNextAt = 0;
     // Claude reloads on every status-line write (the watch below) and on the timer; Codex only on the timer.
     cx.timer.every(REFRESH_MS, (cx) => { this.reload(cx); this.reloadCodex(cx); this.reloadCli(cx); this.reloadAgy(cx); });
+    // Commands (herdr-app do dock-quotas.<name>): reload-agy sums Antigravity's transcripts now and re-reads
+    // antigravity.json (Overview runs it after saving the monthly limit).
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c === "reload-agy") this.reloadAgyUsage(cx, 0);
+      }
+    });
     this.reloadCli(cx);
     this.reloadAgy(cx);
     // Antigravity's cache changes on every status-line update while agy runs: follow it (the timer covers a folder

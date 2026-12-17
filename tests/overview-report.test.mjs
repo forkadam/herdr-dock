@@ -1,0 +1,106 @@
+// src/mods/dock-overview/report-view.js: what Overview's quota report shows (pure), from Quotas' shared
+// dock.quotas.agyReport and dock.quotas.readings and the page's selection.
+process.env.TZ = "Asia/Taipei";
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DEFAULT_RATES } from "../src/shared/antigravity-payg.js";
+import { columnSel, defaultSel, reportCommand, reportView, stepMonth } from "../src/mods/dock-overview/report-view.js";
+
+const NOW = Date.parse("2026-12-17T02:00:00Z"); // 17 Dec, Taipei
+const JAN1 = Date.parse("2026-12-31T16:30:00Z"); // 1 Jan 2027, Taipei
+const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
+const T = (i, c, o) => ({ in: i, cached: c, out: o });
+const DAYS = {
+  "2026-12-01": { cloud: { "gemini-4-neon": T(1e6, 0, 0) }, other: {} },
+  "2026-12-17": { cloud: { "gemini-4-neon": T(0, 0, 1e6) }, other: {} },
+  "2026-11-05": { cloud: { "gemini-4-hydrogen": T(2e6, 0, 0) }, other: {} },
+  "2026-11-09": { cloud: { "gemini-4-hydrogen": T(1e6, 0, 0) }, other: {} },
+};
+const share = (over = {}) => ({ days: DAYS, rates: DEFAULT_RATES, budgetUsd: 300, location: "global", fetchedMs: NOW, problem: null, ...over });
+const READINGS = { claude: { source: "cli", plan: "team", fetchedMs: NOW, stale: false, windows: [
+  { kind: "five_hour", usedPercent: 42, resetsMs: NOW + 3600e3, durationMs: 5 * 3600e3 },
+  { kind: "weekly", usedPercent: 18, resetsMs: NOW + 2 * 86400e3, durationMs: 7 * 86400e3 }] } };
+
+test("defaultSel: follows the current month, whole month", () => {
+  assert.deepEqual(defaultSel(), { month: null, mode: "month", day: null });
+});
+
+test("reportView: the current month by default, today for Day", () => {
+  const v = reportView(share(), READINGS, defaultSel(), NOW);
+  assert.equal(v.agy.month.month, "2026-12");
+  assert.deepEqual(v.agy.months, ["2026-12", "2026-11"]);
+  assert.equal(v.agy.focus.label, "Dec 2026");
+  close(v.agy.focus.usd, 18);
+  const d = reportView(share(), READINGS, { month: null, mode: "day", day: null }, NOW);
+  assert.equal(d.agy.day.day, "2026-12-17");
+  assert.equal(d.agy.focus.label, "17 Dec");
+  close(d.agy.focus.usd, 15);
+});
+
+test("reportView: past midnight on the 31st the followed month moves on; a picked month stays", () => {
+  const followed = reportView(share(), READINGS, defaultSel(), JAN1);
+  assert.equal(followed.agy.month.month, "2027-01");
+  assert.equal(followed.agy.empty, "No Google Cloud spend in Jan 2027");
+  assert.deepEqual(followed.agy.months, ["2027-01", "2026-12", "2026-11"]);
+  const picked = reportView(share(), READINGS, { month: "2026-12", mode: "month", day: null }, JAN1);
+  assert.deepEqual([picked.agy.month.month, picked.agy.month.current, picked.agy.empty], ["2026-12", false, null]);
+});
+
+test("reportView: Day in a past month defaults to its last day with spend", () => {
+  const v = reportView(share(), READINGS, { month: "2026-11", mode: "day", day: null }, NOW);
+  assert.equal(v.agy.day.day, "2026-11-09");
+});
+
+test("stepMonth: only to months in the list; back to the current month follows it again", () => {
+  const months = ["2026-12", "2026-11"];
+  const older = stepMonth(defaultSel(), months, -1, NOW);
+  assert.deepEqual(older, { month: "2026-11", mode: "month", day: null });
+  assert.equal(stepMonth(older, months, -1, NOW), older); // no older month
+  assert.deepEqual(stepMonth(older, months, 1, NOW), { month: null, mode: "month", day: null });
+  assert.deepEqual(stepMonth(defaultSel(), months, 1, NOW), defaultSel()); // nothing newer
+});
+
+test("columnSel: a column picks its day", () => {
+  assert.deepEqual(columnSel({ month: null, mode: "month", day: null }, "2026-12-05", NOW), { month: null, mode: "day", day: "2026-12-05" });
+  assert.deepEqual(columnSel({ month: "2026-11", mode: "month", day: null }, "2026-11-05", NOW), { month: "2026-11", mode: "day", day: "2026-11-05" });
+});
+
+test("reportView: the limit line, and no limit", () => {
+  assert.equal(reportView(share(), READINGS, defaultSel(), NOW).agy.limit.text, "$18.00 of $300");
+  const none = reportView(share({ budgetUsd: null }), READINGS, defaultSel(), NOW).agy.limit;
+  assert.deepEqual(none, { usd: null, text: "Set a monthly limit" });
+});
+
+test("reportView: Claude and Codex as one line each; no share → no Antigravity part", () => {
+  const v = reportView(null, READINGS, defaultSel(), NOW);
+  assert.equal(v.agy, null);
+  assert.deepEqual(v.others.map((o) => [o.id, o.title, o.text]), [["claude", "Claude", "5h 42% · wk 18%"]]);
+});
+
+test("reportView: each model's colour index follows its rank over all days", () => {
+  const v = reportView(share(), READINGS, { month: "2026-11", mode: "month", day: null }, NOW);
+  assert.deepEqual(v.agy.order, ["gemini-4-neon", "gemini-4-hydrogen"]);
+});
+
+test("reportView: the limit bar's pace tick is how much of the current month has passed; none for a past month", () => {
+  const v = reportView(share(), READINGS, defaultSel(), NOW);
+  const start = Date.parse("2026-11-30T16:00:00Z"), end = Date.parse("2026-12-31T16:00:00Z");
+  close(v.agy.pace, (NOW - start) / (end - start));
+  assert.equal(reportView(share(), READINGS, { month: "2026-11", mode: "month", day: null }, NOW).agy.pace, null);
+});
+
+test("reportCommand: herdr-app do dock-overview.report-<…> moves the selection; others are not report commands", () => {
+  const months = ["2026-12", "2026-11"];
+  const sel = defaultSel();
+  assert.deepEqual(reportCommand(sel, "report-older", months, NOW), { sel: { month: "2026-11", mode: "month", day: null } });
+  assert.deepEqual(reportCommand(sel, "report-day", months, NOW), { sel: { month: null, mode: "day", day: null } });
+  assert.deepEqual(reportCommand({ month: null, mode: "day", day: "2026-12-05" }, "report-month", months, NOW), { sel: defaultSel() });
+  assert.deepEqual(reportCommand(sel, "report-col-5", months, NOW), { sel: { month: null, mode: "day", day: "2026-12-05" } });
+  assert.deepEqual(reportCommand({ month: "2026-11", mode: "month", day: null }, "report-col-30", months, NOW), { sel: { month: "2026-11", mode: "day", day: "2026-11-30" } });
+  assert.equal(reportCommand(sel, "report-col-32", months, NOW), null);
+  assert.deepEqual(reportCommand(sel, "report-edit-limit", months, NOW), { edit: true });
+  assert.deepEqual(reportCommand(sel, "report-cancel-limit", months, NOW), { edit: false });
+  assert.deepEqual(reportCommand(sel, "report-limit-300", months, NOW), { limit: "300" });
+  assert.deepEqual(reportCommand(sel, "report-limit-250.5", months, NOW), { limit: "250.5" });
+  assert.equal(reportCommand(sel, "something-else", months, NOW), null);
+});
