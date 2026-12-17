@@ -1203,6 +1203,28 @@ No Python is needed anywhere; everything runs on Node.
     herdr-statusline-setup.mjs --agy`. Not set up, Quotas says "Antigravity: status line not set up" with **Set up**.
   - **When it updates**: while an `agy` session runs (that's when agy runs its status line). Between sessions Quotas
     keeps the last reading, faded as stale after 15 minutes.
+  - **On a Google Cloud project** (agy's "Use a Google Cloud project" sign-in, billed per token through Vertex AI):
+    there is no quota, so the group shows the **estimated spend** instead: **today** and **month** in US dollars, under
+    "Google Cloud · est.". The old quota bars are hidden. How it works:
+    - The writer notes each event's mode (`quota`, `cloud` when an event has no quota and agy's `settings.json` has
+      `gcp.project`, or `none`), and per conversation (its id only) when the cloud mode began.
+    - Quotas runs `mods/dock-quotas/herdr-agy-usage.mjs` at most once a minute while agy is in the cloud mode. It sums
+      the tokens of this month's `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` by local
+      day and model family, keeping only numbers in `<app home>/herdr-dock/agy-usage-cache.json`. Turns of a
+      conversation the writer never saw in the cloud mode (older ones, subagents) count as "not attributed": shown in
+      the tooltip with their own estimate, not in the row.
+    - Prices: Vertex AI's Standard list prices for the Global endpoint as of 2026-12-16 (Gemini 4 Neon, Hydrogen,
+      Carbon, Argon), ×1.1 when `gcp.location` isn't `global`. A model with no rate shows tokens, never $0. Not priced:
+      cache writes (charged from 2027-01-12; the transcript doesn't log them) and any long-context surcharge.
+    - These are estimates from your own machine's transcripts, not billed amounts: other machines, the Antigravity app
+      and anything else on the project aren't in them.
+    - **Rates and a budget** (optional, per PC): `<app home>/herdr-dock/antigravity.json`. A family given there
+      replaces the built-in rate (USD per 1M tokens); with `monthlyBudgetUsd` the month row gets a bar and feeds the
+      bottom-bar warnings like any quota. A file Quotas can't use keeps the built-in rates and says why in the tooltip.
+
+      ```json
+      { "rates": { "gemini-4-neon": { "input": 3, "cachedInput": 0.15, "output": 15 } }, "monthlyBudgetUsd": 50 }
+      ```
 
 ## Known limitations
 

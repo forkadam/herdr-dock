@@ -184,3 +184,66 @@ test("topQuota: the highest window across providers, named, with its reset time"
     { p: 12, stale: false, what: "Claude weekly · Fable", resetsMs: null });
   assert.equal(topQuota({}, now), null);
 });
+
+// ---- Antigravity on a Google Cloud project: the spend rows (src/shared/antigravity-payg.js windows) ----
+import { readRateSettings, withSpend } from "../src/shared/antigravity-payg.js";
+
+const AGY = PROVIDERS.find((p) => p.id === "antigravity");
+const PNOW = Date.parse("2026-12-17T02:00:00Z");
+const spendUsage = (cloudMonth, otherToday = {}) => ({
+  ok: true, fetchedMs: PNOW, today: "2026-12-17", month: "2026-12",
+  monthStartsMs: Date.parse("2026-11-30T16:00:00Z"), todayEndsMs: Date.parse("2026-12-17T16:00:00Z"), monthEndsMs: Date.parse("2026-12-31T16:00:00Z"),
+  cloud: { today: { "gemini-4-neon": { in: 150608, cached: 1080814, out: 11838 } }, month: cloudMonth },
+  other: { today: otherToday, month: {} },
+});
+const CLOUD = { source: "agy-statusline", plan: null, mode: "cloud", location: "global", fetchedMs: PNOW, stale: false, windows: [] };
+const spendReading = (budget, cloudMonth = { "gemini-4-neon": { in: 1e6, cached: 0, out: 0 } }, otherToday = {}) =>
+  withSpend(CLOUD, spendUsage(cloudMonth, otherToday), readRateSettings(budget ? JSON.stringify({ monthlyBudgetUsd: budget }) : null), PNOW);
+
+test("quotaRows: spend rows show dollars, today and month, with the estimate in the tooltip", () => {
+  const [today, month] = quotaRows(spendReading(null, undefined, { "gemini-4-hydrogen": { in: 1e6, cached: 0, out: 0 } }), PNOW, AGY);
+  assert.deepEqual([today.kind, today.label, today.short, today.value, today.usage, today.percent, today.pace], ["spend", "today", "today", "$0.79", "$0.79", null, null]);
+  assert.equal(today.reset, "14h 0m".replace(" 0m", " 00m"));
+  assert.match(today.tooltip, /^Antigravity · today: \$0\.79 · 151k in \/ 1\.1M cached \/ 12k out · estimate at list prices \(global, 2026-12-16\) · not attributed: \$1\.50 · source: agy transcripts$/);
+  assert.deepEqual([month.label, month.short, month.value, month.percent], ["month", "mo", "$3.00", null]);
+  assert.doesNotMatch(month.tooltip, /budget|not attributed/);
+});
+
+test("quotaRows: a month budget gives the month row a % and a pace tick", () => {
+  const month = quotaRows(spendReading(50), PNOW, AGY)[1];
+  assert.equal(month.percent, 6);
+  assert.equal(month.usage, "$3.00");
+  assert.ok(Math.abs(month.pace - (PNOW - Date.parse("2026-11-30T16:00:00Z")) / (31 * 86400e3)) < 1e-12);
+  assert.match(month.tooltip, /month: \$3\.00 of \$50 budget/);
+});
+
+test("quotaRows: tokens with no rate show as tokens, never $0; nothing at all is $0.00", () => {
+  const month = quotaRows(spendReading(null, { "claude-x": { in: 1_200_000, cached: 0, out: 0 } }), PNOW, AGY)[1];
+  assert.equal(month.value, "1.2M tok");
+  assert.match(month.tooltip, /no rate for claude-x/);
+  assert.equal(quotaRows(spendReading(null, {}), PNOW, AGY)[1].value, "$0.00");
+});
+
+test("topQuota: a spend window counts only with a budget", () => {
+  assert.equal(topQuota({ antigravity: spendReading(null) }, PNOW), null);
+  const t = topQuota({ antigravity: spendReading(10, { "gemini-4-neon": { in: 3e6, cached: 0, out: 0 } }) }, PNOW);
+  assert.deepEqual([t.p, t.what], [90, "Antigravity month"]);
+});
+
+test("stripItems: spend items carry their kind; the group carries the estimate plan", () => {
+  const g = quotaGroups({ antigravity: spendReading(null) }, PNOW);
+  assert.equal(g[0].plan, "Google Cloud · est.");
+  assert.deepEqual(stripItems(g)[0].items.map((it) => [it.kind, it.short, it.usage]), [["spend", "today", "$0.79"], ["spend", "mo", "$3.00"]]);
+});
+
+import { agyCloudNotice } from "../src/mods/dock-quotas/view.js";
+
+test("agyCloudNotice: on a Google Cloud project with no sum yet, Quotas says why the group is missing", () => {
+  assert.equal(agyCloudNotice({ cloud: false, hasUsage: false, error: null }), null);
+  assert.equal(agyCloudNotice({ cloud: true, hasUsage: true, error: "x" }), null); // the rows show; a later failure only fades them
+  assert.deepEqual(agyCloudNotice({ cloud: true, hasUsage: false, error: null }),
+    { text: "Antigravity: adding up this month's transcripts…", tip: "agy bills a Google Cloud project: Quotas shows the estimated spend from its transcripts once they are added up." });
+  const failed = agyCloudNotice({ cloud: true, hasUsage: false, error: "no answer" });
+  assert.equal(failed.text, "Antigravity: couldn't add up the transcripts");
+  assert.match(failed.tip, /no answer/);
+});

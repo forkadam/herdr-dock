@@ -8,7 +8,7 @@ import { h_flex, v_flex, HoverCard } from "gpui-base";
 import { checking, knownAgents, shared, theme } from "herdr";
 import { barRow } from "../_bar.js";
 import { quotaGroups, stripItems } from "../dock-quotas/view.js";
-import { groupHeaderEl, levelColor, providerFace, quotaBar, quotaRowEl } from "../dock-quotas/draw.js";
+import { groupHeaderEl, hasBar, levelColor, providerFace, quotaBar, quotaRowEl } from "../dock-quotas/draw.js";
 
 const READINGS_KEY = "dock.quotas.readings";
 
@@ -29,7 +29,7 @@ export default class Limits extends View {
   item(t, it, key) {
     return h_flex().id(key).gap(5).flex_none().items_center().when(it.stale, (el) => el.opacity(0.55))
       .child(div().text_color(t.dim).child(it.short))
-      .child(quotaBar(t, it, 26))
+      .when(hasBar(it), (el) => el.child(quotaBar(t, it, 26)))
       .child(div().text_color(it.level === "ok" ? t.muted : levelColor(t, it.level)).child(it.usage ?? ""))
       .when(Boolean(it.reset), (el) => el.child(div().text_color(t.dim).child(`· ${it.reset}`)));
   }

@@ -292,6 +292,7 @@ test("deploy sets up Antigravity's status line too, when its folder exists", () 
     assert.deepEqual(s.trustedWorkspaces, ["/p"]);
     assert.equal(s.statusLine.command, agyWriterCommand(slashPath(join(tmp, "mods/dock-quotas/herdr-agy-statusline.mjs"))));
     assert.ok(existsSync(join(tmp, "mods/dock-quotas/herdr-agy-statusline.mjs")));
+    assert.ok(existsSync(join(tmp, "mods/dock-quotas/herdr-agy-usage.mjs")));
     assert.match(r.stdout, /Antigravity status line: /);
     // No Antigravity folder: nothing is created.
     const r2 = run(["--app-home", tmp], { DOCK_SKIP_CHECK: "1" });

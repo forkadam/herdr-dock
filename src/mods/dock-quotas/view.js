@@ -3,6 +3,7 @@
 // status-line cache (src/shared/claude.js) and Codex's session logs (src/shared/codex.js).
 import { formatPercent, formatAge, formatReset } from "../../shared/claude.js";
 import { paceOf, planLabel } from "../../shared/claude-usage.js";
+import { PRICES_AS_OF } from "../../shared/antigravity-payg.js";
 
 // Group order and names. `agent` is the program key in Herdr's agent table (knownAgents), for the icon.
 export const PROVIDERS = [
@@ -16,10 +17,10 @@ const LABELS = { five_hour: "5-hour", weekly: "weekly" };
 // Where a reading came from: the claude CLI (what /usage shows) overrides the provider's default source.
 const sourceOf = (usage, provider) => (usage.source === "cli" ? "Claude Code (/usage)" : provider.source);
 // A model's own weekly limit is "weekly · <model>"; a provider's other bucket (Antigravity's) carries its own label.
-const labelOf = (w) => (w.kind === "model" ? `weekly · ${w.label}` : w.kind === "bucket" ? w.label : LABELS[w.kind] ?? w.kind);
+const labelOf = (w) => (w.kind === "model" ? `weekly · ${w.label}` : w.kind === "bucket" || w.kind === "spend" ? w.label : LABELS[w.kind] ?? w.kind);
 // The strip's short label: 5h, wk, or the model's name.
 const SHORT = { five_hour: "5h", weekly: "wk" };
-const shortOf = (w) => (w.kind === "model" ? w.label : w.kind === "bucket" ? w.short ?? w.label : SHORT[w.kind] ?? w.kind);
+const shortOf = (w) => (w.kind === "model" ? w.label : w.kind === "bucket" || w.kind === "spend" ? w.short ?? w.label : SHORT[w.kind] ?? w.kind);
 
 const isReset = (w, nowMs) => Number.isFinite(nowMs) && Number.isFinite(w.resetsMs) && w.resetsMs <= nowMs;
 
@@ -34,6 +35,29 @@ export function shortReset(resetsMs, nowMs) {
   return `${m}m`;
 }
 
+// A token count, short: 950, 12k, 1.2M.
+const tokensShort = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+const tokenTotal = (t) => (t?.in ?? 0) + (t?.cached ?? 0) + (t?.out ?? 0);
+// What a cost reads as: dollars; tokens when none of them has a rate; $0.00 for nothing at all.
+const costText = (c) => (c.usd != null ? `$${c.usd.toFixed(2)}` : tokenTotal(c.tokens) ? `${tokensShort(tokenTotal(c.tokens))} tok` : "$0.00");
+
+// Antigravity's estimated spend on a Google Cloud project (antigravity-payg.js spendWindows): today and this month,
+// in dollars; with a monthly budget, the month has a bar and a pace tick.
+function spendRow(usage, w, nowMs, provider) {
+  const value = costText(w);
+  const t = w.tokens ?? {};
+  const pace = w.usedPercent != null && Number.isFinite(w.startsMs) && w.durationMs > 0 ? Math.max(0, Math.min(1, (nowMs - w.startsMs) / w.durationMs)) : null;
+  const parts = [`${provider.title} · ${w.label}: ${value}${w.budgetUsd ? ` of $${w.budgetUsd} budget` : ""}`];
+  if (tokenTotal(t)) parts.push(`${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`);
+  if (w.unpriced?.length) parts.push(`no rate for ${w.unpriced.join(", ")}`);
+  parts.push(`estimate at list prices (${usage.location ?? "global"}, ${PRICES_AS_OF})`);
+  if (tokenTotal(w.other?.tokens)) parts.push(`not attributed: ${costText(w.other)}`);
+  if (usage.ratesProblem) parts.push(usage.ratesProblem);
+  parts.push("source: agy transcripts");
+  return { kind: "spend", label: w.label, short: w.short, value, usage: value, detail: formatAge(nowMs - usage.fetchedMs), stale: Boolean(usage.stale),
+    tooltip: parts.join(" · "), percent: w.usedPercent ?? null, pace, reset: shortReset(w.resetsMs, nowMs) };
+}
+
 // One provider's reading -> rows { label, value, detail, stale, tooltip, percent, pace, usage, reset }. A row is drawn
 // on one line (label, bar, usage, reset); `detail` (reset and age, in full) goes in the tooltip. `pace` (0..1, or null): how
 // much of the window's time has passed, drawn as a tick on the bar (a bar past it is being used up too fast).
@@ -41,6 +65,7 @@ export function quotaRows(usage, nowMs, provider) {
   const age = formatAge(nowMs - usage.fetchedMs);
   const source = sourceOf(usage, provider);
   return usage.windows.map((w) => {
+    if (w.kind === "spend") return spendRow(usage, w, nowMs, provider);
     const label = labelOf(w);
     const short = shortOf(w);
     // Past its reset time, an old reading's % no longer applies.
@@ -161,7 +186,15 @@ export function stripItems(groups) {
     id: g.id, title: g.title, agent: g.agent, icon: g.icon ?? null, plan: g.plan ?? null,
     items: g.rows.map((r) => {
       const level = r.percent == null ? "ok" : barLevel(r.percent);
-      return { short: r.short, usage: r.usage, reset: level === "ok" ? null : r.reset ?? null, percent: r.percent, pace: r.pace, level, stale: r.stale, tooltip: r.tooltip };
+      return { kind: r.kind ?? null, short: r.short, usage: r.usage, reset: level === "ok" ? null : r.reset ?? null, percent: r.percent, pace: r.pace, level, stale: r.stale, tooltip: r.tooltip };
     }),
   }));
+}
+
+// Antigravity on a Google Cloud project before its first sum (herdr-agy-usage.mjs): a line saying why the group isn't
+// there yet, or that the sum failed. -> { text, tip } or null.
+export function agyCloudNotice({ cloud, hasUsage, error }) {
+  if (!cloud || hasUsage) return null;
+  if (error) return { text: "Antigravity: couldn't add up the transcripts", tip: `mods/dock-quotas/herdr-agy-usage.mjs: ${error}. Quotas tries again every minute.` };
+  return { text: "Antigravity: adding up this month's transcripts…", tip: "agy bills a Google Cloud project: Quotas shows the estimated spend from its transcripts once they are added up." };
 }

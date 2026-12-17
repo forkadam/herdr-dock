@@ -63,7 +63,7 @@ test("buildApp: writes every app/ file of the Global Constraints", () => {
   for (const p of [
     "layouts/herdr-dock.json", "keys.json", "VERSION.json",
     "mods/dock-core/source.json", "mods/dock-core/config.json", "mods/dock-core/VERSION.json",
-    "mods/dock-core/update-app.mjs", "mods/dock-quotas/herdr-statusline-cache.mjs",
+    "mods/dock-core/update-app.mjs", "mods/dock-quotas/herdr-statusline-cache.mjs", "mods/dock-quotas/herdr-agy-usage.mjs",
   ]) assert.ok(existsSync(join(one, p)), `missing ${p}`);
   for (const p of HAND) assert.ok(!existsSync(join(one, p)), `${p} is hand-written, not built`);
 

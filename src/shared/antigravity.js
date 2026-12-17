@@ -17,11 +17,19 @@ const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 // A bucket's length, from its name, for the pace tick.
 const durationOf = (key) => (/5h$/.test(key) ? 5 * HOUR : /weekly$/.test(key) ? 7 * 24 * HOUR : /daily$/.test(key) ? 24 * HOUR : null);
 
-// The cache's text -> a reading ({ source, plan, fetchedMs, stale, windows }) or null.
+// The cache's text -> a reading ({ source, plan, fetchedMs, stale, windows, mode, location }) or null. In mode "cloud"
+// (agy billed to a Google Cloud project: no quota) the old quota buckets are left out and the reading has no windows:
+// Quotas fills in the estimated spend (antigravity-payg.js).
 export function parseAgyCache(text, nowMs) {
   let d;
   try { d = JSON.parse(text); } catch { return null; }
-  if (!d || d.provider !== "antigravity" || !isNum(d.fetched_at_unix) || typeof d.buckets !== "object" || !d.buckets) return null;
+  if (!d || d.provider !== "antigravity") return null;
+  const location = typeof d.gcp_location === "string" ? d.gcp_location : null;
+  if (d.mode === "cloud" && isNum(d.last_event_unix)) {
+    const fetchedMs = d.last_event_unix * 1000;
+    return { source: "agy-statusline", plan: typeof d.plan === "string" && d.plan ? d.plan : null, fetchedMs, stale: nowMs - fetchedMs > AGY_STALE_MS, windows: [], mode: "cloud", location };
+  }
+  if (!isNum(d.fetched_at_unix) || typeof d.buckets !== "object" || !d.buckets) return null;
   const windows = [];
   const order = (k) => (k === "gemini-5h" ? 0 : k === "gemini-weekly" ? 1 : NAMED[k] ? 2 : 3);
   for (const key of Object.keys(d.buckets).sort((a, b) => order(a) - order(b) || a.localeCompare(b))) {
@@ -37,5 +45,6 @@ export function parseAgyCache(text, nowMs) {
   }
   if (!windows.length) return null;
   const fetchedMs = d.fetched_at_unix * 1000;
-  return { source: "agy-statusline", plan: typeof d.plan === "string" && d.plan ? d.plan : null, fetchedMs, stale: nowMs - fetchedMs > AGY_STALE_MS, windows };
+  return { source: "agy-statusline", plan: typeof d.plan === "string" && d.plan ? d.plan : null, fetchedMs, stale: nowMs - fetchedMs > AGY_STALE_MS, windows,
+    mode: typeof d.mode === "string" ? d.mode : "quota", location };
 }

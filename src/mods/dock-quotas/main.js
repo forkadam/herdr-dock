@@ -10,8 +10,9 @@ import { codexSessionDirs, parseCodexUsage, pickNewestUsage } from "../../shared
 import { AGY_MARK, WRITER_MARK, scriptPaths, statuslinePlan } from "../../shared/statusline.js";
 import { listDirCommand, listFilesByTimeCommand, parseFileListing, rateLimitLinesCommand } from "../../shared/platform.js";
 import { slashPath } from "../../shared/path.js";
-import { quotaGroups, iconBadge, topQuota, barLevel, setupNotice, agySetupNotice, publishable } from "./view.js";
+import { quotaGroups, iconBadge, topQuota, barLevel, setupNotice, agySetupNotice, agyCloudNotice, publishable } from "./view.js";
 import { AGY_CACHE_REL, parseAgyCache } from "../../shared/antigravity.js";
+import { parseAgyUsageOutput, readRateSettings, withSpend } from "../../shared/antigravity-payg.js";
 import { WARN, HIGH, groupHeaderEl, quotaRowEl } from "./draw.js";
 
 const REFRESH_MS = 30000;
@@ -34,6 +35,8 @@ const CLI_EVERY_MS = 5 * 60e3;
 const TOP_REFRESH_MS = 55000;
 // With no Claude reading, the status-line self-check runs at most this often (and right after Set up).
 const SETUP_CHECK_MS = 60000;
+// Antigravity on a Google Cloud project: its transcripts are summed (herdr-agy-usage.mjs) at most this often.
+const AGY_USAGE_EVERY_MS = 60e3;
 
 export default class Quotas extends View {
   init(_props, cx) {
@@ -44,7 +47,12 @@ export default class Quotas extends View {
     this.icons = {}; // agent key -> { icon, tint } from Herdr's agent table
     // The status-line self-checks, per tool (TOOLS): Claude Code's and Antigravity's.
     this.setups = { claude: { state: null, busy: false, error: null, nextAt: 0 }, agy: { state: null, busy: false, error: null, nextAt: 0 } };
-    this.agy = null; // Antigravity's reading (its status-line cache)
+    this.agy = null; // Antigravity's reading (its status-line cache; on a Google Cloud project, with the spend rows)
+    this.agyCloud = null; // the status-line reading while agy bills a Google Cloud project (mode "cloud"), else null
+    this.agyUsage = null; // the last good transcript sums (herdr-agy-usage.mjs); kept when a run fails
+    this.agySettings = readRateSettings(null); // <app home>/herdr-dock/antigravity.json: rates, monthly budget
+    this.agyUsageAt = 0;
+    this.agyUsageError = null; // why the last run gave no sums, or null
     if (checking()) return;
     cx.spawn(async (cx) => {
       try {
@@ -243,12 +251,49 @@ export default class Quotas extends View {
     cx.spawn(async (cx) => {
       try {
         const text = await readTextFile(`${slashPath(home())}/${AGY_CACHE_REL}`).catch(() => null);
-        this.agy = parseAgyCache(text, Date.now());
-        if (!this.agy) this.checkSetup(cx, "agy");
+        const reading = parseAgyCache(text, Date.now());
+        this.agyCloud = reading?.mode === "cloud" ? reading : null;
+        this.agy = this.agyView(reading);
+        if (this.agyCloud) this.reloadAgyUsage(cx);
+        if (!reading) this.checkSetup(cx, "agy");
       } catch (e) {
         console.log(`dock-quotas: Antigravity read failed: ${e}`);
       } finally {
         this.agyReading = false;
+        this.publishTop();
+        cx.notify();
+      }
+    });
+  }
+
+  // What Quotas shows for Antigravity: its quota reading, or on a Google Cloud project the spend rows (none until the
+  // first sum arrives, so the group stays hidden rather than showing the old quota).
+  agyView(reading) {
+    if (reading?.mode !== "cloud") return reading;
+    return this.agyUsage ? withSpend(reading, this.agyUsage, this.agySettings, Date.now()) : reading;
+  }
+
+  // Antigravity's tokens this month from its transcripts (herdr-agy-usage.mjs, shipped in this mod), and the rates
+  // file. One run at a time, at most every AGY_USAGE_EVERY_MS. A failed run keeps the last sums (they go stale).
+  reloadAgyUsage(cx) {
+    if (this.agyUsageRunning || Date.now() - this.agyUsageAt < AGY_USAGE_EVERY_MS) return;
+    this.agyUsageRunning = true;
+    this.agyUsageAt = Date.now();
+    cx.spawn(async (cx) => {
+      try {
+        const root = slashPath(appHome());
+        const r = await exec("node", [`${root}/mods/dock-quotas/herdr-agy-usage.mjs`, "--cache", `${root}/herdr-dock/agy-usage-cache.json`], { timeout: 30000 });
+        const usage = parseAgyUsageOutput(r.stdout);
+        this.agyUsageError = usage ? null : (r.stdout || r.stderr || `exit ${r.code}`).trim().slice(0, 200);
+        if (usage) this.agyUsage = usage;
+        else console.log(`dock-quotas: Antigravity usage: ${(r.stdout || r.stderr || "").trim().slice(0, 200)}`);
+        this.agySettings = readRateSettings(await readTextFile(`${root}/herdr-dock/antigravity.json`).catch(() => null));
+      } catch (e) {
+        console.log(`dock-quotas: Antigravity usage failed: ${e}`);
+        this.agyUsageError = String(e).slice(0, 200);
+      } finally {
+        this.agyUsageRunning = false;
+        if (this.agyCloud) this.agy = this.agyView(this.agyCloud);
         this.publishTop();
         cx.notify();
       }
@@ -345,12 +390,16 @@ export default class Quotas extends View {
     const groups = quotaGroups({ claude: this.claude(), codex: this.codex, antigravity: this.agy }, Date.now());
     const setup = this.setupRow(t, "claude");
     const agySetup = this.setupRow(t, "agy");
+    const cloud = agyCloudNotice({ cloud: Boolean(this.agyCloud), hasUsage: Boolean(this.agyUsage), error: this.agyUsageError });
+    const cloudRow = cloud && div().id("quota-agy-cloud").px(16).py(4).flex_none().truncate().text_size(12)
+      .text_color(this.agyUsageError ? (t.blocked ?? HIGH) : t.muted).tooltip(cloud.tip).child(cloud.text);
     let n = 0;
     return v_flex().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13)
       .child(this.header(t, null, focusedNow(myId, props()?.dockRegion)))
       .child(v_flex().id("dock-quotas-list").flex_1().min_h(0).overflow_y_scrollbar()
       .when(Boolean(setup), (el) => el.child(setup))
       .when(Boolean(agySetup), (el) => el.child(agySetup))
+      .when(Boolean(cloudRow), (el) => el.child(cloudRow))
       .when(!groups.length && !setup, (el) => el.child(div().px(16).py(4).text_size(12).text_color(t.dim)
         .tooltip("Claude: arrives after a Claude Code reply. Codex: use it once.")
         .child("no usage recorded yet")))
