@@ -479,7 +479,8 @@ function spendRow(usage, w, nowMs, provider) {
     reset: shortReset(w.resetsMs, nowMs)
   };
 }
-var rateText = (r) => `$${Number(r.toFixed(3)) === Number(r.toFixed(2)) ? r.toFixed(2) : r.toFixed(3)}`;
+var rateText = (r) => `$${Number(r.toFixed(3)) === Number(r.toFixed(2)) ? r.toFixed(2) : r.toFixed(3)}/1M`;
+var tokensExact = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 var modelShort = (family) => family.replace(/^gemini-4-/, "");
 function spendModelRows(usage, w) {
   const sp = usage.spend ?? {};
@@ -489,14 +490,14 @@ function spendModelRows(usage, w) {
   return used.map(([family, f]) => {
     const t = f.tokens;
     const value = f.usd != null ? `$${f.usd.toFixed(2)}` : `${tokensShort(tokenTotal(t))} tok`;
-    const part = (n, kind, rate) => `${tokensShort(n)} ${kind} \xD7 ${rateText(rate)} = $${(n * rate / 1e6 * f.factor).toFixed(2)}`;
+    const part = (n, kind, rate) => `${tokensExact(n)} ${kind} \xD7 ${rateText(rate)} = $${(n * rate / 1e6 * f.factor).toFixed(2)}`;
     const tooltip = f.rate ? [
       `${family} \xB7 ${w.label}: ${value}`,
       part(t.in, "in", f.rate.input),
       part(t.cached, "cached", f.rate.cachedInput),
       part(t.out, "out", f.rate.output),
       ...f.factor !== 1 ? [`\xD7${f.factor} outside global`] : [],
-      `$ per 1M tokens, ${where}, list prices ${PRICES_AS_OF}`
+      `${where}, list prices ${PRICES_AS_OF}`
     ].join(" \xB7 ") : `${family} \xB7 ${w.label}: ${value} \xB7 no rate for it \xB7 ${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`;
     return {
       kind: "spend-model",

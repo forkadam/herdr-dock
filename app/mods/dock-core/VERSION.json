@@ -1,8 +1,8 @@
 {
   "repo": "forkadam/herdr-dock",
   "branch": "main",
-  "version": "4d45a32e9f4d",
-  "source": "fa4dcf1",
+  "version": "60f8fc2260b4",
+  "source": "f0feea5",
   "mods": [
     "dock-agents",
     "dock-attention",
