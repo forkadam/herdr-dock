@@ -258,3 +258,18 @@ test("writer: each conversation keeps its Google Cloud spans, closed by a quota 
     assert.equal(s.cloud_from, s.spans[0][0]); // the first cloud event, as before
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("writer: the Google Cloud location is kept when gcp leaves settings.json (switching back), so the month isn't repriced", () => {
+  const home = mkdtempSync(join(tmpdir(), "agy-"));
+  try {
+    setGcp(home, { project: "proj-x", location: "us-central1" });
+    write(home, cloudEvent("c1"));
+    assert.equal(cacheOf(home).gcp_location, "us-central1");
+    setGcp(home, null);
+    write(home, quotaEvent("c1"));
+    assert.equal(cacheOf(home).gcp_location, "us-central1");
+    setGcp(home, { project: "proj-x", location: "global" });
+    write(home, cloudEvent("c1"));
+    assert.equal(cacheOf(home).gcp_location, "global"); // a project in settings names the location again
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

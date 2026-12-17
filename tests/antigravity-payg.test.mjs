@@ -1,8 +1,8 @@
 // Antigravity on a Google Cloud project: list prices, the rates file, and the spend windows Quotas draws
 // (src/shared/antigravity-payg.js).
 import test from "node:test";
-import { CLOUD_PLAN } from "../src/shared/antigravity.js";
 import assert from "node:assert/strict";
+import { CLOUD_PLAN } from "../src/shared/antigravity.js";
 import { DEFAULT_RATES, NON_GLOBAL_FACTOR, PRICES_AS_OF, SPEND_STALE_MS, costOf, familyOf, parseAgyUsageOutput, readRateSettings, spendWindows, withSpend } from "../src/shared/antigravity-payg.js";
 
 const NOW = Date.parse("2026-12-17T02:00:00Z");

@@ -110,7 +110,7 @@ function withSections(reading, rows) {
   if (!spend.length || !quota.length) return rows;
   const section = (label, tooltip) => ({ kind: "section", label, short: null, value: "", usage: null, detail: "", stale: false, tooltip, percent: null, pace: null, reset: null });
   return [
-    section(planLabel(reading.quotaPlan) ?? "Subscription", "The subscription's quota; it refills only while the subscription is in use"),
+    section(planLabel(reading.quotaPlan) ?? "Subscription", "The subscription's quota as last seen while it was in use (agy reports it only then)"),
     ...quota,
     section("Google Cloud", "Estimated spend billed to the Google Cloud project this month"),
     ...spend,

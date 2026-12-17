@@ -297,3 +297,8 @@ test("topQuota: a fresh window wins over a higher stale one (an old Starter read
   // Only stale ones: the highest, marked stale.
   assert.deepEqual([topQuota({ antigravity: agy }, PNOW).p, topQuota({ antigravity: agy }, PNOW).stale], [98, true]);
 });
+
+test("quotaGroups: the subscription's section line says its quota was last seen while it was in use", () => {
+  const section = quotaGroups({ antigravity: both() }, PNOW)[0].rows[0];
+  assert.equal(section.tooltip, "The subscription's quota as last seen while it was in use (agy reports it only then)");
+});
