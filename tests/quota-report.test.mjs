@@ -4,7 +4,7 @@ process.env.TZ = "Asia/Taipei";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_RATES } from "../src/shared/antigravity-payg.js";
-import { alertToast, budgetAlerts, dayReport, modelOrder, monthReport, monthsWithSpend, parseLimit, periodSpend, pieKey, pieSlices, pieSvg, reportShare, withLimit } from "../src/shared/quota-report.js";
+import { alertToast, budgetAlerts, dayReport, modelOrder, monthReport, monthsWithSpend, parseLimit, periodSpend, pieKey, pieNeedsWrite, pieSlices, pieSvg, reportShare, withLimit } from "../src/shared/quota-report.js";
 
 const NOW = Date.parse("2026-12-17T02:00:00Z"); // 10:00 on 17 Dec in Taipei
 const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
@@ -180,4 +180,10 @@ test("pieKey: 8 hex chars, the same for the same pie, another for a changed shar
   assert.equal(pieKey(a, 140), pieKey(a.map((x) => ({ ...x })), 140));
   assert.notEqual(pieKey(a, 140), pieKey([{ ...a[0], share: 0.752 }, { ...a[1], share: 0.248 }], 140));
   assert.notEqual(pieKey(a, 140), pieKey(a, 120));
+});
+
+test("pieNeedsWrite: a pie not written yet, or written over a day ago (the helper deletes them after 7 days)", () => {
+  assert.equal(pieNeedsWrite(undefined, NOW), true);
+  assert.equal(pieNeedsWrite(NOW - 23 * 3600e3, NOW), false);
+  assert.equal(pieNeedsWrite(NOW - 25 * 3600e3, NOW), true);
 });

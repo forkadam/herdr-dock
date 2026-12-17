@@ -7,7 +7,7 @@ import * as fs from "fs/promises";
 import { agents, appHome, checking, nextCommand, readTextFile, run, setShared, shared, theme, writeTextFile } from "herdr";
 import { showTerminal } from "../_page.js";
 import { slashPath } from "../../shared/path.js";
-import { parseLimit, pieKey, pieSlices, pieSvg, withLimit } from "../../shared/quota-report.js";
+import { parseLimit, pieKey, pieNeedsWrite, pieSlices, pieSvg, withLimit } from "../../shared/quota-report.js";
 import { STATUS_ORDER, STATUS_TITLE, overviewModel } from "./view.js";
 import { columnSel, defaultSel, reportCommand, reportView, stepMonth } from "./report-view.js";
 import { PIE_PX, modelColors, reportEl } from "./report.js";
@@ -25,7 +25,7 @@ export default class Overview extends View {
     this.width = null;
     this.editing = false;
     this.limitError = null;
-    this.pies = new Set(); // pie keys written this session
+    this.pies = new Map(); // pie key -> when this session wrote it
     this.pieWriting = null;
     this.limitInput = InputState.new({ placeholder: "e.g. 300" });
     this.limitInput.on("submit", (_e, cx) => this.saveLimit(cx));
@@ -85,8 +85,8 @@ export default class Overview extends View {
     if (!slices.length) return null;
     const key = pieKey(slices, PIE_PX);
     const rel = `${PIE_REL}/pie-${key}.svg`;
-    if (this.pies.has(key)) return rel;
-    if (this.pieWriting !== key && !checking()) {
+    const written = this.pies.get(key);
+    if (pieNeedsWrite(written, Date.now()) && this.pieWriting !== key && !checking()) {
       this.pieWriting = key;
       const svgText = pieSvg(slices, PIE_PX, t.surface ?? t.chrome ?? t.background);
       cx.spawn(async (cx) => {
@@ -94,12 +94,12 @@ export default class Overview extends View {
           const dir = `${slashPath(appHome())}/${PIE_REL}`;
           await fs.mkdir(dir, { recursive: true });
           await fs.writeFile(`${dir}/pie-${key}.svg`, svgText);
-          this.pies.add(key);
+          this.pies.set(key, Date.now());
         } catch (e) { console.log(`dock-overview: pie not written: ${e}`); }
         finally { if (this.pieWriting === key) this.pieWriting = null; cx.notify(); }
       });
     }
-    return null;
+    return written != null ? rel : null;
   }
 
   reportUi(t, v, cx) {

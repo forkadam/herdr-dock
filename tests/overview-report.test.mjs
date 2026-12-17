@@ -104,3 +104,15 @@ test("reportCommand: herdr-app do dock-overview.report-<…> moves the selection
   assert.deepEqual(reportCommand(sel, "report-limit-250.5", months, NOW), { limit: "250.5" });
   assert.equal(reportCommand(sel, "something-else", months, NOW), null);
 });
+
+test("reportView: sums older than 25 minutes are marked stale with their time", () => {
+  const fresh = reportView(share({ fetchedMs: NOW - 24 * 60e3 }), READINGS, defaultSel(), NOW).agy;
+  assert.deepEqual([fresh.stale, fresh.asOf], [false, "09:36"]);
+  const old = reportView(share({ fetchedMs: NOW - 26 * 60e3 }), READINGS, defaultSel(), NOW).agy;
+  assert.deepEqual([old.stale, old.asOf], [true, "09:34"]);
+});
+
+test("reportView: a day picked in the followed month doesn't outlive it (new month: its own day)", () => {
+  const v = reportView(share(), READINGS, { month: null, mode: "day", day: "2026-12-31" }, JAN1);
+  assert.deepEqual([v.agy.month.month, v.agy.day.day], ["2027-01", "2027-01-01"]);
+});

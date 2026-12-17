@@ -126,6 +126,8 @@ export function reportEl(t, v, ui) {
     .when(Boolean(a), (el) => el
       .child(h_flex().gap(8).items_center()
         .child(div().text_size(12.5).font_medium().text_color(t.muted).child("Antigravity · Google Cloud · est."))
+        .when(a.stale, (h) => h.child(div().text_size(11).text_color(t.working).tooltip("Quotas hasn't summed Antigravity's transcripts for a while; these figures may be behind")
+          .child(`stale · as of ${a.asOf}`)))
         .when(Boolean(a.problem), (h) => h.child(div().text_size(11).text_color(t.working).tooltip(a.problem).child("rates problem"))))
       .child(limitLine(t, a, ui))
       .child(a.empty

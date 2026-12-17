@@ -161,3 +161,7 @@ export function pieKey(slices, size) {
   for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
   return h.toString(16).padStart(8, "0");
 }
+
+// A pie shown for days on end is written again daily, so the helper's 7-day tidy (by file age) never takes one in use.
+export const PIE_REWRITE_MS = 86400e3;
+export const pieNeedsWrite = (writtenMs, nowMs) => writtenMs == null || nowMs - writtenMs > PIE_REWRITE_MS;

@@ -4,6 +4,7 @@
 // (today in the current month, else the month's last day with spend) }.
 import { dayReport, modelOrder, monthLabel, monthReport, monthsWithSpend } from "../../shared/quota-report.js";
 import { quotaGroups, stripItems } from "../dock-quotas/view.js";
+import { SPEND_IDLE_STALE_MS } from "../../shared/antigravity-payg.js";
 
 const pad = (n) => String(n).padStart(2, "0");
 const dayOf = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -43,7 +44,7 @@ function otherLines(readings, nowMs) {
 }
 
 // -> { others, agy: null (no share) | { months, month, day, focus: { label, usd, models }, order, limit: { usd, text },
-// pace (0..1 or null), empty, fetchedMs, problem } }. months: newest first, the current month always in.
+// pace (0..1 or null), empty, stale, asOf ("HH:MM" of the sums), fetchedMs, problem } }. months: newest first, the current month always in.
 export function reportView(share, readings, sel, nowMs) {
   const others = otherLines(readings, nowMs);
   if (!share?.days) return { others, agy: null };
@@ -52,7 +53,9 @@ export function reportView(share, readings, sel, nowMs) {
   const months = [...new Set([cur, ...monthsWithSpend(days)])].sort().reverse();
   const shown = sel.month ?? cur;
   const month = monthReport(days, shown, rates, location, budgetUsd, nowMs);
-  const day = sel.mode === "day" ? dayReport(days, sel.day ?? dayFor(shown, days, nowMs), rates, location) : null;
+  // A picked day outside the month shown (the followed month moved on) gives way to that month's own day.
+  const picked = sel.day && sel.day.startsWith(shown) ? sel.day : null;
+  const day = sel.mode === "day" ? dayReport(days, picked ?? dayFor(shown, days, nowMs), rates, location) : null;
   const focus = day ? { label: day.label, usd: day.usd, models: day.models } : { label: month.label, usd: month.usd, models: month.models };
   const limit = budgetUsd ? { usd: budgetUsd, text: `${money(month.usd)} of ${limitText(budgetUsd)}` } : { usd: null, text: "Set a monthly limit" };
   const empty = month.models.length ? null : `No Google Cloud spend in ${monthLabel(shown)}`;
@@ -60,7 +63,12 @@ export function reportView(share, readings, sel, nowMs) {
   const [y, m] = shown.split("-").map(Number);
   const from = new Date(y, m - 1, 1).getTime(), to = new Date(y, m, 1).getTime();
   const pace = month.current ? (nowMs - from) / (to - from) : null;
-  return { others, agy: { months, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
+  // Quotas sums at least every 10 minutes while it has Google Cloud spend to show: older sums are stale (as Quotas
+  // marks its own rows), and the report says from when.
+  const at = new Date(share.fetchedMs);
+  const asOf = `${pad(at.getHours())}:${pad(at.getMinutes())}`;
+  const stale = nowMs - share.fetchedMs > SPEND_IDLE_STALE_MS;
+  return { others, agy: { months, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
 }
 
 // Overview's report commands (herdr-app do dock-overview.<name>; keys.json can bind them) -> { sel } (the new

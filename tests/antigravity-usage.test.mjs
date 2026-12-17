@@ -210,3 +210,15 @@ test("helper: a change of time zone splits the days again instead of reusing the
     assert.deepEqual(JSON.parse(r.stdout.trim().split("\n").pop()).cloud.today, {}); // the 17th in UTC: that turn was yesterday
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("helper: after a time-zone change a conversation whose transcript is gone keeps its days", () => {
+  const home = setup({ aaa: { cloud_from: sec("2026-12-16T10:00:00Z"), quota_last: null, seen: 1 } });
+  try {
+    transcript(home, "aaa", [turn("2026-12-17T01:00:00Z", "gemini-4-neon-high", 100, 0, 3)]);
+    const first = run(home);
+    rmSync(join(home, ".gemini", "antigravity-cli", "brain", "aaa"), { recursive: true, force: true });
+    const r = spawnSync(process.execPath, [HELPER, "--cache", join(home, "usage-cache.json")], { encoding: "utf8",
+      env: { ...process.env, HOME: home, USERPROFILE: home, TZ: "Asia/Tokyo", HERDR_DOCK_NOW_MS: String(NOW) } });
+    assert.deepEqual(JSON.parse(r.stdout.trim().split("\n").pop()).days, first.days);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
