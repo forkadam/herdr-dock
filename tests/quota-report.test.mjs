@@ -4,7 +4,7 @@ process.env.TZ = "Asia/Taipei";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_RATES } from "../src/shared/antigravity-payg.js";
-import { dayReport, modelOrder, monthReport, monthsWithSpend, periodSpend, reportShare } from "../src/shared/quota-report.js";
+import { alertToast, budgetAlerts, dayReport, modelOrder, monthReport, monthsWithSpend, parseLimit, periodSpend, reportShare, withLimit } from "../src/shared/quota-report.js";
 
 const NOW = Date.parse("2026-12-17T02:00:00Z"); // 10:00 on 17 Dec in Taipei
 const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
@@ -84,4 +84,63 @@ test("reportShare: what Quotas shares for the report", () => {
   const usage = { fetchedMs: NOW, days: DAYS };
   const settings = { rates: DEFAULT_RATES, budgetUsd: 300, problem: null };
   assert.deepEqual(reportShare(usage, settings, "global"), { days: DAYS, rates: DEFAULT_RATES, budgetUsd: 300, location: "global", fetchedMs: NOW, problem: null });
+});
+
+// ---- the monthly limit and its alerts ----
+test("parseLimit: a positive amount, with or without $ and spaces", () => {
+  assert.equal(parseLimit("300"), 300);
+  assert.equal(parseLimit("$300"), 300);
+  assert.equal(parseLimit(" 300.50 "), 300.5);
+});
+
+test("parseLimit: junk, zero, negative and empty are refused", () => {
+  for (const s of ["abc", "0", "-5", "", "  ", "$", "30x"]) assert.equal(parseLimit(s), null, s);
+});
+
+test("withLimit: sets monthlyBudgetUsd and keeps every other key", () => {
+  const text = '{"rates":{"x":{"input":1,"cachedInput":0,"output":2}},"note":"mine"}';
+  assert.deepEqual(JSON.parse(withLimit(text, 300).text), { rates: { x: { input: 1, cachedInput: 0, output: 2 } }, note: "mine", monthlyBudgetUsd: 300 });
+  assert.deepEqual(JSON.parse(withLimit(null, 250).text), { monthlyBudgetUsd: 250 });
+});
+
+test("withLimit: an antigravity.json that isn't a JSON object is left alone", () => {
+  const err = { error: "antigravity.json isn't valid JSON; fix it before setting a limit" };
+  assert.deepEqual(withLimit("{oops", 300), err);
+  assert.deepEqual(withLimit("[1]", 300), err);
+});
+
+test("budgetAlerts: each threshold once a month", () => {
+  let state = { month: null, budgetUsd: null, fired: [] };
+  const step = (usd) => { const r = budgetAlerts(state, "2026-12", usd, 300); state = r.state; return r.fire; };
+  assert.equal(step(237), null); // 79%
+  assert.equal(step(243), 80);
+  assert.equal(step(246), null);
+  assert.equal(step(303), 100);
+  assert.equal(step(310), null);
+  assert.deepEqual(state, { month: "2026-12", budgetUsd: 300, fired: [80, 100] });
+});
+
+test("budgetAlerts: a new month or a changed limit starts again", () => {
+  const fired = { month: "2026-12", budgetUsd: 300, fired: [80] };
+  assert.equal(budgetAlerts(fired, "2027-01", 250, 300).fire, 80);
+  const raised = budgetAlerts(fired, "2026-12", 250, 400);
+  assert.deepEqual([raised.fire, raised.state.fired], [null, []]); // 62.5% of the new limit
+  assert.equal(budgetAlerts(raised.state, "2026-12", 330, 400).fire, 80);
+});
+
+test("budgetAlerts: crossing both at once → one toast at 100, both marked", () => {
+  let r = budgetAlerts({ month: "2026-12", budgetUsd: 300, fired: [] }, "2026-12", 150, 300);
+  r = budgetAlerts(r.state, "2026-12", 360, 300);
+  assert.deepEqual([r.fire, r.state.fired], [100, [80, 100]]);
+});
+
+test("budgetAlerts: no limit → nothing fires, state unchanged", () => {
+  const state = { month: "2026-12", budgetUsd: 300, fired: [80] };
+  assert.deepEqual(budgetAlerts(state, "2026-12", 999, null), { fire: null, state });
+});
+
+test("alertToast: the copy", () => {
+  assert.deepEqual(alertToast(80, 241.2, 300), { title: "Antigravity at 80% of $300", body: "Estimated $241.20 of $300 this month on Google Cloud", level: "warning" });
+  assert.deepEqual(alertToast(100, 303, 300), { title: "Antigravity reached $300", body: "Estimated $303.00 of $300 this month on Google Cloud", level: "error" });
+  assert.equal(alertToast(80, 200, 250.5).title, "Antigravity at 80% of $250.50");
 });

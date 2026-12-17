@@ -80,3 +80,45 @@ export function modelOrder(days, rates, location) {
 export function reportShare(usage, settings, location) {
   return { days: usage.days, rates: settings.rates, budgetUsd: settings.budgetUsd ?? null, location: location ?? null, fetchedMs: usage.fetchedMs, problem: settings.problem ?? null };
 }
+
+// ---- the monthly limit (antigravity.json's monthlyBudgetUsd) and its alerts ----
+
+// What the limit field takes: "300", "$300", " 300.50 " -> the amount; anything else (junk, 0, negative, empty) -> null.
+export function parseLimit(input) {
+  const m = /^\s*\$?\s*(\d+(?:\.\d+)?)\s*$/.exec(String(input ?? ""));
+  const n = m ? Number(m[1]) : NaN;
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+// antigravity.json's text (null: no file) with monthlyBudgetUsd set, every other key kept -> { text }; a file that isn't
+// a JSON object -> { error } (left alone: it may hold rates).
+export function withLimit(text, usd) {
+  let d = {};
+  if (text != null) {
+    try { d = JSON.parse(String(text).replace(/^\uFEFF/, "")); } catch { d = null; }
+    if (d === null || typeof d !== "object" || Array.isArray(d)) return { error: "antigravity.json isn't valid JSON; fix it before setting a limit" };
+  }
+  return { text: JSON.stringify({ ...d, monthlyBudgetUsd: usd }, null, 2) + "\n" };
+}
+
+// The month's spend against the limit -> { fire: the highest threshold newly crossed (or null), state }. state =
+// { month, budgetUsd, fired }: what was already announced; a new month or a changed limit starts again. No limit:
+// nothing fires and the state stays.
+export function budgetAlerts(state, month, usd, budgetUsd) {
+  if (!budgetUsd) return { fire: null, state };
+  const same = state?.month === month && state?.budgetUsd === budgetUsd;
+  const fired = same ? [...(state.fired ?? [])] : [];
+  const pct = (usd / budgetUsd) * 100;
+  const crossed = REPORT_THRESHOLDS.filter((t) => pct >= t && !fired.includes(t));
+  const next = { month, budgetUsd, fired: [...fired, ...crossed].sort((a, b) => a - b) };
+  return { fire: crossed.length ? crossed[crossed.length - 1] : null, state: next };
+}
+
+// "$300" for a whole amount, "$250.50" otherwise.
+const limitText = (usd) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
+
+// The toast for a threshold: { title, body, level }.
+export function alertToast(threshold, usd, budgetUsd) {
+  const title = threshold >= 100 ? `Antigravity reached ${limitText(budgetUsd)}` : `Antigravity at ${threshold}% of ${limitText(budgetUsd)}`;
+  return { title, body: `Estimated $${usd.toFixed(2)} of ${limitText(budgetUsd)} this month on Google Cloud`, level: threshold >= 100 ? "error" : "warning" };
+}
