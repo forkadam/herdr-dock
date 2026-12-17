@@ -106,6 +106,40 @@ function spendRow(usage, w, nowMs, provider) {
     reset: shortReset(w.resetsMs, nowMs)
   };
 }
+var rateText = (r) => `$${Number(r.toFixed(3)) === Number(r.toFixed(2)) ? r.toFixed(2) : r.toFixed(3)}`;
+var modelShort = (family) => family.replace(/^gemini-4-/, "");
+function spendModelRows(usage, w) {
+  const sp = usage.spend ?? {};
+  const where = sp.location ?? "global";
+  const used = Object.entries(w.byFamily ?? {}).filter(([, f]) => tokenTotal(f.tokens) > 0);
+  used.sort(([, a], [, b]) => (a.usd == null) - (b.usd == null) || (a.usd != null ? b.usd - a.usd : tokenTotal(b.tokens) - tokenTotal(a.tokens)));
+  return used.map(([family, f]) => {
+    const t = f.tokens;
+    const value = f.usd != null ? `$${f.usd.toFixed(2)}` : `${tokensShort(tokenTotal(t))} tok`;
+    const part = (n, kind, rate) => `${tokensShort(n)} ${kind} \xD7 ${rateText(rate)} = $${(n * rate / 1e6 * f.factor).toFixed(2)}`;
+    const tooltip = f.rate ? [
+      `${family} \xB7 ${w.label}: ${value}`,
+      part(t.in, "in", f.rate.input),
+      part(t.cached, "cached", f.rate.cachedInput),
+      part(t.out, "out", f.rate.output),
+      ...f.factor !== 1 ? [`\xD7${f.factor} outside global`] : [],
+      `$ per 1M tokens, ${where}, list prices ${PRICES_AS_OF}`
+    ].join(" \xB7 ") : `${family} \xB7 ${w.label}: ${value} \xB7 no rate for it \xB7 ${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`;
+    return {
+      kind: "spend-model",
+      label: modelShort(family),
+      short: null,
+      value,
+      usage: value,
+      detail: "",
+      stale: Boolean(sp.stale),
+      tooltip,
+      percent: null,
+      pace: null,
+      reset: null
+    };
+  });
+}
 function quotaRows(usage, nowMs, provider) {
   const age = formatAge(nowMs - usage.fetchedMs);
   const source = sourceOf(usage, provider);
@@ -144,11 +178,13 @@ function quotaRows(usage, nowMs, provider) {
   });
 }
 function quotaGroups(byId, nowMs) {
-  return PROVIDERS.filter((p) => byId?.[p.id]?.windows?.length).map((p) => ({ id: p.id, title: p.title, agent: p.agent, icon: p.icon ?? null, plan: planLabel(byId[p.id].plan), rows: withSections(byId[p.id], quotaRows(byId[p.id], nowMs, p)) }));
+  return PROVIDERS.filter((p) => byId?.[p.id]?.windows?.length).map((p) => ({ id: p.id, title: p.title, agent: p.agent, icon: p.icon ?? null, plan: planLabel(byId[p.id].plan), rows: withSections(byId[p.id], withModels(byId[p.id], quotaRows(byId[p.id], nowMs, p))) }));
 }
+var withModels = (reading, rows) => rows.flatMap((r, i) => r.kind === "spend" ? [r, ...spendModelRows(reading, reading.windows[i])] : [r]);
 function withSections(reading, rows) {
-  const spend = rows.filter((r) => r.kind === "spend");
-  const quota = rows.filter((r) => r.kind !== "spend");
+  const isSpend = (r) => r.kind === "spend" || r.kind === "spend-model";
+  const spend = rows.filter(isSpend);
+  const quota = rows.filter((r) => !isSpend(r));
   if (!spend.length || !quota.length) return rows;
   const section = (label, tooltip) => ({ kind: "section", label, short: null, value: "", usage: null, detail: "", stale: false, tooltip, percent: null, pace: null, reset: null });
   return [
@@ -166,7 +202,7 @@ function stripItems(groups) {
     agent: g.agent,
     icon: g.icon ?? null,
     plan: g.plan ?? null,
-    items: g.rows.filter((r) => r.kind !== "section").map((r) => {
+    items: g.rows.filter((r) => r.kind !== "section" && r.kind !== "spend-model").map((r) => {
       const level = r.percent == null ? "ok" : barLevel(r.percent);
       return { kind: r.kind ?? null, short: r.short, usage: r.usage, reset: level === "ok" ? null : r.reset ?? null, percent: r.percent, pace: r.pace, level, stale: r.stale, tooltip: r.tooltip };
     })
@@ -193,13 +229,14 @@ function quotaBar(t, r, w = null) {
 function groupHeaderEl(t, g, i, icons, { id = `quota-group-${i}`, px = 16 } = {}) {
   return h_flex2().id(id).px(px).pt(i ? 8 : 2).pb(1).gap(6).flex_none().items_center().child(providerFace(t, g, icons)).child(div().text_size(11.5).font_medium().text_color(t.muted).child(g.title)).when(Boolean(g.plan), (el) => el.child(div().px(5).rounded(4).bg(t.border).text_size(10).text_color(t.muted).child(g.plan)));
 }
-var hasBar = (r) => !(r.kind === "spend" && r.percent == null);
+var hasBar = (r) => r.kind !== "spend-model" && !(r.kind === "spend" && r.percent == null);
 function quotaRowEl(t, r, id, { px = 16 } = {}) {
   if (r.kind === "section") {
     return div().id(id).px(px).pt(4).flex_none().truncate().text_size(10.5).text_color(t.dim).tooltip(r.tooltip).child(r.label);
   }
   const level = barLevel(r.percent ?? 0);
-  return h_flex2().id(id).px(px).h(24).gap(8).flex_none().items_center().tooltip(r.tooltip).when(r.stale, (el) => el.opacity(0.55)).child(div().w(92).flex_none().truncate().text_size(12).text_color(t.foreground).child(r.label)).child(hasBar(r) ? quotaBar(t, r) : div().flex_1().min_w(24)).child(div().w(r.kind === "spend" ? 52 : 34).flex_none().flex().justify_end().text_size(12).text_color(r.percent == null ? t.dim : level === "ok" ? t.muted : levelColor(t, level)).child(r.usage ?? r.value)).child(div().w(46).flex_none().flex().justify_end().text_size(11).text_color(t.dim).child(r.stale ? "stale" : r.reset ?? ""));
+  const model = r.kind === "spend-model";
+  return h_flex2().id(id).px(px).h(24).gap(8).flex_none().items_center().tooltip(r.tooltip).when(r.stale, (el) => el.opacity(0.55)).child(div().w(92).flex_none().truncate().text_size(12).text_color(model ? t.dim : t.foreground).when(model, (el) => el.pl(12)).child(r.label)).child(hasBar(r) ? quotaBar(t, r) : div().flex_1().min_w(24)).child(div().w(r.kind === "spend" || model ? 52 : 34).flex_none().flex().justify_end().text_size(12).text_color(r.percent == null ? t.dim : level === "ok" ? t.muted : levelColor(t, level)).child(r.usage ?? r.value)).child(div().w(46).flex_none().flex().justify_end().text_size(11).text_color(t.dim).child(r.stale ? "stale" : r.reset ?? ""));
 }
 
 // src/mods/dock-limits/main.js
