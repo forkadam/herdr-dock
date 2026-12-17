@@ -133,6 +133,7 @@ function main() {
   const oldRecords = isObj(prev?.records) ? prev.records : {};
   const records = {};
   const files = {};
+  const present = new Set(); // conversations whose transcript is there this run
   let ids = [];
   try { ids = readdirSync(BRAIN).filter((n) => ID.test(n)); } catch { ids = []; } // no brain folder yet
   for (const id of ids) {
@@ -140,6 +141,7 @@ function main() {
     let st;
     try { st = statSync(file); } catch { continue; }
     if (!st.isFile()) continue;
+    present.add(id);
     const rec = recordOf(isObj(sessions[id]) ? sessions[id] : null, isObj(oldRecords[id]) ? oldRecords[id] : null);
     if (rec) {
       const spans = rec.spans.map((p) => [...p]);
@@ -157,13 +159,15 @@ function main() {
   // A conversation whose transcript is gone (or unreadable this time) keeps its last sums and record, even after a
   // time-zone change (its days can't be split again without the transcript).
   for (const [id, f] of Object.entries(prevFiles)) {
-    if (files[id] || !ID.test(id) || !isObj(f?.days)) continue;
+    if (files[id] || !ID.test(id) || !isObj(f?.days) || !Object.keys(f.days).length) continue;
     files[id] = f;
     if (!records[id] && isObj(oldRecords[id])) records[id] = oldRecords[id];
   }
+  // Days before the window go. A transcript left with none stays cached (empty) while it is there, so it isn't read
+  // again every run; one that is gone too is forgotten.
   for (const [id, f] of Object.entries(files)) {
     const days = keepDays(f.days);
-    if (Object.keys(days).length) files[id] = { ...f, days };
+    if (Object.keys(days).length || present.has(id)) files[id] = { ...f, days };
     else delete files[id];
   }
 

@@ -76,9 +76,23 @@ export function modelOrder(days, rates, location) {
   return periodSpend(days, Object.keys(days ?? {}), rates, location).models.map((m) => m.family);
 }
 
-// What Quotas shares for the report (shared dock.quotas.agyReport): the helper's days and the rates file's settings.
+// What Quotas shares for the report (shared dock.quotas.agyReport): the helper's days (their Google Cloud side only:
+// the report prices nothing else) and the rates file's settings.
 export function reportShare(usage, settings, location) {
-  return { days: usage.days, rates: settings.rates, budgetUsd: settings.budgetUsd ?? null, location: location ?? null, fetchedMs: usage.fetchedMs, problem: settings.problem ?? null };
+  const days = Object.fromEntries(Object.entries(usage.days ?? {}).map(([d, sides]) => [d, { cloud: sides?.cloud ?? {} }]));
+  return { days, rates: settings.rates, budgetUsd: settings.budgetUsd ?? null, location: location ?? null, fetchedMs: usage.fetchedMs, problem: settings.problem ?? null };
+}
+
+// A share unchanged but for its time is sent again only this often (every setShared redraws every mod), which keeps
+// the report's "stale" check (25 minutes) honest.
+export const REPORT_SHARE_REFRESH_MS = 5 * 60e3;
+
+// Whether to send `share` now, given the last one sent (null: none) -> { due, last } (last: what to remember if sent).
+export function shareDue(last, share, nowMs) {
+  const { fetchedMs, ...rest } = share;
+  const text = JSON.stringify(rest);
+  const due = !last || last.text !== text || nowMs - last.at >= REPORT_SHARE_REFRESH_MS;
+  return { due, last: due ? { text, at: nowMs } : last };
 }
 
 // ---- the monthly limit (antigravity.json's monthlyBudgetUsd) and its alerts ----
@@ -115,7 +129,7 @@ export function budgetAlerts(state, month, usd, budgetUsd) {
 }
 
 // "$300" for a whole amount, "$250.50" otherwise.
-const limitText = (usd) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
+export const limitText = (usd) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
 
 // The toast for a threshold: { title, body, level }.
 export function alertToast(threshold, usd, budgetUsd) {
@@ -154,9 +168,10 @@ export function pieSvg(slices, size, background) {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}">${shapes.join("")}</svg>\n`;
 }
 
-// The pie's file key: 8 hex chars (FNV-1a) over its size and each slice's colour and share to 0.001.
-export function pieKey(slices, size) {
-  const text = [size, ...slices.map((s) => `${s.color}:${s.share.toFixed(3)}`)].join("|");
+// The pie's file key: 8 hex chars (FNV-1a) over its size, the background between slices, and each slice's colour and
+// share to 0.001.
+export function pieKey(slices, size, background = "") {
+  const text = [size, background, ...slices.map((s) => `${s.color}:${s.share.toFixed(3)}`)].join("|");
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
   return h.toString(16).padStart(8, "0");
@@ -165,3 +180,27 @@ export function pieKey(slices, size) {
 // A pie shown for days on end is written again daily, so the helper's 7-day tidy (by file age) never takes one in use.
 export const PIE_REWRITE_MS = 86400e3;
 export const pieNeedsWrite = (writtenMs, nowMs) => writtenMs == null || nowMs - writtenMs > PIE_REWRITE_MS;
+
+// After a sum: the alert state file's text (null: none) and this month's spend -> { write: the new state's text, or null
+// when nothing changed; fire: the threshold to toast, or null }. An unreadable state starts again.
+export function alertStep(beforeText, month, usd, budgetUsd) {
+  if (!budgetUsd) return { write: null, fire: null }; // no limit: nothing to watch, nothing written
+  let state = null;
+  try { state = beforeText ? JSON.parse(beforeText) : null; } catch { state = null; }
+  const r = budgetAlerts(state ?? { month: null, budgetUsd: null, fired: [] }, month, usd, budgetUsd);
+  if (JSON.stringify(r.state) === JSON.stringify(state)) return { write: null, fire: null };
+  return { write: JSON.stringify(r.state) + "\n", fire: r.fire };
+}
+
+// Saving the limit: read antigravity.json, set it (withLimit), write it with the text read as expected; a write that
+// fails (the file changed under us) is read and tried once more. -> { error: null | why }.
+export async function saveLimitWith(read, write, usd) {
+  let error = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = await read();
+    const next = withLimit(before, usd);
+    if (next.error) return { error: next.error };
+    try { await write(next.text, before); return { error: null }; } catch (e) { error = `Couldn't save: ${String(e?.message ?? e).slice(0, 120)}`; }
+  }
+  return { error };
+}

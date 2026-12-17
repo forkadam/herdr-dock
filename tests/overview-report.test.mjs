@@ -116,3 +116,8 @@ test("reportView: a day picked in the followed month doesn't outlive it (new mon
   const v = reportView(share(), READINGS, { month: null, mode: "day", day: "2026-12-31" }, JAN1);
   assert.deepEqual([v.agy.month.month, v.agy.day.day], ["2027-01", "2027-01-01"]);
 });
+
+test("stepMonth: a picked month no longer in the list steps back to the current month", () => {
+  assert.deepEqual(stepMonth({ month: "2025-12", mode: "month", day: null }, ["2026-12", "2026-11"], -1, NOW), defaultSel());
+  assert.deepEqual(stepMonth({ month: "2025-12", mode: "day", day: "2025-12-03" }, ["2026-12"], 1, NOW), defaultSel());
+});

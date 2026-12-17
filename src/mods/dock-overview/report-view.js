@@ -2,7 +2,7 @@
 // dock.quotas.agyReport (quota-report.js reportShare) and dock.quotas.readings, and the page's selection
 // sel = { month: "YYYY-MM" or null (follow the current month), mode: "month" | "day", day: "YYYY-MM-DD" or null
 // (today in the current month, else the month's last day with spend) }.
-import { dayReport, modelOrder, monthLabel, monthReport, monthsWithSpend } from "../../shared/quota-report.js";
+import { dayReport, limitText, modelOrder, monthLabel, monthReport, monthsWithSpend } from "../../shared/quota-report.js";
 import { quotaGroups, stripItems } from "../dock-quotas/view.js";
 import { SPEND_IDLE_STALE_MS } from "../../shared/antigravity-payg.js";
 
@@ -10,7 +10,6 @@ const pad = (n) => String(n).padStart(2, "0");
 const dayOf = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 const currentMonth = (nowMs) => dayOf(new Date(nowMs)).slice(0, 7);
 const money = (usd) => `$${usd.toFixed(2)}`;
-const limitText = (usd) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
 
 export const defaultSel = () => ({ month: null, mode: "month", day: null });
 
@@ -25,12 +24,14 @@ function dayFor(month, days, nowMs) {
 }
 
 // ‹ (dir -1, older) or › (dir 1, newer) among `months` (newest first); the whole month. Landing on the current month
-// follows it again; nothing that way: sel unchanged.
+// follows it again; nothing that way: sel unchanged. A picked month no longer in the list (it left the 13 months):
+// back to the current month.
 export function stepMonth(sel, months, dir, nowMs) {
   const shown = sel.month ?? currentMonth(nowMs);
   const i = months.indexOf(shown);
+  if (i < 0) return { month: null, mode: "month", day: null };
   const next = months[i - dir];
-  if (i < 0 || next === undefined) return sel;
+  if (next === undefined) return sel;
   return { month: next === currentMonth(nowMs) ? null : next, mode: "month", day: null };
 }
 

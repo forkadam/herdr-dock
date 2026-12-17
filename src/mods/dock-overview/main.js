@@ -7,7 +7,7 @@ import * as fs from "fs/promises";
 import { agents, appHome, checking, nextCommand, readTextFile, run, setShared, shared, theme, writeTextFile } from "herdr";
 import { showTerminal } from "../_page.js";
 import { slashPath } from "../../shared/path.js";
-import { parseLimit, pieKey, pieNeedsWrite, pieSlices, pieSvg, withLimit } from "../../shared/quota-report.js";
+import { parseLimit, pieKey, pieNeedsWrite, pieSlices, pieSvg, saveLimitWith } from "../../shared/quota-report.js";
 import { STATUS_ORDER, STATUS_TITLE, overviewModel } from "./view.js";
 import { columnSel, defaultSel, reportCommand, reportView, stepMonth } from "./report-view.js";
 import { PIE_PX, modelColors, reportEl } from "./report.js";
@@ -64,13 +64,7 @@ export default class Overview extends View {
     if (usd == null) { this.limitError = "Enter an amount above 0, like 300"; cx.notify(); return; }
     const path = `${slashPath(appHome())}/herdr-dock/antigravity.json`;
     cx.spawn(async (cx) => {
-      let error = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const before = await readTextFile(path).catch(() => null);
-        const next = withLimit(before, usd);
-        if (next.error) { error = next.error; break; }
-        try { await writeTextFile(path, next.text, before); error = null; break; } catch (e) { error = `Couldn't save: ${String(e?.message ?? e).slice(0, 120)}`; }
-      }
+      const { error } = await saveLimitWith(() => readTextFile(path).catch(() => null), (text, before) => writeTextFile(path, text, before), usd);
       this.limitError = error;
       if (!error) { this.editing = false; run("dock-quotas.reload-agy"); } // Quotas re-reads it now and shares it
       cx.notify();
@@ -83,12 +77,13 @@ export default class Overview extends View {
     if (!a || a.empty) return null;
     const slices = pieSlices(a.focus.models, modelColors(t, a.order));
     if (!slices.length) return null;
-    const key = pieKey(slices, PIE_PX);
+    const background = t.surface ?? t.chrome ?? t.background;
+    const key = pieKey(slices, PIE_PX, background);
     const rel = `${PIE_REL}/pie-${key}.svg`;
     const written = this.pies.get(key);
     if (pieNeedsWrite(written, Date.now()) && this.pieWriting !== key && !checking()) {
       this.pieWriting = key;
-      const svgText = pieSvg(slices, PIE_PX, t.surface ?? t.chrome ?? t.background);
+      const svgText = pieSvg(slices, PIE_PX, background);
       cx.spawn(async (cx) => {
         try {
           const dir = `${slashPath(appHome())}/${PIE_REL}`;

@@ -13,7 +13,7 @@ import { slashPath } from "../../shared/path.js";
 import { quotaGroups, iconBadge, topQuota, barLevel, setupNotice, agySetupNotice, agyCloudNotice, publishable } from "./view.js";
 import { AGY_CACHE_REL, parseAgyCache } from "../../shared/antigravity.js";
 import { agyUsageEveryMs, parseAgyUsageOutput, readRateSettings, withSpend } from "../../shared/antigravity-payg.js";
-import { alertToast, budgetAlerts, monthReport, reportShare } from "../../shared/quota-report.js";
+import { alertStep, alertToast, monthReport, reportShare, shareDue } from "../../shared/quota-report.js";
 import { WARN, HIGH, groupHeaderEl, quotaRowEl } from "./draw.js";
 
 const REFRESH_MS = 30000;
@@ -290,7 +290,9 @@ export default class Quotas extends View {
   // Antigravity's tokens this month from its transcripts (herdr-agy-usage.mjs, shipped in this mod), and the rates
   // file. One run at a time, at most every `everyMs`. A failed run keeps the last sums (they go stale).
   reloadAgyUsage(cx, everyMs) {
-    if (this.agyUsageRunning || Date.now() - this.agyUsageAt < everyMs) return;
+    // Asked for now (reload-agy) while a run is going: run again when it ends, so a just-saved limit isn't missed.
+    if (this.agyUsageRunning) { if (everyMs === 0) this.agyRerun = true; return; }
+    if (Date.now() - this.agyUsageAt < everyMs) return;
     this.agyUsageRunning = true;
     this.agyUsageAt = Date.now();
     cx.spawn(async (cx) => {
@@ -309,6 +311,7 @@ export default class Quotas extends View {
         this.agyUsageError = String(e).slice(0, 200);
       } finally {
         this.agyUsageRunning = false;
+        if (this.agyRerun) { this.agyRerun = false; this.reloadAgyUsage(cx, 0); }
         if (this.agyBase) this.agy = this.agyView(this.agyBase);
         this.publishTop();
         cx.notify();
@@ -316,31 +319,32 @@ export default class Quotas extends View {
     });
   }
 
+  // After a good sum: share the history for Overview's report (when it changed, else every few minutes: shareDue),
+  // then check this month's spend against the limit and toast a threshold crossed for the first time this month. The
+  // state is written before the toast, so a failed write never repeats one; that failure is only logged (the sums
+  // themselves arrived fine).
+  async afterAgyUsage(root, usage) {
+    const share = reportShare(usage, this.agySettings, this.agyBase?.location ?? null);
+    const due = shareDue(this.lastReport ?? null, share, Date.now());
+    if (due.due) { this.lastReport = due.last; setShared(REPORT_KEY, share); }
+    const budget = this.agySettings.budgetUsd;
+    if (!budget) return;
+    try {
+      const path = `${root}/${ALERTS_REL}`;
+      const before = await readTextFile(path).catch(() => null);
+      const usd = monthReport(share.days, usage.month, share.rates, share.location, budget, usage.fetchedMs).usd;
+      const step = alertStep(before, usage.month, usd, budget);
+      if (!step.write) return;
+      await writeTextFile(path, step.write, before);
+      if (step.fire) notify(alertToast(step.fire, usd, budget));
+    } catch (e) { console.log(`dock-quotas: budget alert state not saved: ${e}`); }
+  }
+
   // The highest used % across Claude, Codex and Antigravity, for the bottom bar's warnings: shared dock.quotas.top =
   // { p, stale, what, resetsMs, at } (what: "Antigravity 5-hour"; at: when it was published), or null with no reading.
   // Written when any of p, stale, what or resetsMs changes,
   // and again once `at` is TOP_REFRESH_MS old (the 30 s timer calls this), so a reading that stops being
   // refreshed (this mod unmounted or stuck) ages out of the warnings after 120 s.
-  // After a good sum: share the history for Overview's report (when it changed), then check this month's spend against
-  // the limit and toast a threshold crossed for the first time this month. The state is written before the toast, so a
-  // failed write never repeats one.
-  async afterAgyUsage(root, usage) {
-    const share = reportShare(usage, this.agySettings, this.agyBase?.location ?? null);
-    const text = JSON.stringify(share);
-    if (text !== this.lastReport) { this.lastReport = text; setShared(REPORT_KEY, share); }
-    const budget = this.agySettings.budgetUsd;
-    if (!budget) return;
-    const path = `${root}/${ALERTS_REL}`;
-    const before = await readTextFile(path).catch(() => null);
-    let state = null;
-    try { state = before ? JSON.parse(before) : null; } catch { state = null; }
-    const usd = monthReport(usage.days, usage.month, share.rates, share.location, budget, usage.fetchedMs).usd;
-    const r = budgetAlerts(state ?? { month: null, budgetUsd: null, fired: [] }, usage.month, usd, budget);
-    if (JSON.stringify(r.state) === JSON.stringify(state)) return;
-    await writeTextFile(path, JSON.stringify(r.state) + "\n", before);
-    if (r.fire) notify(alertToast(r.fire, usd, budget));
-  }
-
   publishTop() {
     this.publishReadings();
     const now = Date.now();

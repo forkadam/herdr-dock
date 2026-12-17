@@ -4,7 +4,7 @@ process.env.TZ = "Asia/Taipei";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_RATES } from "../src/shared/antigravity-payg.js";
-import { alertToast, budgetAlerts, dayReport, modelOrder, monthReport, monthsWithSpend, parseLimit, periodSpend, pieKey, pieNeedsWrite, pieSlices, pieSvg, reportShare, withLimit } from "../src/shared/quota-report.js";
+import { alertStep, alertToast, budgetAlerts, dayReport, limitText, modelOrder, monthReport, monthsWithSpend, parseLimit, periodSpend, pieKey, pieNeedsWrite, pieSlices, pieSvg, reportShare, saveLimitWith, shareDue, withLimit } from "../src/shared/quota-report.js";
 
 const NOW = Date.parse("2026-12-17T02:00:00Z"); // 10:00 on 17 Dec in Taipei
 const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
@@ -80,10 +80,20 @@ test("modelOrder: by total $ over every day, unpriced last (a model keeps its co
   assert.deepEqual(modelOrder(DAYS, DEFAULT_RATES, "global"), ["gemini-4-neon", "gemini-4-hydrogen", "claude-x"]);
 });
 
-test("reportShare: what Quotas shares for the report", () => {
+test("reportShare: what Quotas shares for the report: the days' Google Cloud side only", () => {
   const usage = { fetchedMs: NOW, days: DAYS };
   const settings = { rates: DEFAULT_RATES, budgetUsd: 300, problem: null };
-  assert.deepEqual(reportShare(usage, settings, "global"), { days: DAYS, rates: DEFAULT_RATES, budgetUsd: 300, location: "global", fetchedMs: NOW, problem: null });
+  const cloudOnly = Object.fromEntries(Object.entries(DAYS).map(([d, s]) => [d, { cloud: s.cloud }]));
+  assert.deepEqual(reportShare(usage, settings, "global"), { days: cloudOnly, rates: DEFAULT_RATES, budgetUsd: 300, location: "global", fetchedMs: NOW, problem: null });
+});
+
+test("shareDue: a changed share at once; the same one again only every 5 minutes (so its age stays fresh)", () => {
+  const share = { days: {}, budgetUsd: 300, fetchedMs: NOW };
+  const first = shareDue(null, share, NOW);
+  assert.equal(first.due, true);
+  assert.equal(shareDue(first.last, { ...share, fetchedMs: NOW + 60e3 }, NOW + 60e3).due, false);
+  assert.equal(shareDue(first.last, { ...share, fetchedMs: NOW + 6 * 60e3 }, NOW + 6 * 60e3).due, true);
+  assert.equal(shareDue(first.last, { ...share, budgetUsd: 400, fetchedMs: NOW + 60e3 }, NOW + 60e3).due, true);
 });
 
 // ---- the monthly limit and its alerts ----
@@ -186,4 +196,34 @@ test("pieNeedsWrite: a pie not written yet, or written over a day ago (the helpe
   assert.equal(pieNeedsWrite(undefined, NOW), true);
   assert.equal(pieNeedsWrite(NOW - 23 * 3600e3, NOW), false);
   assert.equal(pieNeedsWrite(NOW - 25 * 3600e3, NOW), true);
+});
+
+test("limitText: whole amounts without cents", () => {
+  assert.deepEqual([limitText(300), limitText(250.5)], ["$300", "$250.50"]);
+});
+
+test("pieKey: another theme background is another file", () => {
+  const a = [{ family: "a", share: 1, color: "#111111" }];
+  assert.notEqual(pieKey(a, 140, "#000000"), pieKey(a, 140, "#ffffff"));
+});
+
+test("alertStep: the state to write (null: unchanged) and the threshold to toast", () => {
+  const first = alertStep(null, "2026-12", 250, 300);
+  assert.deepEqual([JSON.parse(first.write), first.fire], [{ month: "2026-12", budgetUsd: 300, fired: [80] }, 80]);
+  assert.deepEqual(alertStep(first.write, "2026-12", 260, 300), { write: null, fire: null });
+  assert.equal(alertStep("{junk", "2026-12", 250, 300).fire, 80); // an unreadable state starts again
+  assert.deepEqual(alertStep(null, "2026-12", 250, null), { write: null, fire: null });
+});
+
+test("saveLimitWith: a file changed under us is read again and the write retried once", async () => {
+  const io = (fails) => { const log = []; let n = 0; return { log,
+    read: async () => (log.push("read"), '{"rates":{}}'),
+    write: async (text, expected) => { log.push(`write ${JSON.parse(text).monthlyBudgetUsd} ${expected}`); if (n++ < fails) throw new Error("stale snapshot"); } }; };
+  const ok = io(1);
+  assert.deepEqual(await saveLimitWith(ok.read, ok.write, 300), { error: null });
+  assert.deepEqual(ok.log, ["read", 'write 300 {"rates":{}}', "read", 'write 300 {"rates":{}}']);
+  const bad = io(2);
+  assert.deepEqual(await saveLimitWith(bad.read, bad.write, 300), { error: "Couldn't save: stale snapshot" });
+  const junk = { read: async () => "{oops", write: async () => { throw new Error("must not write"); } };
+  assert.deepEqual(await saveLimitWith(junk.read, junk.write, 300), { error: "antigravity.json isn't valid JSON; fix it before setting a limit" });
 });

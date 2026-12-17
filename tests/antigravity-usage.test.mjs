@@ -222,3 +222,16 @@ test("helper: after a time-zone change a conversation whose transcript is gone k
     assert.deepEqual(JSON.parse(r.stdout.trim().split("\n").pop()).days, first.days);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("helper: a transcript wholly before the window stays cached (not read again every run), and goes with its transcript", () => {
+  const home = setup({});
+  try {
+    transcript(home, "old", [turn("2024-06-01T01:00:00Z", "gemini-4-neon-high", 1, 0, 0)]);
+    const cacheFile = join(home, "usage-cache.json");
+    assert.deepEqual(run(home, cacheFile).days, {});
+    assert.deepEqual(JSON.parse(readFileSync(cacheFile, "utf8")).files.old?.days, {});
+    rmSync(join(home, ".gemini", "antigravity-cli", "brain", "old"), { recursive: true, force: true });
+    run(home, cacheFile);
+    assert.equal(JSON.parse(readFileSync(cacheFile, "utf8")).files.old, undefined);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
