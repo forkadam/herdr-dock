@@ -18,10 +18,19 @@ export const NON_GLOBAL_FACTOR = 1.1;
 export const SPEND_STALE_MS = 10 * 60e3;
 // Back on the subscription Quotas sums every 10 minutes (only the day and month roll over): stale after two missed sums.
 export const SPEND_IDLE_STALE_MS = 25 * 60e3;
+// How often Quotas sums the transcripts (herdr-agy-usage.mjs): every minute while agy bills a Google Cloud project and
+// has reported since the last sum; else every 10 minutes (on the subscription, or idle: only the day and month roll over).
+export const AGY_USAGE_EVERY_MS = 60e3;
+export const AGY_USAGE_IDLE_MS = 10 * 60e3;
+export function agyUsageEveryMs(reading, usage) {
+  const busy = reading?.mode === "cloud" && (!usage || (reading.lastEventMs ?? Infinity) > usage.fetchedMs);
+  return busy ? AGY_USAGE_EVERY_MS : AGY_USAGE_IDLE_MS;
+}
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-const isRate = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
-const KINDS = ["input", "cachedInput", "output"];
+// A rate in USD per 1M tokens: input and output above 0 (a 0 would hide real spend), a cache read 0 or more.
+const isRate = (v, min0 = false) => typeof v === "number" && Number.isFinite(v) && (min0 ? v >= 0 : v > 0);
+const validRates = (r) => isObj(r) && isRate(r.input) && isRate(r.output) && isRate(r.cachedInput, true);
 
 // "gemini-4-neon-high" -> "gemini-4-neon": the effort levels share one price.
 export const familyOf = (model) => String(model ?? "").replace(/-(low|medium|high|xhigh|extra)$/, "");
@@ -38,8 +47,8 @@ export function readRateSettings(text) {
   const rates = { ...DEFAULT_RATES };
   if (isObj(d.rates)) {
     for (const [family, r] of Object.entries(d.rates)) {
-      if (isObj(r) && KINDS.every((k) => isRate(r[k]))) rates[family] = { input: r.input, cachedInput: r.cachedInput, output: r.output };
-      else problems.push(`rates.${family} needs input, cachedInput and output (USD per 1M tokens, 0 or more)`);
+      if (validRates(r)) rates[family] = { input: r.input, cachedInput: r.cachedInput, output: r.output };
+      else problems.push(`rates.${family} needs input and output above 0 and cachedInput 0 or more (USD per 1M tokens)`);
     }
   } else if ("rates" in d) problems.push("rates must be an object");
   let budgetUsd = null;
@@ -50,21 +59,22 @@ export function readRateSettings(text) {
   return { rates, budgetUsd, problem: problems.length ? `antigravity.json: ${problems.join("; ")}` : null };
 }
 
-// Token sums by family ({ [family]: { in, cached, out } }) -> { usd, unpriced, tokens }. usd: the priced families only,
-// or null when none has a rate (never 0 for tokens nobody priced).
+// Token sums by family ({ [family]: { in, cached, out } }) -> { usd, unpriced, unpricedTokens, tokens }. usd: the priced
+// families only, or null when none has a rate (never 0 for tokens nobody priced); unpricedTokens: { family: total }.
 export function costOf(tok, rates, location) {
   const factor = location && location !== "global" ? NON_GLOBAL_FACTOR : 1;
   const tokens = { in: 0, cached: 0, out: 0 };
   const unpriced = [];
+  const unpricedTokens = {};
   let usd = null;
   for (const [family, t] of Object.entries(tok ?? {})) {
     const n = { in: Number(t?.in) || 0, cached: Number(t?.cached) || 0, out: Number(t?.out) || 0 };
     tokens.in += n.in; tokens.cached += n.cached; tokens.out += n.out;
     const r = rates?.[family];
-    if (!r) { unpriced.push(family); continue; }
+    if (!r) { unpriced.push(family); unpricedTokens[family] = n.in + n.cached + n.out; continue; }
     usd = (usd ?? 0) + ((n.in * r.input + n.cached * r.cachedInput + n.out * r.output) / 1e6) * factor;
   }
-  return { usd, unpriced, tokens };
+  return { usd, unpriced, unpricedTokens, tokens };
 }
 
 // The helper's output (its last line) -> the usage, or null (failed, junk, or no sums).
@@ -107,6 +117,6 @@ export function withSpend(reading, usage, settings, nowMs) {
   return {
     ...reading,
     windows: [...(reading?.windows ?? []), ...spendWindows(usage, settings, reading?.location ?? null, nowMs)],
-    spend: { fetchedMs: usage.fetchedMs, stale: nowMs - usage.fetchedMs > (cloud ? SPEND_STALE_MS : SPEND_IDLE_STALE_MS), location: reading?.location ?? null, ratesProblem: settings?.problem ?? null },
+    spend: { fetchedMs: usage.fetchedMs, stale: nowMs - usage.fetchedMs > (agyUsageEveryMs(reading, usage) === AGY_USAGE_EVERY_MS ? SPEND_STALE_MS : SPEND_IDLE_STALE_MS), location: reading?.location ?? null, ratesProblem: settings?.problem ?? null },
   };
 }

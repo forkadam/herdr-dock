@@ -302,3 +302,10 @@ test("quotaGroups: the subscription's section line says its quota was last seen 
   const section = quotaGroups({ antigravity: both() }, PNOW)[0].rows[0];
   assert.equal(section.tooltip, "The subscription's quota as last seen while it was in use (agy reports it only then)");
 });
+
+test("quotaRows: a partly priced row reads $x.xx+ and the tooltip gives the unpriced families' own tokens", () => {
+  const month = quotaRows(spendReading(null, { "gemini-4-neon": { in: 1e6, cached: 0, out: 0 }, "claude-x": { in: 5e6, cached: 0, out: 0 } }), PNOW, AGY)[1];
+  assert.equal(month.value, "$3.00+");
+  assert.equal(month.usage, "$3.00+");
+  assert.match(month.tooltip, /month: \$3\.00\+ · 6\.0M in \/ 0 cached \/ 0 out · no rate for claude-x \(5\.0M tok, not in the \$\)/);
+});

@@ -1213,19 +1213,20 @@ No Python is needed anywhere; everything runs on Node.
       agy's `settings.json` has `gcp.project`, or `none`), keeps the subscription's plan name through cloud events,
       and per conversation (its id only) its cloud spans: from its first cloud event to its last, closed by a quota
       event, so switching back to the subscription keeps that conversation's earlier turns counted as Google Cloud.
-    - Quotas runs `mods/dock-quotas/herdr-agy-usage.mjs` at most once a minute while agy is in the cloud mode, and every
-      10 minutes on the subscription after a conversation was billed to Google Cloud. It sums
+    - Quotas runs `mods/dock-quotas/herdr-agy-usage.mjs` at most once a minute while agy is in the cloud mode and has
+      reported since the last sum, else every 10 minutes (idle, or on the subscription after a conversation was billed
+      to Google Cloud this month). It sums
       the tokens of this month's `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` by local
       day and model family, keeping only numbers in `<app home>/herdr-dock/agy-usage-cache.json`. Turns of a
       conversation the writer never saw in the cloud mode (older ones, subagents) count as "not attributed": shown in
       the tooltip with their own estimate, not in the row.
     - Prices: Vertex AI's Standard list prices for the Global endpoint as of 2026-12-16 (Gemini 4 Neon, Hydrogen,
-      Carbon, Argon), ×1.1 when `gcp.location` isn't `global`. A model with no rate shows tokens, never $0. Not priced:
+      Carbon, Argon), ×1.1 when `gcp.location` isn't `global`. A model with no rate shows tokens, never $0; a row with some unpriced tokens reads "$1.23+". Not priced:
       cache writes (charged from 2027-01-12; the transcript doesn't log them) and any long-context surcharge.
     - These are estimates from your own machine's transcripts, not billed amounts: other machines, the Antigravity app
       and anything else on the project aren't in them.
     - **Rates and a budget** (optional, per PC): `<app home>/herdr-dock/antigravity.json`. A family given there
-      replaces the built-in rate (USD per 1M tokens); with `monthlyBudgetUsd` the month row gets a bar and feeds the
+      replaces the built-in rate (USD per 1M tokens; input and output above 0, cachedInput 0 or more); with `monthlyBudgetUsd` the month row gets a bar and feeds the
       bottom-bar warnings like any quota. A file Quotas can't use keeps the built-in rates and says why in the tooltip.
 
       ```json

@@ -12,7 +12,7 @@ import { listDirCommand, listFilesByTimeCommand, parseFileListing, rateLimitLine
 import { slashPath } from "../../shared/path.js";
 import { quotaGroups, iconBadge, topQuota, barLevel, setupNotice, agySetupNotice, agyCloudNotice, publishable } from "./view.js";
 import { AGY_CACHE_REL, parseAgyCache } from "../../shared/antigravity.js";
-import { parseAgyUsageOutput, readRateSettings, withSpend } from "../../shared/antigravity-payg.js";
+import { agyUsageEveryMs, parseAgyUsageOutput, readRateSettings, withSpend } from "../../shared/antigravity-payg.js";
 import { WARN, HIGH, groupHeaderEl, quotaRowEl } from "./draw.js";
 
 const REFRESH_MS = 30000;
@@ -35,10 +35,6 @@ const CLI_EVERY_MS = 5 * 60e3;
 const TOP_REFRESH_MS = 55000;
 // With no Claude reading, the status-line self-check runs at most this often (and right after Set up).
 const SETUP_CHECK_MS = 60000;
-// Antigravity on a Google Cloud project: its transcripts are summed (herdr-agy-usage.mjs) at most this often.
-const AGY_USAGE_EVERY_MS = 60e3;
-// Back on the subscription after Google Cloud this month: only the day and the month roll over.
-const AGY_USAGE_IDLE_MS = 10 * 60e3;
 
 export default class Quotas extends View {
   init(_props, cx) {
@@ -256,10 +252,9 @@ export default class Quotas extends View {
         const reading = parseAgyCache(text, Date.now());
         this.agyBase = reading;
         this.agy = this.agyView(reading);
-        // On Google Cloud the spend grows: summed every minute. Back on the subscription only the day and the month roll
-        // over: every 10 minutes, while a conversation was ever billed to Google Cloud.
-        if (reading?.mode === "cloud") this.reloadAgyUsage(cx, AGY_USAGE_EVERY_MS);
-        else if (reading?.cloudSeen) this.reloadAgyUsage(cx, AGY_USAGE_IDLE_MS);
+        // On Google Cloud, or after it this month: summed every minute while agy reports, else every 10 minutes
+        // (agyUsageEveryMs).
+        if (reading?.mode === "cloud" || reading?.cloudSeen) this.reloadAgyUsage(cx, agyUsageEveryMs(reading, this.agyUsage));
         if (!reading) this.checkSetup(cx, "agy");
       } catch (e) {
         console.log(`dock-quotas: Antigravity read failed: ${e}`);

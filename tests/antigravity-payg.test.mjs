@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { CLOUD_PLAN } from "../src/shared/antigravity.js";
-import { DEFAULT_RATES, NON_GLOBAL_FACTOR, PRICES_AS_OF, SPEND_STALE_MS, costOf, familyOf, parseAgyUsageOutput, readRateSettings, spendWindows, withSpend } from "../src/shared/antigravity-payg.js";
+import { AGY_USAGE_EVERY_MS, AGY_USAGE_IDLE_MS, agyUsageEveryMs, DEFAULT_RATES, NON_GLOBAL_FACTOR, PRICES_AS_OF, SPEND_STALE_MS, costOf, familyOf, parseAgyUsageOutput, readRateSettings, spendWindows, withSpend } from "../src/shared/antigravity-payg.js";
 
 const NOW = Date.parse("2026-12-17T02:00:00Z");
 const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
@@ -14,7 +14,7 @@ const usageOf = (over = {}) => ({
   other: { today: { "gemini-4-neon": { in: 1e6, cached: 0, out: 0 } }, month: {} },
   ...over,
 });
-const RATES_F = (budget) => JSON.stringify({ rates: { f: { input: 10, cachedInput: 0, output: 0 } }, ...(budget ? { monthlyBudgetUsd: budget } : {}) });
+const RATES_F = (budget) => JSON.stringify({ rates: { f: { input: 10, cachedInput: 0, output: 1 } }, ...(budget ? { monthlyBudgetUsd: budget } : {}) });
 
 test("the built-in prices: Standard, Global, as of 2026-12-16", () => {
   assert.equal(PRICES_AS_OF, "2026-12-16");
@@ -42,11 +42,11 @@ test("costOf: neon at global and non-global prices", () => {
 });
 
 test("costOf: a family with no rate is listed, never priced at 0", () => {
-  assert.deepEqual(costOf({ "claude-x": { in: 10, cached: 0, out: 5 } }, DEFAULT_RATES, "global"), { usd: null, unpriced: ["claude-x"], tokens: { in: 10, cached: 0, out: 5 } });
+  assert.deepEqual(costOf({ "claude-x": { in: 10, cached: 0, out: 5 } }, DEFAULT_RATES, "global"), { usd: null, unpriced: ["claude-x"], unpricedTokens: { "claude-x": 15 }, tokens: { in: 10, cached: 0, out: 5 } });
   const mixed = costOf({ "claude-x": { in: 10, cached: 0, out: 5 }, "gemini-4-hydrogen": { in: 1e6, cached: 0, out: 0 } }, DEFAULT_RATES, "global");
   assert.equal(mixed.usd, 1.5);
   assert.deepEqual(mixed.unpriced, ["claude-x"]);
-  assert.deepEqual(costOf({}, DEFAULT_RATES, "global"), { usd: null, unpriced: [], tokens: { in: 0, cached: 0, out: 0 } });
+  assert.deepEqual(costOf({}, DEFAULT_RATES, "global"), { usd: null, unpriced: [], unpricedTokens: {}, tokens: { in: 0, cached: 0, out: 0 } });
 });
 
 test("readRateSettings: overrides one family, keeps the rest; junk falls back with a problem", () => {
@@ -121,11 +121,41 @@ test("withSpend: on the subscription the spend part isn't stale between the 10-m
   const reading = { source: "agy-statusline", plan: "Antigravity Starter Quota", mode: "quota", location: "global", fetchedMs: NOW, stale: false, windows: [WEEKLY_W] };
   assert.equal(withSpend(reading, usageOf({ fetchedMs: NOW - 12 * 60e3 }), readRateSettings(null), NOW).spend.stale, false);
   assert.equal(withSpend(reading, usageOf({ fetchedMs: NOW - 26 * 60e3 }), readRateSettings(null), NOW).spend.stale, true);
-  assert.equal(withSpend({ ...reading, mode: "cloud" }, usageOf({ fetchedMs: NOW - 12 * 60e3 }), readRateSettings(null), NOW).spend.stale, true);
+  assert.equal(withSpend({ ...reading, mode: "cloud", lastEventMs: NOW - 60e3 }, usageOf({ fetchedMs: NOW - 12 * 60e3 }), readRateSettings(null), NOW).spend.stale, true);
 });
 
 test("withSpend: on the subscription, sums from a month that has ended show nothing (even when the next sum fails)", () => {
   const reading = { source: "agy-statusline", plan: "Antigravity Starter Quota", mode: "quota", location: "global", fetchedMs: NOW, stale: false, windows: [WEEKLY_W] };
   const lastMonth = usageOf({ monthEndsMs: NOW - 1000 });
   assert.equal(withSpend(reading, lastMonth, readRateSettings(null), NOW), reading);
+});
+
+test("readRateSettings: an input or output rate of 0 is a problem (keeps the built-in rate); a free cache read is fine", () => {
+  const zero = readRateSettings('{"rates":{"gemini-4-neon":{"input":0,"cachedInput":0.1,"output":10},"gemini-4-argon":{"input":1,"cachedInput":0,"output":2}}}');
+  assert.deepEqual(zero.rates["gemini-4-neon"], DEFAULT_RATES["gemini-4-neon"]);
+  assert.deepEqual(zero.rates["gemini-4-argon"], { input: 1, cachedInput: 0, output: 2 });
+  assert.match(zero.problem, /rates\.gemini-4-neon needs input and output above 0 and cachedInput 0 or more/);
+});
+
+test("costOf: each family without a rate keeps its own token count", () => {
+  const c = costOf({ "gemini-4-neon": { in: 1e6, cached: 0, out: 0 }, "claude-x": { in: 5e6, cached: 0, out: 0 } }, DEFAULT_RATES, "global");
+  assert.equal(c.usd, 3);
+  assert.deepEqual(c.unpriced, ["claude-x"]);
+  assert.deepEqual(c.unpricedTokens, { "claude-x": 5e6 });
+});
+
+test("agyUsageEveryMs: every minute only while agy is on Google Cloud and has moved since the last sum, else every 10 minutes", () => {
+  assert.equal(AGY_USAGE_EVERY_MS, 60e3);
+  assert.equal(AGY_USAGE_IDLE_MS, 10 * 60e3);
+  const cloud = { mode: "cloud", lastEventMs: NOW - 1000 };
+  assert.equal(agyUsageEveryMs(cloud, null), AGY_USAGE_EVERY_MS); // no sum yet
+  assert.equal(agyUsageEveryMs(cloud, usageOf({ fetchedMs: NOW - 5000 })), AGY_USAGE_EVERY_MS); // an event after the sum
+  assert.equal(agyUsageEveryMs(cloud, usageOf({ fetchedMs: NOW })), AGY_USAGE_IDLE_MS); // idle since
+  assert.equal(agyUsageEveryMs({ mode: "quota", lastEventMs: NOW }, usageOf({ fetchedMs: NOW - 5000 })), AGY_USAGE_IDLE_MS);
+});
+
+test("withSpend: on Google Cloud but idle, the spend isn't stale between the 10-minute sums; in use, it is after 10", () => {
+  const reading = { source: "agy-statusline", plan: CLOUD_PLAN, mode: "cloud", location: "global", fetchedMs: NOW, stale: false, windows: [], lastEventMs: NOW - 20 * 60e3 };
+  assert.equal(withSpend(reading, usageOf({ fetchedMs: NOW - 12 * 60e3 }), readRateSettings(null), NOW).spend.stale, false);
+  assert.equal(withSpend({ ...reading, lastEventMs: NOW - 60e3 }, usageOf({ fetchedMs: NOW - 12 * 60e3 }), readRateSettings(null), NOW).spend.stale, true);
 });

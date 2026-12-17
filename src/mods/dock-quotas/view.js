@@ -40,8 +40,8 @@ export function shortReset(resetsMs, nowMs) {
 // A token count, short: 950, 12k, 1.2M.
 const tokensShort = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
 const tokenTotal = (t) => (t?.in ?? 0) + (t?.cached ?? 0) + (t?.out ?? 0);
-// What a cost reads as: dollars; tokens when none of them has a rate; $0.00 for nothing at all.
-const costText = (c) => (c.usd != null ? `$${c.usd.toFixed(2)}` : tokenTotal(c.tokens) ? `${tokensShort(tokenTotal(c.tokens))} tok` : "$0.00");
+// What a cost reads as: dollars ("+" when some tokens have no rate); tokens when none has a rate; $0.00 for nothing.
+const costText = (c) => (c.usd != null ? `$${c.usd.toFixed(2)}${c.unpriced?.length ? "+" : ""}` : tokenTotal(c.tokens) ? `${tokensShort(tokenTotal(c.tokens))} tok` : "$0.00");
 
 // Antigravity's estimated spend on a Google Cloud project (antigravity-payg.js spendWindows): today and this month,
 // in dollars; with a monthly budget, the month has a bar and a pace tick.
@@ -52,7 +52,7 @@ function spendRow(usage, w, nowMs, provider) {
   const pace = w.usedPercent != null && Number.isFinite(w.startsMs) && w.durationMs > 0 ? Math.max(0, Math.min(1, (nowMs - w.startsMs) / w.durationMs)) : null;
   const parts = [`${provider.title} · ${w.label}: ${value}${w.budgetUsd ? ` of $${w.budgetUsd} budget` : ""}`];
   if (tokenTotal(t)) parts.push(`${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`);
-  if (w.unpriced?.length) parts.push(`no rate for ${w.unpriced.join(", ")}`);
+  if (w.unpriced?.length) parts.push(`no rate for ${w.unpriced.map((fam) => `${fam} (${tokensShort(w.unpricedTokens?.[fam] ?? 0)} tok${w.usd != null ? ", not in the $" : ""})`).join(", ")}`);
   parts.push(`estimate at list prices (${sp.location ?? "global"}, ${PRICES_AS_OF})`);
   if (tokenTotal(w.other?.tokens)) parts.push(`not attributed: ${costText(w.other)}`);
   if (sp.ratesProblem) parts.push(sp.ratesProblem);

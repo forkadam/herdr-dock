@@ -158,3 +158,15 @@ test("helper: back on the subscription in the same conversation, its earlier Goo
     assert.deepEqual(run(home).cloud.month, { "gemini-4-neon": { in: 112, cached: 0, out: 0 } });
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("helper: a change of time zone splits the days again instead of reusing the cached split", () => {
+  const home = setup({ aaa: { cloud_from: sec("2026-12-16T00:00:00Z"), quota_last: null, seen: 1 } });
+  try {
+    // 2026-12-16T20:00Z is the 17th in Taipei, the 16th in UTC.
+    transcript(home, "aaa", [turn("2026-12-16T20:00:00Z", "gemini-4-neon-high", 9, 0, 0)]);
+    assert.deepEqual(run(home).cloud.today, { "gemini-4-neon": { in: 9, cached: 0, out: 0 } });
+    const r = spawnSync(process.execPath, [HELPER, "--cache", join(home, "usage-cache.json")], { encoding: "utf8",
+      env: { ...process.env, HOME: home, USERPROFILE: home, TZ: "UTC", HERDR_DOCK_NOW_MS: String(NOW) } });
+    assert.deepEqual(JSON.parse(r.stdout.trim().split("\n").pop()).cloud.today, {}); // the 17th in UTC: that turn was yesterday
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
