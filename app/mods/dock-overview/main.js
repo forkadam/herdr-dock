@@ -114,6 +114,7 @@ function monthsWithSpend(days) {
 function modelOrder(days, rates, location) {
   return periodSpend(days, Object.keys(days ?? {}), rates, location).models.map((m) => m.family);
 }
+var REPORT_SHARE_REFRESH_MS = 5 * 6e4;
 function parseLimit(input) {
   const m = /^\s*\$?\s*(\d+(?:\.\d+)?)\s*$/.exec(String(input ?? ""));
   const n = m ? Number(m[1]) : NaN;
@@ -131,6 +132,7 @@ function withLimit(text, usd) {
   }
   return { text: JSON.stringify({ ...d, monthlyBudgetUsd: usd }, null, 2) + "\n" };
 }
+var limitText = (usd) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
 function pieSlices(models, colorOf) {
   const priced = (models ?? []).filter((m) => m.usd != null && m.usd > 0);
   const total = priced.reduce((s, m) => s + m.usd, 0);
@@ -156,8 +158,8 @@ function pieSvg(slices, size, background) {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}">${shapes.join("")}</svg>
 `;
 }
-function pieKey(slices, size) {
-  const text = [size, ...slices.map((s) => `${s.color}:${s.share.toFixed(3)}`)].join("|");
+function pieKey(slices, size, background = "") {
+  const text = [size, background, ...slices.map((s) => `${s.color}:${s.share.toFixed(3)}`)].join("|");
   let h = 2166136261;
   for (let i = 0; i < text.length; i++) {
     h ^= text.charCodeAt(i);
@@ -167,6 +169,21 @@ function pieKey(slices, size) {
 }
 var PIE_REWRITE_MS = 864e5;
 var pieNeedsWrite = (writtenMs, nowMs) => writtenMs == null || nowMs - writtenMs > PIE_REWRITE_MS;
+async function saveLimitWith(read, write, usd) {
+  let error = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = await read();
+    const next = withLimit(before, usd);
+    if (next.error) return { error: next.error };
+    try {
+      await write(next.text, before);
+      return { error: null };
+    } catch (e) {
+      error = `Couldn't save: ${String(e?.message ?? e).slice(0, 120)}`;
+    }
+  }
+  return { error };
+}
 
 // src/mods/dock-overview/view.js
 var STATUS_ORDER = ["blocked", "done", "working", "idle"];
@@ -392,7 +409,6 @@ var pad2 = (n) => String(n).padStart(2, "0");
 var dayOf2 = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
 var currentMonth = (nowMs) => dayOf2(new Date(nowMs)).slice(0, 7);
 var money = (usd) => `$${usd.toFixed(2)}`;
-var limitText = (usd) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
 var defaultSel = () => ({ month: null, mode: "month", day: null });
 function dayFor(month, days, nowMs) {
   if (month === currentMonth(nowMs)) return dayOf2(new Date(nowMs));
@@ -404,8 +420,9 @@ function dayFor(month, days, nowMs) {
 function stepMonth(sel, months, dir, nowMs) {
   const shown = sel.month ?? currentMonth(nowMs);
   const i = months.indexOf(shown);
+  if (i < 0) return { month: null, mode: "month", day: null };
   const next = months[i - dir];
-  if (i < 0 || next === void 0) return sel;
+  if (next === void 0) return sel;
   return { month: next === currentMonth(nowMs) ? null : next, mode: "month", day: null };
 }
 var columnSel = (sel, day) => ({ month: sel.month, mode: "day", day });
@@ -582,22 +599,7 @@ var Overview = class extends View {
     }
     const path = `${slashPath(appHome())}/herdr-dock/antigravity.json`;
     cx.spawn(async (cx2) => {
-      let error = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const before = await readTextFile(path).catch(() => null);
-        const next = withLimit(before, usd);
-        if (next.error) {
-          error = next.error;
-          break;
-        }
-        try {
-          await writeTextFile(path, next.text, before);
-          error = null;
-          break;
-        } catch (e) {
-          error = `Couldn't save: ${String(e?.message ?? e).slice(0, 120)}`;
-        }
-      }
+      const { error } = await saveLimitWith(() => readTextFile(path).catch(() => null), (text, before) => writeTextFile(path, text, before), usd);
       this.limitError = error;
       if (!error) {
         this.editing = false;
@@ -612,12 +614,13 @@ var Overview = class extends View {
     if (!a || a.empty) return null;
     const slices = pieSlices(a.focus.models, modelColors(t, a.order));
     if (!slices.length) return null;
-    const key = pieKey(slices, PIE_PX);
+    const background = t.surface ?? t.chrome ?? t.background;
+    const key = pieKey(slices, PIE_PX, background);
     const rel = `${PIE_REL}/pie-${key}.svg`;
     const written = this.pies.get(key);
     if (pieNeedsWrite(written, Date.now()) && this.pieWriting !== key && !checking()) {
       this.pieWriting = key;
-      const svgText = pieSvg(slices, PIE_PX, t.surface ?? t.chrome ?? t.background);
+      const svgText = pieSvg(slices, PIE_PX, background);
       cx.spawn(async (cx2) => {
         try {
           const dir = `${slashPath(appHome())}/${PIE_REL}`;

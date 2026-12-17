@@ -774,7 +774,15 @@ function monthReport(days, month, rates, location, budgetUsd, nowMs) {
   };
 }
 function reportShare(usage, settings, location) {
-  return { days: usage.days, rates: settings.rates, budgetUsd: settings.budgetUsd ?? null, location: location ?? null, fetchedMs: usage.fetchedMs, problem: settings.problem ?? null };
+  const days = Object.fromEntries(Object.entries(usage.days ?? {}).map(([d, sides]) => [d, { cloud: sides?.cloud ?? {} }]));
+  return { days, rates: settings.rates, budgetUsd: settings.budgetUsd ?? null, location: location ?? null, fetchedMs: usage.fetchedMs, problem: settings.problem ?? null };
+}
+var REPORT_SHARE_REFRESH_MS = 5 * 6e4;
+function shareDue(last, share, nowMs) {
+  const { fetchedMs, ...rest } = share;
+  const text = JSON.stringify(rest);
+  const due = !last || last.text !== text || nowMs - last.at >= REPORT_SHARE_REFRESH_MS;
+  return { due, last: due ? { text, at: nowMs } : last };
 }
 function budgetAlerts(state, month, usd, budgetUsd) {
   if (!budgetUsd) return { fire: null, state };
@@ -789,6 +797,18 @@ var limitText = (usd) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
 function alertToast(threshold, usd, budgetUsd) {
   const title = threshold >= 100 ? `Antigravity reached ${limitText(budgetUsd)}` : `Antigravity at ${threshold}% of ${limitText(budgetUsd)}`;
   return { title, body: `Estimated $${usd.toFixed(2)} of ${limitText(budgetUsd)} this month on Google Cloud`, level: threshold >= 100 ? "error" : "warning" };
+}
+function alertStep(beforeText, month, usd, budgetUsd) {
+  if (!budgetUsd) return { write: null, fire: null };
+  let state = null;
+  try {
+    state = beforeText ? JSON.parse(beforeText) : null;
+  } catch {
+    state = null;
+  }
+  const r = budgetAlerts(state ?? { month: null, budgetUsd: null, fired: [] }, month, usd, budgetUsd);
+  if (JSON.stringify(r.state) === JSON.stringify(state)) return { write: null, fire: null };
+  return { write: JSON.stringify(r.state) + "\n", fire: r.fire };
 }
 
 // src/mods/dock-quotas/draw.js
@@ -1083,7 +1103,11 @@ var Quotas = class extends View {
   // Antigravity's tokens this month from its transcripts (herdr-agy-usage.mjs, shipped in this mod), and the rates
   // file. One run at a time, at most every `everyMs`. A failed run keeps the last sums (they go stale).
   reloadAgyUsage(cx, everyMs) {
-    if (this.agyUsageRunning || Date.now() - this.agyUsageAt < everyMs) return;
+    if (this.agyUsageRunning) {
+      if (everyMs === 0) this.agyRerun = true;
+      return;
+    }
+    if (Date.now() - this.agyUsageAt < everyMs) return;
     this.agyUsageRunning = true;
     this.agyUsageAt = Date.now();
     cx.spawn(async (cx2) => {
@@ -1107,43 +1131,46 @@ var Quotas = class extends View {
         this.agyUsageError = String(e).slice(0, 200);
       } finally {
         this.agyUsageRunning = false;
+        if (this.agyRerun) {
+          this.agyRerun = false;
+          this.reloadAgyUsage(cx2, 0);
+        }
         if (this.agyBase) this.agy = this.agyView(this.agyBase);
         this.publishTop();
         cx2.notify();
       }
     });
   }
+  // After a good sum: share the history for Overview's report (when it changed, else every few minutes: shareDue),
+  // then check this month's spend against the limit and toast a threshold crossed for the first time this month. The
+  // state is written before the toast, so a failed write never repeats one; that failure is only logged (the sums
+  // themselves arrived fine).
+  async afterAgyUsage(root, usage) {
+    const share = reportShare(usage, this.agySettings, this.agyBase?.location ?? null);
+    const due = shareDue(this.lastReport ?? null, share, Date.now());
+    if (due.due) {
+      this.lastReport = due.last;
+      setShared2(REPORT_KEY, share);
+    }
+    const budget = this.agySettings.budgetUsd;
+    if (!budget) return;
+    try {
+      const path = `${root}/${ALERTS_REL}`;
+      const before = await readTextFile(path).catch(() => null);
+      const usd = monthReport(share.days, usage.month, share.rates, share.location, budget, usage.fetchedMs).usd;
+      const step = alertStep(before, usage.month, usd, budget);
+      if (!step.write) return;
+      await writeTextFile(path, step.write, before);
+      if (step.fire) notify(alertToast(step.fire, usd, budget));
+    } catch (e) {
+      console.log(`dock-quotas: budget alert state not saved: ${e}`);
+    }
+  }
   // The highest used % across Claude, Codex and Antigravity, for the bottom bar's warnings: shared dock.quotas.top =
   // { p, stale, what, resetsMs, at } (what: "Antigravity 5-hour"; at: when it was published), or null with no reading.
   // Written when any of p, stale, what or resetsMs changes,
   // and again once `at` is TOP_REFRESH_MS old (the 30 s timer calls this), so a reading that stops being
   // refreshed (this mod unmounted or stuck) ages out of the warnings after 120 s.
-  // After a good sum: share the history for Overview's report (when it changed), then check this month's spend against
-  // the limit and toast a threshold crossed for the first time this month. The state is written before the toast, so a
-  // failed write never repeats one.
-  async afterAgyUsage(root, usage) {
-    const share = reportShare(usage, this.agySettings, this.agyBase?.location ?? null);
-    const text = JSON.stringify(share);
-    if (text !== this.lastReport) {
-      this.lastReport = text;
-      setShared2(REPORT_KEY, share);
-    }
-    const budget = this.agySettings.budgetUsd;
-    if (!budget) return;
-    const path = `${root}/${ALERTS_REL}`;
-    const before = await readTextFile(path).catch(() => null);
-    let state = null;
-    try {
-      state = before ? JSON.parse(before) : null;
-    } catch {
-      state = null;
-    }
-    const usd = monthReport(usage.days, usage.month, share.rates, share.location, budget, usage.fetchedMs).usd;
-    const r = budgetAlerts(state ?? { month: null, budgetUsd: null, fired: [] }, usage.month, usd, budget);
-    if (JSON.stringify(r.state) === JSON.stringify(state)) return;
-    await writeTextFile(path, JSON.stringify(r.state) + "\n", before);
-    if (r.fire) notify(alertToast(r.fire, usd, budget));
-  }
   publishTop() {
     this.publishReadings();
     const now = Date.now();
