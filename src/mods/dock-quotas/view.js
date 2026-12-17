@@ -22,6 +22,8 @@ const labelOf = (w) => (w.kind === "model" ? `weekly · ${w.label}` : w.kind ===
 const SHORT = { five_hour: "5h", weekly: "wk" };
 const shortOf = (w) => (w.kind === "model" ? w.label : w.kind === "bucket" || w.kind === "spend" ? w.short ?? w.label : SHORT[w.kind] ?? w.kind);
 
+// A spend window (Antigravity on Google Cloud) has its own age: the spend part's.
+const staleOf = (r, w) => Boolean(w.kind === "spend" ? r.spend?.stale : r.stale);
 const isReset = (w, nowMs) => Number.isFinite(nowMs) && Number.isFinite(w.resetsMs) && w.resetsMs <= nowMs;
 
 // The time left before a reset, short, for a one-line row: "38m", "2h 04m", "5d 5h", "<1m"; null when unknown or past.
@@ -44,17 +46,18 @@ const costText = (c) => (c.usd != null ? `$${c.usd.toFixed(2)}` : tokenTotal(c.t
 // Antigravity's estimated spend on a Google Cloud project (antigravity-payg.js spendWindows): today and this month,
 // in dollars; with a monthly budget, the month has a bar and a pace tick.
 function spendRow(usage, w, nowMs, provider) {
+  const sp = usage.spend ?? {};
   const value = costText(w);
   const t = w.tokens ?? {};
   const pace = w.usedPercent != null && Number.isFinite(w.startsMs) && w.durationMs > 0 ? Math.max(0, Math.min(1, (nowMs - w.startsMs) / w.durationMs)) : null;
   const parts = [`${provider.title} · ${w.label}: ${value}${w.budgetUsd ? ` of $${w.budgetUsd} budget` : ""}`];
   if (tokenTotal(t)) parts.push(`${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`);
   if (w.unpriced?.length) parts.push(`no rate for ${w.unpriced.join(", ")}`);
-  parts.push(`estimate at list prices (${usage.location ?? "global"}, ${PRICES_AS_OF})`);
+  parts.push(`estimate at list prices (${sp.location ?? "global"}, ${PRICES_AS_OF})`);
   if (tokenTotal(w.other?.tokens)) parts.push(`not attributed: ${costText(w.other)}`);
-  if (usage.ratesProblem) parts.push(usage.ratesProblem);
+  if (sp.ratesProblem) parts.push(sp.ratesProblem);
   parts.push("source: agy transcripts");
-  return { kind: "spend", label: w.label, short: w.short, value, usage: value, detail: formatAge(nowMs - usage.fetchedMs), stale: Boolean(usage.stale),
+  return { kind: "spend", label: w.label, short: w.short, value, usage: value, detail: formatAge(nowMs - sp.fetchedMs), stale: Boolean(sp.stale),
     tooltip: parts.join(" · "), percent: w.usedPercent ?? null, pace, reset: shortReset(w.resetsMs, nowMs) };
 }
 
@@ -96,19 +99,36 @@ export function quotaRows(usage, nowMs, provider) {
 export function quotaGroups(byId, nowMs) {
   return PROVIDERS
     .filter((p) => byId?.[p.id]?.windows?.length)
-    .map((p) => ({ id: p.id, title: p.title, agent: p.agent, icon: p.icon ?? null, plan: planLabel(byId[p.id].plan), rows: quotaRows(byId[p.id], nowMs, p) }));
+    .map((p) => ({ id: p.id, title: p.title, agent: p.agent, icon: p.icon ?? null, plan: planLabel(byId[p.id].plan), rows: withSections(byId[p.id], quotaRows(byId[p.id], nowMs, p)) }));
 }
 
-// The bottom bar's quota warning: the highest finite used % across providers (rounded), leaving out windows past their
-// reset, with which limit it is ("Antigravity 5-hour") and when it resets (null when unknown). Null: no reading.
+// Antigravity with both plans used this month: a section line over the subscription's quota (named by its plan) and
+// one over the Google Cloud spend. One part only: no section lines.
+function withSections(reading, rows) {
+  const spend = rows.filter((r) => r.kind === "spend");
+  const quota = rows.filter((r) => r.kind !== "spend");
+  if (!spend.length || !quota.length) return rows;
+  const section = (label, tooltip) => ({ kind: "section", label, short: null, value: "", usage: null, detail: "", stale: false, tooltip, percent: null, pace: null, reset: null });
+  return [
+    section(planLabel(reading.quotaPlan) ?? "Subscription", "The subscription's quota; it refills only while the subscription is in use"),
+    ...quota,
+    section("Google Cloud", "Estimated spend billed to the Google Cloud project this month"),
+    ...spend,
+  ];
+}
+
+// The bottom bar's quota warning: the highest finite used % across providers (rounded), fresh windows first, leaving
+// out windows past their reset, with which limit it is ("Antigravity 5-hour") and when it resets (null when unknown). Null: no reading.
 export function topQuota(byId, nowMs) {
   let best = null;
   for (const prov of PROVIDERS) {
     const r = byId?.[prov.id];
     for (const w of r?.windows ?? []) {
       if (!Number.isFinite(w.usedPercent) || isReset(w, nowMs)) continue;
-      if (!best || w.usedPercent > best.used) {
-        best = { used: w.usedPercent, stale: Boolean(r.stale), what: `${prov.title} ${labelOf(w)}`, resetsMs: Number.isFinite(w.resetsMs) ? w.resetsMs : null };
+      const stale = staleOf(r, w);
+      // A fresh window wins over a stale one (the warning skips a stale top: an old reading mustn't hide a live one).
+      if (!best || (best.stale && !stale) || (best.stale === stale && w.usedPercent > best.used)) {
+        best = { used: w.usedPercent, stale, what: `${prov.title} ${labelOf(w)}`, resetsMs: Number.isFinite(w.resetsMs) ? w.resetsMs : null };
       }
     }
   }
@@ -122,7 +142,7 @@ export function iconBadge(readings, nowMs) {
   for (const r of readings ?? []) {
     for (const w of r?.windows ?? []) {
       if (!Number.isFinite(w.usedPercent) || isReset(w, nowMs)) continue;
-      if (!best || w.usedPercent > best.p) best = { p: w.usedPercent, stale: Boolean(r.stale) };
+      if (!best || w.usedPercent > best.p) best = { p: w.usedPercent, stale: staleOf(r, w) };
     }
   }
   return best ? { text: `${Math.round(best.p)}%`, stale: best.stale } : null;
@@ -175,8 +195,12 @@ export function agySetupNotice(state, { busy = false, error = null } = {}) {
 // A reading as plain JSON for shared state (dock.quotas.readings): what Quotas shows, without its session map.
 export function publishable(reading) {
   if (!reading) return null;
-  const { source = null, plan = null, fetchedMs, stale, windows } = reading;
-  return { source, plan, fetchedMs, stale: Boolean(stale), windows: (windows ?? []).map((w) => ({ ...w })) };
+  const { source = null, plan = null, fetchedMs, stale, windows, quotaPlan, mode, spend } = reading;
+  const out = { source, plan, fetchedMs, stale: Boolean(stale), windows: (windows ?? []).map((w) => ({ ...w })) };
+  // Antigravity: the plan in use, the subscription's name, the spend part's age (the strip draws the same rows).
+  if (mode !== undefined) Object.assign(out, { mode, quotaPlan: quotaPlan ?? null });
+  if (spend) out.spend = { ...spend };
+  return out;
 }
 
 // quotaGroups -> the strip's items per provider: [{ id, title, agent, plan, items: [{ short, usage, reset, percent,
@@ -184,7 +208,7 @@ export function publishable(reading) {
 export function stripItems(groups) {
   return (groups ?? []).map((g) => ({
     id: g.id, title: g.title, agent: g.agent, icon: g.icon ?? null, plan: g.plan ?? null,
-    items: g.rows.map((r) => {
+    items: g.rows.filter((r) => r.kind !== "section").map((r) => {
       const level = r.percent == null ? "ok" : barLevel(r.percent);
       return { kind: r.kind ?? null, short: r.short, usage: r.usage, reset: level === "ok" ? null : r.reset ?? null, percent: r.percent, pace: r.pace, level, stale: r.stale, tooltip: r.tooltip };
     }),

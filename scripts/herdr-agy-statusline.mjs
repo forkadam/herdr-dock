@@ -15,6 +15,7 @@ import { join } from "node:path";
 const DIR = join(homedir(), ".gemini", "antigravity-cli", "statusline-cache");
 const FILE = join(DIR, "agy-statusline.json");
 const SETTINGS = join(homedir(), ".gemini", "antigravity-cli", "settings.json");
+const MAX_SPANS = 16;
 const MAX_SESSIONS = 200;
 const ID = /^[\w-]{1,64}$/;
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -53,26 +54,37 @@ function main(raw) {
   // A plan without quota is still a plan (a quota may just be missing from this one event); the Google Cloud project
   // sign-in sends neither.
   const mode = have || typeof event.plan_tier === "string" ? "quota" : gcp ? "cloud" : "none";
-  // Per conversation: when the cloud mode was first seen, when a quota was last seen. The 200 seen last are kept.
+  // Per conversation: when the cloud mode was first seen, when a quota was last seen, and its cloud spans ([first, last]
+  // cloud event; `open` while its latest event was cloud), so a switch back to the subscription keeps the earlier
+  // cloud turns cloud. The 200 conversations seen last are kept, and each one's last MAX_SPANS spans.
   const sessions = {};
   if (isObj(prev.sessions)) {
     for (const [k, v] of Object.entries(prev.sessions)) {
-      if (ID.test(k) && isObj(v)) sessions[k] = { cloud_from: num(v.cloud_from), quota_last: num(v.quota_last), seen: num(v.seen) ?? 0 };
+      if (!ID.test(k) || !isObj(v)) continue;
+      const spans = Array.isArray(v.spans) ? v.spans.filter((p) => Array.isArray(p) && num(p[0]) !== null && num(p[1]) !== null).map((p) => [p[0], p[1]]) : [];
+      sessions[k] = { cloud_from: num(v.cloud_from), quota_last: num(v.quota_last), seen: num(v.seen) ?? 0, spans, open: v.open === true && spans.length > 0 };
     }
   }
   const id = idOf(event);
   if (id) {
-    const s = sessions[id] ?? { cloud_from: null, quota_last: null, seen: now };
-    if (mode === "quota") s.quota_last = now;
-    if (mode === "cloud" && s.cloud_from == null) s.cloud_from = now;
+    const s = sessions[id] ?? { cloud_from: null, quota_last: null, seen: now, spans: [], open: false };
+    if (mode === "quota") { s.quota_last = now; s.open = false; }
+    if (mode === "cloud") {
+      if (s.cloud_from == null) s.cloud_from = now;
+      if (s.open) s.spans[s.spans.length - 1][1] = now;
+      else s.spans.push([now, now]);
+      s.open = true;
+      s.spans = s.spans.slice(-MAX_SPANS);
+    }
     s.seen = now;
     sessions[id] = s;
   }
   const kept = Object.entries(sessions).sort((a, b) => b[1].seen - a[1].seen).slice(0, MAX_SESSIONS);
   const out = {
     provider: "antigravity", source: "agy-statusline",
-    // A Google Cloud event names no plan: the Starter (or Pro) plan no longer applies.
-    plan: typeof event.plan_tier === "string" ? event.plan_tier.slice(0, 64) : mode === "cloud" ? null : prev.plan ?? null,
+    // The subscription's plan (Starter, Pro, ...), whichever plan is in use now: a Google Cloud event names none, and
+    // Quotas still shows the subscription's quota under its name. mode says which one is in use.
+    plan: typeof event.plan_tier === "string" ? event.plan_tier.slice(0, 64) : prev.plan ?? null,
     fetched_at_unix: have ? now : num(prev.fetched_at_unix) ?? now,
     buckets: have ? buckets : isObj(prev.buckets) ? prev.buckets : {},
     mode,

@@ -1,6 +1,7 @@
 // Antigravity on a Google Cloud project: list prices, the rates file, and the spend windows Quotas draws
 // (src/shared/antigravity-payg.js).
 import test from "node:test";
+import { CLOUD_PLAN } from "../src/shared/antigravity.js";
 import assert from "node:assert/strict";
 import { DEFAULT_RATES, NON_GLOBAL_FACTOR, PRICES_AS_OF, SPEND_STALE_MS, costOf, familyOf, parseAgyUsageOutput, readRateSettings, spendWindows, withSpend } from "../src/shared/antigravity-payg.js";
 
@@ -77,14 +78,34 @@ test("spendWindows: today and month; the month has a % only with a budget; reset
   assert.equal(spendWindows(usageOf(), readRateSettings(RATES_F()), "global", NOW)[1].usedPercent, null);
 });
 
-test("withSpend: the cloud reading gets the spend windows, an estimate plan, and goes stale with an old helper run", () => {
-  const reading = { source: "agy-statusline", plan: null, mode: "cloud", location: "global", fetchedMs: NOW - 5000, stale: false, windows: [] };
+const WEEKLY_W = { kind: "weekly", usedPercent: 17, resetsMs: NOW + 2 * 86400e3, durationMs: 7 * 86400e3 };
+
+test("withSpend: on Google Cloud the spend windows follow the Starter ones, each part with its own age", () => {
+  const reading = { source: "agy-statusline", plan: CLOUD_PLAN, quotaPlan: "Antigravity Starter Quota", mode: "cloud", location: "global",
+    fetchedMs: NOW - 2 * 3600e3, stale: true, windows: [WEEKLY_W] };
+  const r = withSpend(reading, usageOf({ fetchedMs: NOW - 5000 }), readRateSettings(null), NOW);
+  assert.deepEqual(r.windows.map((w) => w.kind), ["weekly", "spend", "spend"]);
+  assert.equal(r.plan, CLOUD_PLAN);
+  assert.equal(r.stale, true);
+  assert.equal(r.fetchedMs, NOW - 2 * 3600e3);
+  assert.deepEqual(r.spend, { fetchedMs: NOW - 5000, stale: false, location: "global", ratesProblem: null });
+  assert.equal(withSpend(reading, usageOf({ fetchedMs: NOW - SPEND_STALE_MS - 1 }), readRateSettings(null), NOW).spend.stale, true);
+  assert.ok(withSpend(reading, usageOf(), readRateSettings("junk"), NOW).spend.ratesProblem);
+});
+
+test("withSpend: back on Starter, this month's cloud spend still shows", () => {
+  const reading = { source: "agy-statusline", plan: "Antigravity Starter Quota", mode: "quota", location: "global", fetchedMs: NOW, stale: false, windows: [WEEKLY_W] };
   const r = withSpend(reading, usageOf(), readRateSettings(null), NOW);
-  assert.equal(r.plan, "Google Cloud · est.");
-  assert.deepEqual(r.windows.map((w) => w.label), ["today", "month"]);
-  assert.equal(r.fetchedMs, NOW);
-  assert.equal(r.stale, false);
-  assert.equal(withSpend(reading, usageOf({ fetchedMs: NOW - SPEND_STALE_MS - 1 }), readRateSettings(null), NOW).stale, true);
+  assert.deepEqual(r.windows.map((w) => w.kind), ["weekly", "spend", "spend"]);
+  assert.equal(r.plan, "Antigravity Starter Quota");
+});
+
+test("withSpend: back on Starter in a new month with no cloud tokens, no spend part", () => {
+  const reading = { source: "agy-statusline", plan: "Antigravity Starter Quota", mode: "quota", location: "global", fetchedMs: NOW, stale: false, windows: [WEEKLY_W] };
+  const r = withSpend(reading, usageOf({ cloud: { today: {}, month: {} } }), readRateSettings(null), NOW);
+  assert.equal(r, reading);
+  // On Google Cloud, $0.00 rows still show (the plan in use).
+  assert.equal(withSpend({ ...reading, mode: "cloud" }, usageOf({ cloud: { today: {}, month: {} } }), readRateSettings(null), NOW).windows.length, 3);
 });
 
 test("parseAgyUsageOutput: the helper's last line; junk and ok:false are null", () => {
@@ -94,4 +115,17 @@ test("parseAgyUsageOutput: the helper's last line; junk and ok:false are null", 
   assert.equal(parseAgyUsageOutput(""), null);
   assert.equal(parseAgyUsageOutput('{"ok":false,"error":"x"}'), null);
   assert.equal(parseAgyUsageOutput('{"ok":true}'), null); // no sums
+});
+
+test("withSpend: on the subscription the spend part isn't stale between the 10-minute sums", () => {
+  const reading = { source: "agy-statusline", plan: "Antigravity Starter Quota", mode: "quota", location: "global", fetchedMs: NOW, stale: false, windows: [WEEKLY_W] };
+  assert.equal(withSpend(reading, usageOf({ fetchedMs: NOW - 12 * 60e3 }), readRateSettings(null), NOW).spend.stale, false);
+  assert.equal(withSpend(reading, usageOf({ fetchedMs: NOW - 26 * 60e3 }), readRateSettings(null), NOW).spend.stale, true);
+  assert.equal(withSpend({ ...reading, mode: "cloud" }, usageOf({ fetchedMs: NOW - 12 * 60e3 }), readRateSettings(null), NOW).spend.stale, true);
+});
+
+test("withSpend: on the subscription, sums from a month that has ended show nothing (even when the next sum fails)", () => {
+  const reading = { source: "agy-statusline", plan: "Antigravity Starter Quota", mode: "quota", location: "global", fetchedMs: NOW, stale: false, windows: [WEEKLY_W] };
+  const lastMonth = usageOf({ monthEndsMs: NOW - 1000 });
+  assert.equal(withSpend(reading, lastMonth, readRateSettings(null), NOW), reading);
 });

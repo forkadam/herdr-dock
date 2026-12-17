@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { AGY_CACHE_REL, AGY_STALE_MS, parseAgyCache } from "../src/shared/antigravity.js";
+import { AGY_CACHE_REL, AGY_STALE_MS, CLOUD_PLAN, parseAgyCache } from "../src/shared/antigravity.js";
 
 const WRITER = join(import.meta.dirname, "..", "scripts", "herdr-agy-statusline.mjs");
 const PAYLOAD = readFileSync(new URL("./fixtures/antigravity/statusline.json", import.meta.url), "utf8");
@@ -53,7 +53,7 @@ const TPATH = (id) => `/home/u/.gemini/antigravity-cli/brain/${id}/.system_gener
 const quotaEvent = (id) => JSON.stringify({ ...JSON.parse(PAYLOAD), transcript_path: TPATH(id), conversation_id: id });
 const cloudEvent = (id) => { const e = { ...JSON.parse(PAYLOAD), transcript_path: TPATH(id), conversation_id: id, email: "someone@example.com" }; delete e.quota; delete e.plan_tier; return JSON.stringify(e); };
 
-test("writer: a Google Cloud event sets mode cloud, clears the plan and records the conversation", () => {
+test("writer: a Google Cloud event sets mode cloud, keeps the subscription's plan and records the conversation", () => {
   const home = mkdtempSync(join(tmpdir(), "agy-"));
   try {
     setGcp(home, { project: "proj-x", location: "global" });
@@ -63,7 +63,7 @@ test("writer: a Google Cloud event sets mode cloud, clears the plan and records 
     write(home, cloudEvent("abc-123"));
     const c = cacheOf(home);
     assert.equal(c.mode, "cloud");
-    assert.equal(c.plan, null);
+    assert.equal(c.plan, "Google AI Pro"); // the subscription's name, kept for its section in Quotas
     assert.equal(c.gcp_location, "global");
     assert.ok(c.last_event_unix >= before.last_event_unix);
     assert.ok(c.sessions["abc-123"].quota_last > 0);
@@ -166,20 +166,50 @@ test("parseAgyCache: Gemini and 3p 5-hour and weekly always, other buckets once 
   assert.equal(parseAgyCache(cache({}), now), null);
 });
 
-test("parseAgyCache: mode cloud drops the Starter buckets and keeps the reading", () => {
-  const now = Date.parse("2026-12-17T02:00:00Z");
-  const r = parseAgyCache(JSON.stringify({ provider: "antigravity", source: "agy-statusline", plan: null, mode: "cloud", gcp_location: "global",
-    fetched_at_unix: now / 1000 - 3600, last_event_unix: now / 1000 - 30, buckets: { "gemini-weekly": { remaining_fraction: 0.83, reset_time: "2026-12-23T08:18:36Z" } } }), now);
+const PNOW = Date.parse("2026-12-17T02:00:00Z");
+const agyCache = (o) => JSON.stringify({ provider: "antigravity", source: "agy-statusline", ...o });
+const WEEKLY = { remaining_fraction: 0.83, reset_time: "2026-12-19T02:00:00Z" };
+const PAST_5H = { remaining_fraction: 1, reset_time: "2026-12-17T01:00:00Z" };
+
+test("parseAgyCache: on Google Cloud the Starter windows stay until their reset, under the cloud badge", () => {
+  const r = parseAgyCache(agyCache({ mode: "cloud", plan: "Antigravity Starter Quota", gcp_location: "global", fetched_at_unix: PNOW / 1000 - 3600,
+    last_event_unix: PNOW / 1000, buckets: { "gemini-weekly": WEEKLY, "gemini-5h": PAST_5H }, sessions: { a: { cloud_from: 1, quota_last: null, seen: 1 } } }), PNOW);
+  assert.equal(r.plan, CLOUD_PLAN);
+  assert.equal(r.quotaPlan, "Antigravity Starter Quota");
+  assert.deepEqual(r.windows.map((w) => w.kind), ["weekly"]); // the 5-hour window is past its reset
   assert.equal(r.mode, "cloud");
-  assert.deepEqual(r.windows, []);
+  assert.equal(r.cloudSeen, true);
+  assert.equal(r.lastEventMs, PNOW);
+  assert.equal(r.fetchedMs, PNOW - 3600e3);
   assert.equal(r.location, "global");
-  assert.equal(r.plan, null);
-  assert.equal(r.fetchedMs, now - 30e3);
-  // A quota-mode cache is read as before, with its mode.
-  const q = parseAgyCache(JSON.stringify({ provider: "antigravity", source: "agy-statusline", plan: "Pro", mode: "quota", fetched_at_unix: now / 1000,
-    buckets: { "gemini-weekly": { remaining_fraction: 0.83, reset_time: "2026-12-23T08:18:36Z" } } }), now);
-  assert.equal(q.mode, "quota");
-  assert.equal(q.windows.length, 1);
+});
+
+test("parseAgyCache: the shipped writer's cloud cache (no plan, no buckets) reads with no windows", () => {
+  const r = parseAgyCache(agyCache({ mode: "cloud", plan: null, gcp_location: "global", last_event_unix: PNOW / 1000 - 30, buckets: {} }), PNOW);
+  assert.deepEqual(r.windows, []);
+  assert.equal(r.quotaPlan, null);
+  assert.equal(r.plan, CLOUD_PLAN);
+  assert.equal(r.fetchedMs, PNOW - 30e3);
+  assert.equal(r.location, "global");
+  assert.equal(r.cloudSeen, false);
+});
+
+test("parseAgyCache: quota mode keeps the plan as the badge and a past window as reset", () => {
+  const r = parseAgyCache(agyCache({ mode: "quota", plan: "Google AI Pro", fetched_at_unix: PNOW / 1000, last_event_unix: PNOW / 1000,
+    buckets: { "gemini-weekly": WEEKLY, "gemini-5h": PAST_5H } }), PNOW);
+  assert.equal(r.plan, "Google AI Pro");
+  assert.equal(r.quotaPlan, "Google AI Pro");
+  assert.deepEqual(r.windows.map((w) => w.kind), ["five_hour", "weekly"]);
+  // A cache from before modes reads as quota.
+  assert.equal(parseAgyCache(agyCache({ plan: "Pro", fetched_at_unix: PNOW / 1000, buckets: { "gemini-weekly": WEEKLY } }), PNOW).mode, "quota");
+});
+
+test("parseAgyCache: quota mode with no windows is null unless Google Cloud was used", () => {
+  assert.equal(parseAgyCache(agyCache({ mode: "quota", plan: "Pro", fetched_at_unix: PNOW / 1000, last_event_unix: PNOW / 1000, buckets: {} }), PNOW), null);
+  const r = parseAgyCache(agyCache({ mode: "quota", plan: "Pro", fetched_at_unix: PNOW / 1000, last_event_unix: PNOW / 1000, buckets: {},
+    sessions: { a: { cloud_from: 5, quota_last: 9, seen: 9 } } }), PNOW);
+  assert.deepEqual(r.windows, []);
+  assert.equal(r.cloudSeen, true);
 });
 
 test("writer: an event with a plan but no quota is not the cloud mode, even with gcp set", () => {
@@ -193,5 +223,38 @@ test("writer: an event with a plan but no quota is not the cloud mode, even with
     assert.equal(c.mode, "quota");
     assert.equal(c.plan, "Google AI Pro");
     assert.equal(c.sessions.s2.cloud_from, null);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("parseAgyCache: on Google Cloud an unstarted window (1970 reset) is left out, so no lone Starter section stays", () => {
+  const unstarted = { remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" };
+  const r = parseAgyCache(agyCache({ mode: "cloud", plan: "Antigravity Starter Quota", fetched_at_unix: PNOW / 1000 - 3600, last_event_unix: PNOW / 1000,
+    buckets: { "gemini-5h": PAST_5H, "gemini-weekly": { ...WEEKLY, reset_time: "2026-12-17T01:30:00Z" }, "3p-5h": unstarted, "3p-weekly": unstarted } }), PNOW);
+  assert.deepEqual(r.windows, []);
+  // On the subscription they still show (as "not started").
+  const q = parseAgyCache(agyCache({ mode: "quota", plan: "Pro", fetched_at_unix: PNOW / 1000, buckets: { "gemini-weekly": WEEKLY, "3p-5h": unstarted } }), PNOW);
+  assert.deepEqual(q.windows.map((w) => w.label ?? w.kind), ["weekly", "3p-5h"]);
+});
+
+test("writer: each conversation keeps its Google Cloud spans, closed by a quota event, so switching back keeps the earlier spend", () => {
+  const home = mkdtempSync(join(tmpdir(), "agy-"));
+  try {
+    setGcp(home, { project: "proj-x", location: "global" });
+    write(home, cloudEvent("c1"));
+    write(home, cloudEvent("c1"));
+    let s = cacheOf(home).sessions.c1;
+    assert.equal(s.spans.length, 1);
+    assert.equal(s.open, true);
+    assert.ok(s.spans[0][1] >= s.spans[0][0]);
+    write(home, quotaEvent("c1"));
+    s = cacheOf(home).sessions.c1;
+    assert.equal(s.open, false);
+    assert.equal(s.spans.length, 1);
+    assert.ok(s.quota_last >= s.spans[0][1]);
+    write(home, cloudEvent("c1"));
+    s = cacheOf(home).sessions.c1;
+    assert.equal(s.spans.length, 2);
+    assert.equal(s.open, true);
+    assert.equal(s.cloud_from, s.spans[0][0]); // the first cloud event, as before
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

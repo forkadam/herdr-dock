@@ -37,6 +37,8 @@ const TOP_REFRESH_MS = 55000;
 const SETUP_CHECK_MS = 60000;
 // Antigravity on a Google Cloud project: its transcripts are summed (herdr-agy-usage.mjs) at most this often.
 const AGY_USAGE_EVERY_MS = 60e3;
+// Back on the subscription after Google Cloud this month: only the day and the month roll over.
+const AGY_USAGE_IDLE_MS = 10 * 60e3;
 
 export default class Quotas extends View {
   init(_props, cx) {
@@ -48,7 +50,7 @@ export default class Quotas extends View {
     // The status-line self-checks, per tool (TOOLS): Claude Code's and Antigravity's.
     this.setups = { claude: { state: null, busy: false, error: null, nextAt: 0 }, agy: { state: null, busy: false, error: null, nextAt: 0 } };
     this.agy = null; // Antigravity's reading (its status-line cache; on a Google Cloud project, with the spend rows)
-    this.agyCloud = null; // the status-line reading while agy bills a Google Cloud project (mode "cloud"), else null
+    this.agyBase = null; // Antigravity's status-line reading (parseAgyCache), before the spend is added
     this.agyUsage = null; // the last good transcript sums (herdr-agy-usage.mjs); kept when a run fails
     this.agySettings = readRateSettings(null); // <app home>/herdr-dock/antigravity.json: rates, monthly budget
     this.agyUsageAt = 0;
@@ -252,9 +254,12 @@ export default class Quotas extends View {
       try {
         const text = await readTextFile(`${slashPath(home())}/${AGY_CACHE_REL}`).catch(() => null);
         const reading = parseAgyCache(text, Date.now());
-        this.agyCloud = reading?.mode === "cloud" ? reading : null;
+        this.agyBase = reading;
         this.agy = this.agyView(reading);
-        if (this.agyCloud) this.reloadAgyUsage(cx);
+        // On Google Cloud the spend grows: summed every minute. Back on the subscription only the day and the month roll
+        // over: every 10 minutes, while a conversation was ever billed to Google Cloud.
+        if (reading?.mode === "cloud") this.reloadAgyUsage(cx, AGY_USAGE_EVERY_MS);
+        else if (reading?.cloudSeen) this.reloadAgyUsage(cx, AGY_USAGE_IDLE_MS);
         if (!reading) this.checkSetup(cx, "agy");
       } catch (e) {
         console.log(`dock-quotas: Antigravity read failed: ${e}`);
@@ -266,17 +271,17 @@ export default class Quotas extends View {
     });
   }
 
-  // What Quotas shows for Antigravity: its quota reading, or on a Google Cloud project the spend rows (none until the
-  // first sum arrives, so the group stays hidden rather than showing the old quota).
+  // What Quotas shows for Antigravity: the subscription's quota, then this month's Google Cloud spend when on a Google
+  // Cloud project or when this month has some (withSpend decides), once the first sum has arrived.
   agyView(reading) {
-    if (reading?.mode !== "cloud") return reading;
-    return this.agyUsage ? withSpend(reading, this.agyUsage, this.agySettings, Date.now()) : reading;
+    if (!reading || !this.agyUsage) return reading;
+    return withSpend(reading, this.agyUsage, this.agySettings, Date.now());
   }
 
   // Antigravity's tokens this month from its transcripts (herdr-agy-usage.mjs, shipped in this mod), and the rates
-  // file. One run at a time, at most every AGY_USAGE_EVERY_MS. A failed run keeps the last sums (they go stale).
-  reloadAgyUsage(cx) {
-    if (this.agyUsageRunning || Date.now() - this.agyUsageAt < AGY_USAGE_EVERY_MS) return;
+  // file. One run at a time, at most every `everyMs`. A failed run keeps the last sums (they go stale).
+  reloadAgyUsage(cx, everyMs) {
+    if (this.agyUsageRunning || Date.now() - this.agyUsageAt < everyMs) return;
     this.agyUsageRunning = true;
     this.agyUsageAt = Date.now();
     cx.spawn(async (cx) => {
@@ -293,7 +298,7 @@ export default class Quotas extends View {
         this.agyUsageError = String(e).slice(0, 200);
       } finally {
         this.agyUsageRunning = false;
-        if (this.agyCloud) this.agy = this.agyView(this.agyCloud);
+        if (this.agyBase) this.agy = this.agyView(this.agyBase);
         this.publishTop();
         cx.notify();
       }
@@ -390,7 +395,7 @@ export default class Quotas extends View {
     const groups = quotaGroups({ claude: this.claude(), codex: this.codex, antigravity: this.agy }, Date.now());
     const setup = this.setupRow(t, "claude");
     const agySetup = this.setupRow(t, "agy");
-    const cloud = agyCloudNotice({ cloud: Boolean(this.agyCloud), hasUsage: Boolean(this.agyUsage), error: this.agyUsageError });
+    const cloud = agyCloudNotice({ cloud: this.agyBase?.mode === "cloud", hasUsage: Boolean(this.agyUsage), error: this.agyUsageError });
     const cloudRow = cloud && div().id("quota-agy-cloud").px(16).py(4).flex_none().truncate().text_size(12)
       .text_color(this.agyUsageError ? (t.blocked ?? HIGH) : t.muted).tooltip(cloud.tip).child(cloud.text);
     let n = 0;

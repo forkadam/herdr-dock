@@ -39,6 +39,10 @@ export const hasBar = (r) => !(r.kind === "spend" && r.percent == null);
 
 // One line per window: label, bar, usage, time to reset; the rest is in its tooltip.
 export function quotaRowEl(t, r, id, { px = 16 } = {}) {
+  // A section line (Antigravity with both plans used): the part's name, small, above its rows.
+  if (r.kind === "section") {
+    return div().id(id).px(px).pt(4).flex_none().truncate().text_size(10.5).text_color(t.dim).tooltip(r.tooltip).child(r.label);
+  }
   const level = barLevel(r.percent ?? 0);
   return h_flex().id(id).px(px).h(24).gap(8).flex_none().items_center().tooltip(r.tooltip)
     .when(r.stale, (el) => el.opacity(0.55))

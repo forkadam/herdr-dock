@@ -141,3 +141,20 @@ test("helper: a conversation's cloud start is remembered when its record later m
     assert.deepEqual(out.other.today, {});
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("helper: back on the subscription in the same conversation, its earlier Google Cloud turns stay cloud", () => {
+  const span = [sec("2026-12-17T00:30:00Z"), sec("2026-12-17T01:00:30Z")];
+  const home = setup({ aaa: { cloud_from: span[0], quota_last: sec("2026-12-17T01:40:00Z"), seen: sec("2026-12-17T01:40:00Z"), spans: [span], open: false } });
+  try {
+    transcript(home, "aaa", [turn("2026-12-17T00:30:10Z", "gemini-4-neon-high", 5, 0, 0), turn("2026-12-17T01:00:00Z", "gemini-4-neon-high", 7, 0, 0),
+      turn("2026-12-17T01:39:00Z", "gemini-4-neon-high", 100, 0, 0)]);
+    const out = run(home);
+    assert.deepEqual(out.cloud.month, { "gemini-4-neon": { in: 12, cached: 0, out: 0 } });
+    assert.deepEqual(out.other.month, { "gemini-4-neon": { in: 100, cached: 0, out: 0 } });
+    // An open span (still on Google Cloud) runs to now.
+    writeFileSync(join(home, AGY_CACHE_REL), JSON.stringify({ provider: "antigravity", mode: "cloud",
+      sessions: { aaa: { cloud_from: span[0], quota_last: null, seen: span[1], spans: [span], open: true } } }));
+    rmSync(join(home, "usage-cache.json"), { force: true });
+    assert.deepEqual(run(home).cloud.month, { "gemini-4-neon": { in: 112, cached: 0, out: 0 } });
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

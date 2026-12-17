@@ -177,9 +177,9 @@ test("topQuota: the highest window across providers, named, with its reset time"
   const byId = {
     claude: S({ windows: [{ kind: "weekly", usedPercent: 69, resetsMs: now + 1 }, { kind: "model", label: "Fable", usedPercent: 10 }] }),
     codex: null,
-    antigravity: S({ stale: true, windows: [{ kind: "five_hour", usedPercent: 90.56, resetsMs: now + 60_000 }, { kind: "weekly", usedPercent: 99, resetsMs: now - 1 }] }),
+    antigravity: S({ windows: [{ kind: "five_hour", usedPercent: 90.56, resetsMs: now + 60_000 }, { kind: "weekly", usedPercent: 99, resetsMs: now - 1 }] }),
   };
-  assert.deepEqual(topQuota(byId, now), { p: 91, stale: true, what: "Antigravity 5-hour", resetsMs: now + 60_000 });
+  assert.deepEqual(topQuota(byId, now), { p: 91, stale: false, what: "Antigravity 5-hour", resetsMs: now + 60_000 });
   assert.deepEqual(topQuota({ claude: S({ windows: [{ kind: "model", label: "Fable", usedPercent: 12 }] }) }, now),
     { p: 12, stale: false, what: "Claude weekly · Fable", resetsMs: null });
   assert.equal(topQuota({}, now), null);
@@ -187,6 +187,7 @@ test("topQuota: the highest window across providers, named, with its reset time"
 
 // ---- Antigravity on a Google Cloud project: the spend rows (src/shared/antigravity-payg.js windows) ----
 import { readRateSettings, withSpend } from "../src/shared/antigravity-payg.js";
+import { CLOUD_PLAN } from "../src/shared/antigravity.js";
 
 const AGY = PROVIDERS.find((p) => p.id === "antigravity");
 const PNOW = Date.parse("2026-12-17T02:00:00Z");
@@ -196,7 +197,7 @@ const spendUsage = (cloudMonth, otherToday = {}) => ({
   cloud: { today: { "gemini-4-neon": { in: 150608, cached: 1080814, out: 11838 } }, month: cloudMonth },
   other: { today: otherToday, month: {} },
 });
-const CLOUD = { source: "agy-statusline", plan: null, mode: "cloud", location: "global", fetchedMs: PNOW, stale: false, windows: [] };
+const CLOUD = { source: "agy-statusline", plan: CLOUD_PLAN, quotaPlan: null, mode: "cloud", location: "global", fetchedMs: PNOW, stale: false, windows: [] };
 const spendReading = (budget, cloudMonth = { "gemini-4-neon": { in: 1e6, cached: 0, out: 0 } }, otherToday = {}) =>
   withSpend(CLOUD, spendUsage(cloudMonth, otherToday), readRateSettings(budget ? JSON.stringify({ monthlyBudgetUsd: budget }) : null), PNOW);
 
@@ -246,4 +247,53 @@ test("agyCloudNotice: on a Google Cloud project with no sum yet, Quotas says why
   const failed = agyCloudNotice({ cloud: true, hasUsage: false, error: "no answer" });
   assert.equal(failed.text, "Antigravity: couldn't add up the transcripts");
   assert.match(failed.tip, /no answer/);
+});
+
+// Both plans used this month: the subscription's quota and the Google Cloud spend in one group.
+const STARTER_WEEKLY = { kind: "weekly", usedPercent: 17, resetsMs: PNOW + 2 * 86400e3, durationMs: 7 * 86400e3 };
+const both = (over = {}) => withSpend({ ...CLOUD, quotaPlan: "Antigravity Starter Quota", fetchedMs: PNOW - 2 * 3600e3, stale: true, windows: [STARTER_WEEKLY], ...over },
+  spendUsage({ "gemini-4-neon": { in: 1e6, cached: 0, out: 0 } }), readRateSettings(null), PNOW);
+
+test("quotaGroups: both plans used → a section line over each part", () => {
+  const g = quotaGroups({ antigravity: both() }, PNOW)[0];
+  assert.equal(g.plan, CLOUD_PLAN);
+  assert.deepEqual(g.rows.map((r) => r.label), ["Antigravity Starter Quota", "weekly", "Google Cloud", "today", "month"]);
+  assert.deepEqual(g.rows.filter((r) => r.kind === "section").map((r) => r.label), ["Antigravity Starter Quota", "Google Cloud"]);
+  // Each part has its own age: the Starter row is stale, the spend rows are not.
+  assert.deepEqual(g.rows.filter((r) => r.kind !== "section").map((r) => r.stale), [true, false, false]);
+});
+
+test("quotaGroups: one part only → no section lines", () => {
+  assert.ok(!quotaGroups({ antigravity: spendReading(null) }, PNOW)[0].rows.some((r) => r.kind === "section"));
+  const starterOnly = { ...CLOUD, mode: "quota", plan: "Antigravity Starter Quota", quotaPlan: "Antigravity Starter Quota", windows: [STARTER_WEEKLY] };
+  assert.ok(!quotaGroups({ antigravity: starterOnly }, PNOW)[0].rows.some((r) => r.kind === "section"));
+});
+
+test("quotaGroups: an old cache's quota part is labelled Subscription", () => {
+  assert.equal(quotaGroups({ antigravity: both({ quotaPlan: null }) }, PNOW)[0].rows[0].label, "Subscription");
+});
+
+test("publishable → quotaGroups gives the strip the same rows", () => {
+  const r = both({ location: "us-central1" });
+  const pub = JSON.parse(JSON.stringify(publishable(r)));
+  assert.deepEqual(quotaGroups({ antigravity: pub }, PNOW), quotaGroups({ antigravity: r }, PNOW));
+  assert.match(quotaGroups({ antigravity: pub }, PNOW)[0].rows.find((x) => x.label === "today").tooltip, /us-central1/);
+  const items = stripItems(quotaGroups({ antigravity: pub }, PNOW))[0].items;
+  assert.deepEqual(items.map((it) => it.short), ["wk", "today", "mo"]);
+});
+
+test("topQuota: a budget spend window is stale only when the spend part is", () => {
+  const r = withSpend({ ...CLOUD, stale: true }, spendUsage({ "gemini-4-neon": { in: 4e6, cached: 0, out: 0 } }), readRateSettings(JSON.stringify({ monthlyBudgetUsd: 15 })), PNOW);
+  const t = topQuota({ antigravity: r }, PNOW);
+  assert.deepEqual([t.p, t.stale], [80, false]);
+  assert.equal(iconBadge([r], PNOW).stale, false);
+});
+
+test("topQuota: a fresh window wins over a higher stale one (an old Starter reading can't hide a Claude warning)", () => {
+  const claude = { source: "statusline", plan: null, fetchedMs: PNOW, stale: false, windows: [{ kind: "five_hour", usedPercent: 92, resetsMs: PNOW + 3600e3 }] };
+  const agy = { ...CLOUD, stale: true, windows: [{ ...STARTER_WEEKLY, usedPercent: 98 }] };
+  const t = topQuota({ claude, antigravity: agy }, PNOW);
+  assert.deepEqual([t.p, t.stale, t.what], [92, false, "Claude 5-hour"]);
+  // Only stale ones: the highest, marked stale.
+  assert.deepEqual([topQuota({ antigravity: agy }, PNOW).p, topQuota({ antigravity: agy }, PNOW).stale], [98, true]);
 });

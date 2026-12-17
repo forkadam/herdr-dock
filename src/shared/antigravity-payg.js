@@ -16,6 +16,8 @@ export const DEFAULT_RATES = {
 export const NON_GLOBAL_FACTOR = 1.1;
 // The helper runs about once a minute while agy is in the cloud mode: a sum older than this is marked stale.
 export const SPEND_STALE_MS = 10 * 60e3;
+// Back on the subscription Quotas sums every 10 minutes (only the day and month roll over): stale after two missed sums.
+export const SPEND_IDLE_STALE_MS = 25 * 60e3;
 
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const isRate = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
@@ -94,14 +96,17 @@ export function spendWindows(usage, settings, location, nowMs) {
   return [today, month];
 }
 
-// The cloud-mode reading (parseAgyCache) with the spend rows in place of the quota windows.
+// Antigravity's reading (parseAgyCache) with this month's estimated Google Cloud spend after its quota windows, while
+// on a Google Cloud project or when this month has cloud spend (after switching back to the subscription). spend: that
+// part's own age, staleness, location and rates problem; the reading's plan, fetchedMs and stale stay its quota's.
 export function withSpend(reading, usage, settings, nowMs) {
+  const cloud = reading?.mode === "cloud";
+  // Sums from a month that has ended say nothing about this one (the next sum may have failed).
+  const used = nowMs < usage?.monthEndsMs && Object.values(usage?.cloud?.month ?? {}).some((t) => (t?.in ?? 0) + (t?.cached ?? 0) + (t?.out ?? 0) > 0);
+  if (!cloud && !used) return reading;
   return {
     ...reading,
-    plan: "Google Cloud · est.",
-    windows: spendWindows(usage, settings, reading?.location ?? null, nowMs),
-    fetchedMs: usage.fetchedMs,
-    stale: nowMs - usage.fetchedMs > SPEND_STALE_MS,
-    ratesProblem: settings?.problem ?? null,
+    windows: [...(reading?.windows ?? []), ...spendWindows(usage, settings, reading?.location ?? null, nowMs)],
+    spend: { fetchedMs: usage.fetchedMs, stale: nowMs - usage.fetchedMs > (cloud ? SPEND_STALE_MS : SPEND_IDLE_STALE_MS), location: reading?.location ?? null, ratesProblem: settings?.problem ?? null },
   };
 }

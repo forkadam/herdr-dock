@@ -1204,11 +1204,17 @@ No Python is needed anywhere; everything runs on Node.
   - **When it updates**: while an `agy` session runs (that's when agy runs its status line). Between sessions Quotas
     keeps the last reading, faded as stale after 15 minutes.
   - **On a Google Cloud project** (agy's "Use a Google Cloud project" sign-in, billed per token through Vertex AI):
-    there is no quota, so the group shows the **estimated spend** instead: **today** and **month** in US dollars, under
-    "Google Cloud · est.". The old quota bars are hidden. How it works:
-    - The writer notes each event's mode (`quota`, `cloud` when an event has no quota and agy's `settings.json` has
-      `gcp.project`, or `none`), and per conversation (its id only) when the cloud mode began.
-    - Quotas runs `mods/dock-quotas/herdr-agy-usage.mjs` at most once a minute while agy is in the cloud mode. It sums
+    the group's badge reads "Google Cloud · est." and the group shows the **estimated spend**: **today** and **month**
+    in US dollars. Used both plans this month? The group shows both parts, each under a small section line: the
+    subscription's quota (named by its plan, "Subscription" when the writer hasn't seen its name), until each window's
+    reset while you're on Google Cloud, and the Google Cloud spend, which stays after you switch back until the month
+    ends. The badge always names the plan in use now. How it works:
+    - The writer notes each event's mode (`quota` when an event has a quota or a plan, `cloud` when it has neither and
+      agy's `settings.json` has `gcp.project`, or `none`), keeps the subscription's plan name through cloud events,
+      and per conversation (its id only) its cloud spans: from its first cloud event to its last, closed by a quota
+      event, so switching back to the subscription keeps that conversation's earlier turns counted as Google Cloud.
+    - Quotas runs `mods/dock-quotas/herdr-agy-usage.mjs` at most once a minute while agy is in the cloud mode, and every
+      10 minutes on the subscription after a conversation was billed to Google Cloud. It sums
       the tokens of this month's `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` by local
       day and model family, keeping only numbers in `<app home>/herdr-dock/agy-usage-cache.json`. Turns of a
       conversation the writer never saw in the cloud mode (older ones, subagents) count as "not attributed": shown in
