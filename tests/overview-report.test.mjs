@@ -121,3 +121,12 @@ test("stepMonth: a picked month no longer in the list steps back to the current 
   assert.deepEqual(stepMonth({ month: "2025-12", mode: "month", day: null }, ["2026-12", "2026-11"], -1, NOW), defaultSel());
   assert.deepEqual(stepMonth({ month: "2025-12", mode: "day", day: "2025-12-03" }, ["2026-12"], 1, NOW), defaultSel());
 });
+
+test("reportView: which way the month can step (‹ older, › newer)", () => {
+  const cur = reportView(share(), READINGS, defaultSel(), NOW).agy;
+  assert.deepEqual([cur.canOlder, cur.canNewer], [true, false]);
+  const nov = reportView(share(), READINGS, { month: "2026-11", mode: "month", day: null }, NOW).agy;
+  assert.deepEqual([nov.canOlder, nov.canNewer], [false, true]);
+  const only = reportView(share({ days: { "2026-12-01": DAYS["2026-12-01"] } }), READINGS, defaultSel(), NOW).agy;
+  assert.deepEqual([only.canOlder, only.canNewer], [false, false]);
+});

@@ -44,7 +44,7 @@ function otherLines(readings, nowMs) {
     .map((g) => ({ id: g.id, title: g.title, items: g.items, text: g.items.map((i) => `${i.short} ${i.usage}`).join(" · ") }));
 }
 
-// -> { others, agy: null (no share) | { months, month, day, focus: { label, usd, models }, order, limit: { usd, text },
+// -> { others, agy: null (no share) | { months, canOlder, canNewer (a month that way), month, day, focus: { label, usd, models }, order, limit: { usd, text },
 // pace (0..1 or null), empty, stale, asOf ("HH:MM" of the sums), fetchedMs, problem } }. months: newest first, the current month always in.
 export function reportView(share, readings, sel, nowMs) {
   const others = otherLines(readings, nowMs);
@@ -69,7 +69,10 @@ export function reportView(share, readings, sel, nowMs) {
   const at = new Date(share.fetchedMs);
   const asOf = `${pad(at.getHours())}:${pad(at.getMinutes())}`;
   const stale = nowMs - share.fetchedMs > SPEND_IDLE_STALE_MS;
-  return { others, agy: { months, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
+  const i = months.indexOf(shown);
+  const canOlder = i >= 0 && i < months.length - 1;
+  const canNewer = i > 0;
+  return { others, agy: { months, canOlder, canNewer, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
 }
 
 // Overview's report commands (herdr-app do dock-overview.<name>; keys.json can bind them) -> { sel } (the new

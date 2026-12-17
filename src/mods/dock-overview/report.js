@@ -28,17 +28,25 @@ function textButton(t, id, label, on, active = false) {
     .hover((st) => st.bg(t.hover)).on_click((_e, cx) => on(cx)).child(label);
 }
 
+// ‹ or ›: the text colour with a hover when there is a month that way, else muted grey (legible), no hover, and a
+// tooltip saying why it does nothing.
+function stepButton(t, id, label, can, tip, off, on) {
+  const el = div().id(id).px(8).py(2).rounded(5).text_size(14).font_medium();
+  return can
+    ? el.cursor_pointer().text_color(t.foreground).hover((st) => st.bg(t.hover)).tooltip(tip).on_click((_e, cx) => on(cx)).child(label)
+    : el.text_color(t.muted).tooltip(off).child(label);
+}
+
 function header(t, v, ui) {
   const a = v.agy;
   const shown = a ? a.month.month : null;
-  const i = a ? a.months.indexOf(shown) : -1;
   return h_flex().flex_none().gap(8).items_center()
     .child(div().text_size(14).font_semibold().child("Quota report"))
     .child(div().flex_1())
     .when(Boolean(a), (el) => el
-      .child(textButton(t, "qr-older", "‹", (cx) => ui.on.step(-1, cx)).when(i >= a.months.length - 1, (b) => b.opacity(0.35)))
+      .child(stepButton(t, "qr-older", "‹", a.canOlder, "Previous month", "No earlier month with Google Cloud spend", (cx) => ui.on.step(-1, cx)))
       .child(div().min_w(72).flex().justify_center().text_size(12.5).text_color(t.foreground).child(monthLabel(shown)))
-      .child(textButton(t, "qr-newer", "›", (cx) => ui.on.step(1, cx)).when(i <= 0, (b) => b.opacity(0.35)))
+      .child(stepButton(t, "qr-newer", "›", a.canNewer, "Next month", "No later month", (cx) => ui.on.step(1, cx)))
       .child(div().w(8))
       .child(textButton(t, "qr-month", "Month", (cx) => ui.on.mode("month", cx), !a.day))
       .child(textButton(t, "qr-day", "Day", (cx) => ui.on.mode("day", cx), Boolean(a.day))));
