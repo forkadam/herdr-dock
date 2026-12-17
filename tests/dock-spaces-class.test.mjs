@@ -285,8 +285,8 @@ test("dock-spaces: an agy agent gets its title from the name pass and a Copy pil
   herdr.data.spaces = [{ id: "A", name: "scratch", tabs: [{ id: "ta" }], active: true }];
   herdr.data.agents = [{ address: "t7", space: "A", pane: "p7", app: "antigravity", program: { key: "antigravity", name: "Antigravity" }, status: "idle", title: "t7", tab_name: "4" }];
   herdr.data.hc = () => ({ code: 0, stdout: JSON.stringify({ foreground: { pid: 99 }, created_ms: Date.now() - 60_000 }), stderr: "" });
-  herdr.data.files.set("C:/home/.gemini/antigravity-cli/statusline-cache/agy-statusline.json",
-    JSON.stringify({ provider: "antigravity", terminals: { 99: { title: "Email sharing", seen: Date.now() / 1000 - 5 } } }));
+  herdr.data.files.set("C:/home/.gemini/antigravity-cli/herdr-dock-terminals/99.json", JSON.stringify({ title: "Email sharing", seen: Date.now() / 1000 - 5, started: "Thu Dec 17 10:14:50 2026" }));
+  herdr.data.exec = (c, a) => (c === "env" && a.join(" ") === "LC_ALL=C ps -o lstart= -p 99" ? { code: 0, stdout: "Thu Dec 17 10:14:50 2026\n", stderr: "" } : { code: 1, stdout: "", stderr: "" });
   const s = new Spaces(); s.init({}, cx); s.render(cx);
   s.refreshNames(cx); await cx.last;
   assert.equal(s.names.get("t7")?.name, "Email sharing");
@@ -318,4 +318,24 @@ test("dock-spaces: a Claude row's Copy is its peer name, and an unnamed Claude r
   resetHandlers();
   s.hoveredAgent = "t2"; s.render(cx);
   assert.equal(handlers()["space-agent-copy-t2:on_click"], undefined);
+});
+
+test("dock-spaces: a change in agy's notes folder reads the names at once, not on the 15-second pass", async () => {
+  resetHost();
+  herdr.data.checking = false;
+  herdr.data.layout = left(300);
+  herdr.data.spaces = [{ id: "A", name: "scratch", tabs: [{ id: "ta" }], active: true }];
+  herdr.data.agents = [{ address: "t7", space: "A", pane: "p7", app: "antigravity", program: { key: "antigravity", name: "Antigravity" }, status: "idle", title: "t7", tab_name: "4" }];
+  herdr.data.hc = () => ({ code: 0, stdout: JSON.stringify({ foreground: { pid: 99 }, created_ms: Date.now() - 60_000 }), stderr: "" });
+  const watched = [];
+  let changed;
+  herdr.data.watchFolder = (p) => { watched.push(p); return watched.length === 1 ? new Promise((r) => { changed = r; }) : new Promise(() => {}); };
+  const s = new Spaces(); s.init({}, cx); s.render(cx);
+  s.refreshNames(cx); await cx.last; // the 1-second check's first pass once agent rows are drawn
+  assert.ok(watched.some((p) => p === "C:/home/.gemini/antigravity-cli/herdr-dock-terminals"), JSON.stringify(watched));
+  herdr.data.files.set("C:/home/.gemini/antigravity-cli/herdr-dock-terminals/99.json", JSON.stringify({ title: "New title", seen: Date.now() / 1000, started: null }));
+  changed(["C:/home/.gemini/antigravity-cli/herdr-dock-terminals/99.json"]);
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  await cx.last;
+  assert.equal(s.names.get("t7")?.name, "New title");
 });

@@ -7,6 +7,8 @@ import { sigOf } from "./claude.js";
 
 // The cache, under the home folder (the writer runs from agy, which doesn't know Herdr's app home).
 export const AGY_CACHE_REL = ".gemini/antigravity-cli/statusline-cache/agy-statusline.json";
+// One note per agy process (<pid>.json: its conversation's title, seen, started), written by herdr-agy-statusline.mjs.
+export const AGY_TERMINALS_REL = ".gemini/antigravity-cli/herdr-dock-terminals";
 // The status line reports only while an agy session runs: a reading older than this is marked stale.
 export const AGY_STALE_MS = 15 * 60e3;
 
@@ -65,28 +67,38 @@ export function parseAgyCache(text, nowMs) {
 // An Antigravity (agy) agent on this machine (an address with "/" is another machine's).
 export const isLocalAgy = (a) => !a.address.includes("/") && (a.app === "antigravity" || a.program?.key === "antigravity");
 
+// A title as one plain line: control, invisible and direction characters to spaces, at most 80 whole characters (the
+// writer's rule, applied again: the note is a file anyone could edit).
+export function cleanAgyTitle(v) {
+  if (typeof v !== "string") return "";
+  const plain = v.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]+/g, " ").replace(/\s+/g, " ").trim();
+  return [...plain].slice(0, 80).join("").trim();
+}
+
 // address -> { sig, pid, createdMs, name } for each local agy agent in `list` named by its process's conversation title,
-// as herdr-agy-statusline.mjs noted it (cache `terminals`). The title counts only for the pid hc reports in front of the
-// terminal and only when noted after the terminal was made (a reused pid's old title never names a new terminal).
-// io.get(address): the parsed `hc get <address> --json`, or null; io.readCache(): the cache text, or null. A lookup
-// that throws costs only that agent its name.
+// as herdr-agy-statusline.mjs noted it (AGY_TERMINALS_REL/<pid>.json). The note counts only for the pid hc reports in
+// front of the terminal, only when noted after the terminal was made, and, when both sides know it, only for the same
+// process start time (a reused pid's old note never names a new agy).
+// io.get(address): the parsed `hc get <address> --json`, or null; io.readTerminal(pid): the note's text, or null;
+// io.started(pid): that pid's start time as `ps -o lstart=` prints it, or null when unknown. A lookup that throws costs
+// only that agent its name.
 export async function readAgyNames(list, io, nowMs) {
   const out = new Map();
-  const local = list.filter(isLocalAgy);
-  if (!local.length) return out;
-  let terminals = null;
-  try { terminals = JSON.parse((await io.readCache()) ?? "null")?.terminals ?? null; } catch { terminals = null; }
-  if (!terminals || typeof terminals !== "object") return out;
-  for (const a of local) {
+  for (const a of list.filter(isLocalAgy)) {
     try {
       const info = await io.get(a.address);
       const pid = info?.foreground?.pid;
       const createdMs = info?.created_ms;
       if (!isNum(pid) || !isNum(createdMs)) continue;
-      const t = terminals[String(pid)];
-      if (!t || typeof t.title !== "string" || !t.title.trim() || !isNum(t.seen)) continue;
+      const t = JSON.parse((await io.readTerminal(pid)) ?? "null");
+      const name = cleanAgyTitle(t?.title);
+      if (!name || !isNum(t.seen)) continue;
       if (t.seen * 1000 < createdMs - 5000 || t.seen * 1000 > nowMs + 60_000) continue;
-      out.set(a.address, { sig: sigOf(a), pid, createdMs, name: t.title.trim().slice(0, 80) });
+      if (typeof t.started === "string" && t.started) {
+        const now = await io.started(pid);
+        if (now && now !== t.started) continue;
+      }
+      out.set(a.address, { sig: sigOf(a), pid, createdMs, name });
     } catch { /* this agent goes without a name this pass */ }
   }
   return out;

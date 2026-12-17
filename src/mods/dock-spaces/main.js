@@ -15,7 +15,7 @@ import { showTerminal } from "../_page.js";
 import { agentIcon, agentStatus } from "../_agent.js";
 import { readPeerNames, isLocalClaude, sigOf, claudeKey } from "../../shared/claude.js";
 import { withAgents, rowLabel, sharedNames, foldRows, copyTarget } from "../../shared/agent-rows.js";
-import { AGY_CACHE_REL, isLocalAgy, readAgyNames } from "../../shared/antigravity.js";
+import { AGY_TERMINALS_REL, isLocalAgy, readAgyNames } from "../../shared/antigravity.js";
 import { slashPath } from "../../shared/path.js";
 
 function find(node, id) {
@@ -115,7 +115,9 @@ export default class Spaces extends View {
     cx.timer.every(250, (cx) => this.checkNew(cx));
     // herdr-dock: each agent's peer name, only while agent rows are drawn (render sets drawsAgents).
     this.names = new Map(); // address -> { sig, pid, createdMs, name }
-    this.namesKey = null; // claudeKey() at the last pass; null while agent rows aren't drawn
+    this.namesKey = null; // namesKeyOf() at the last pass; null while agent rows aren't drawn
+    this.notesWatch = null; // the watch on agy's notes folder (a title changed: look again at once), while agent rows are drawn
+    this.notesRetryMs = 0;
     this.drawsAgents = false;
     this.hoveredAgent = null;
     this.copiedAgent = null;
@@ -128,6 +130,7 @@ export default class Spaces extends View {
   // a session that ended or was restarted in its terminal never keeps its old name.
   refreshNames(cx) {
     if (!this.drawsAgents || checking()) return;
+    this.watchNotes(cx);
     this.namesKey = namesKeyOf(agents());
     if (this.fetchingNames) { this.namesAgain = true; return; }
     this.fetchingNames = true;
@@ -139,8 +142,15 @@ export default class Spaces extends View {
           return r.code === 0 ? JSON.parse(r.stdout) : null;
         },
         readRecord: (pid) => readTextFile(`${root}/.claude/sessions/${pid}.json`),
-        // Antigravity's status-line cache: each agy process's conversation title (herdr-agy-statusline.mjs).
-        readCache: () => readTextFile(`${root}/${AGY_CACHE_REL}`),
+        // Each agy process's note (its conversation title, start time), from herdr-agy-statusline.mjs.
+        readTerminal: (pid) => readTextFile(`${root}/${AGY_TERMINALS_REL}/${pid}.json`),
+        // That pid's start time as the writer noted it (`ps -o lstart=`, C locale); null with no ps (Windows).
+        started: async (pid) => {
+          try {
+            const r = await exec("env", ["LC_ALL=C", "ps", "-o", "lstart=", "-p", String(pid)], { timeout: 2000 });
+            return r.code === 0 ? r.stdout.trim() || null : null;
+          } catch { return null; }
+        },
       };
       try {
         do {
@@ -155,6 +165,27 @@ export default class Spaces extends View {
         this.fetchingNames = false;
       }
     });
+  }
+
+  // Watches agy's notes folder while agent rows are drawn, so a new or changed title shows at once, not on the next
+  // 15-second pass. A folder that isn't there yet (agy hasn't run) is tried again after NAMES_MS; render stops it.
+  watchNotes(cx) {
+    if (this.notesWatch || Date.now() < this.notesRetryMs) return;
+    const w = watchFolder(`${slashPath(home())}/${AGY_TERMINALS_REL}`);
+    this.notesWatch = w;
+    cx.spawn(async (cx) => {
+      let changed = [];
+      try { changed = await w; } catch { this.notesRetryMs = Date.now() + NAMES_MS; }
+      if (this.notesWatch !== w) return; // stopped meanwhile
+      this.notesWatch = null;
+      if (changed?.length) this.refreshNames(cx); // starts the next watch too
+    });
+  }
+
+  stopNotes() {
+    const w = this.notesWatch;
+    this.notesWatch = null;
+    try { w?.cancel?.(); } catch {}
   }
 
   // The agent's name (a Claude peer name, an agy conversation title), only while the entry is still the same local agent
@@ -721,6 +752,7 @@ export default class Spaces extends View {
     if (face !== "full") {
       this.drawsAgents = false;
       this.namesKey = null;
+      this.stopNotes();
       if (this.names.size) this.names = new Map();
       this.ordered();
       if (face === "icon") return iconRail(t, "mods/dock-spaces/icon.svg", "Spaces", () => requestFocus(myId));
@@ -730,6 +762,7 @@ export default class Spaces extends View {
     this.drawsAgents = !collapsed;
     if (!this.drawsAgents) {
       this.namesKey = null;
+      this.stopNotes();
       if (this.names.size) this.names = new Map();
     }
     const list = this.grouped(t, collapsed);

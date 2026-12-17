@@ -6,12 +6,17 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { AGY_CACHE_REL, AGY_STALE_MS, CLOUD_PLAN, isLocalAgy, parseAgyCache, readAgyNames } from "../src/shared/antigravity.js";
+import { AGY_CACHE_REL, AGY_STALE_MS, AGY_TERMINALS_REL, CLOUD_PLAN, isLocalAgy, parseAgyCache, readAgyNames } from "../src/shared/antigravity.js";
+import { execFileSync } from "node:child_process";
+import { readdirSync, statSync, utimesSync } from "node:fs";
 
 const WRITER = join(import.meta.dirname, "..", "scripts", "herdr-agy-statusline.mjs");
 const PAYLOAD = readFileSync(new URL("./fixtures/antigravity/statusline.json", import.meta.url), "utf8");
 const write = (home, input, args = []) => spawnSync(process.execPath, [WRITER, ...args], { input, encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home } });
 const cacheOf = (home) => JSON.parse(readFileSync(join(home, AGY_CACHE_REL), "utf8"));
+// One agy process's note (its conversation title, start time): a file of its own, so two agy processes never race.
+const termOf = (home, pid) => JSON.parse(readFileSync(join(home, AGY_TERMINALS_REL, `${pid}.json`), "utf8"));
+const lstartOf = (pid) => execFileSync("ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } }).trim();
 
 test("writer: keeps the plan and the quota buckets only, prints nothing", () => {
   const home = mkdtempSync(join(tmpdir(), "agy-"));
@@ -278,34 +283,43 @@ test("writer: notes its parent process's conversation title, one short line", ()
   const home = mkdtempSync(join(tmpdir(), "agy-"));
   try {
     write(home, JSON.stringify({ ...JSON.parse(PAYLOAD), conversation_title: "  Fix\nthe \u0007  build " + "x".repeat(200) }));
-    const t = cacheOf(home).terminals[String(process.pid)]; // the writer's parent is this test process
+    const t = termOf(home, process.pid); // the writer's parent is this test process
     assert.ok(t.title.startsWith("Fix the build x"), t.title);
     assert.ok(!/[\n\u0007]/.test(t.title));
     assert.ok(t.title.length <= 80);
     assert.ok(t.seen > 0);
+    if (process.platform !== "win32") assert.equal(t.started, lstartOf(process.pid)); // tells a reused pid apart
+    assert.equal("terminals" in cacheOf(home), false);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test("writer: no title is null; the 50 processes seen last are kept", () => {
   const home = mkdtempSync(join(tmpdir(), "agy-"));
   try {
-    const terminals = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [String(100000 + i), { title: `t${i}`, seen: i + 1 }]));
-    mkdirSync(join(home, AGY_CACHE_REL, ".."), { recursive: true });
-    writeFileSync(join(home, AGY_CACHE_REL), JSON.stringify({ provider: "antigravity", terminals }));
+    const dir = join(home, AGY_TERMINALS_REL);
+    mkdirSync(dir, { recursive: true });
+    for (let i = 0; i < 60; i++) {
+      const p = join(dir, `${100000 + i}.json`);
+      writeFileSync(p, JSON.stringify({ title: `t${i}`, seen: i + 1, started: null }));
+      utimesSync(p, 1000 + i, 1000 + i);
+    }
     const e = JSON.parse(PAYLOAD); delete e.conversation_title;
     write(home, JSON.stringify(e));
-    const c = cacheOf(home).terminals;
-    assert.equal(c[String(process.pid)].title, null);
-    assert.equal(Object.keys(c).length, 50);
-    assert.ok(!("100000" in c) && "100059" in c);
+    assert.equal(termOf(home, process.pid).title, null);
+    const left = readdirSync(dir);
+    assert.equal(left.length, 50);
+    assert.ok(!left.includes("100000.json") && left.includes("100059.json"));
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 // Spaces' names for agy agents: the writer's per-process title, proven by the terminal's foreground pid and start.
 const AGY_T7 = { address: "t7", app: "antigravity", program: { key: "antigravity" }, pane: "p1" };
 const CLAUDE_T1 = { address: "t1", app: "claude-code", program: { key: "claude" }, pane: "p2" };
-const namesIo = (terminals, get = () => ({ foreground: { pid: 99 }, created_ms: 1000 })) => ({
-  get: async (address) => get(address), readCache: async () => JSON.stringify({ provider: "antigravity", terminals }) });
+// terminals: { pid: note }; started(pid): what ps says now (null: unknown).
+const namesIo = (terminals, get = () => ({ foreground: { pid: 99 }, created_ms: 1000 }), started = () => null) => ({
+  get: async (address) => get(address),
+  readTerminal: async (pid) => (terminals[pid] ? JSON.stringify(terminals[pid]) : null),
+  started: async (pid) => started(pid) });
 
 test("readAgyNames: a local agy agent is named by its process's title", async () => {
   const m = await readAgyNames([AGY_T7, CLAUDE_T1], namesIo({ 99: { title: "Email sharing", seen: 5 } }), 10_000);
@@ -328,8 +342,8 @@ test("readAgyNames: no title, no entry, a remote agent, or a failing get name no
   const t8 = { ...AGY_T7, address: "t8", pane: "p8" };
   const io = namesIo({ 99: { title: "Next", seen: 5 } }, (address) => { if (address === "t7") throw new Error("gone"); return { foreground: { pid: 99 }, created_ms: 1000 }; });
   assert.deepEqual([...(await readAgyNames([AGY_T7, t8], io, 10_000)).keys()], ["t8"]);
-  const noCache = { get: async () => ({ foreground: { pid: 99 }, created_ms: 1000 }), readCache: async () => null };
-  assert.equal((await readAgyNames([AGY_T7], noCache, 10_000)).size, 0);
+  const unreadable = { get: async () => ({ foreground: { pid: 99 }, created_ms: 1000 }), readTerminal: async () => { throw new Error("gone"); }, started: async () => null };
+  assert.equal((await readAgyNames([AGY_T7], unreadable, 10_000)).size, 0);
 });
 
 test("writer: run through a shell (a pipe after it, as with --tee), the title is noted for the shell's parent too", { skip: process.platform === "win32" }, () => {
@@ -338,8 +352,7 @@ test("writer: run through a shell (a pipe after it, as with --tee), the title is
     const input = JSON.stringify({ ...JSON.parse(PAYLOAD), conversation_title: "Through a shell" });
     const r = spawnSync("/bin/sh", ["-c", `"${process.execPath}" "${WRITER}" --tee | cat >/dev/null`], { input, encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home } });
     assert.equal(r.status, 0, r.stderr);
-    const t = cacheOf(home).terminals;
-    assert.equal(t[String(process.pid)]?.title, "Through a shell"); // this test process is agy here: the shell's parent
+    assert.equal(termOf(home, process.pid).title, "Through a shell"); // this test process is agy here: the shell's parent
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -348,10 +361,41 @@ test("writer: titles lose invisible and direction characters and are cut on whol
   try {
     const title = "ab\u0085c‮d‏ e" + "x".repeat(72) + "\u{1F600}tail";
     write(home, JSON.stringify({ ...JSON.parse(PAYLOAD), conversation_title: title }));
-    const got = cacheOf(home).terminals[String(process.pid)].title;
+    const got = termOf(home, process.pid).title;
     assert.ok(!/[\u0080-\u009f‎‏‪-‮⁦-⁩]/.test(got), JSON.stringify(got));
     assert.ok(!/[\ud800-\udbff](?![\udc00-\udfff])/.test(got), "no lone surrogate: " + JSON.stringify(got));
     assert.ok([...got].length <= 80);
     assert.ok(got.startsWith("ab c d e"), JSON.stringify(got));
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("readAgyNames: a note from another process with the same pid (a different start time) names nothing", async () => {
+  const note = { 99: { title: "Other conversation", seen: 5, started: "Thu Dec 17 09:00:00 2026" } };
+  assert.equal((await readAgyNames([AGY_T7], namesIo(note, undefined, () => "Thu Dec 17 10:14:50 2026"), 10_000)).size, 0);
+  assert.equal((await readAgyNames([AGY_T7], namesIo(note, undefined, () => "Thu Dec 17 09:00:00 2026"), 10_000)).get("t7").name, "Other conversation");
+  // No start time on either side (no ps, as on Windows): the pid and the terminal's start decide, as before.
+  assert.equal((await readAgyNames([AGY_T7], namesIo(note, undefined, () => null), 10_000)).size, 1);
+});
+
+test("readAgyNames: a title is cleaned again (one line, no invisible characters, 80 whole characters)", async () => {
+  const note = { 99: { title: "a\nb\u202Ec " + "y".repeat(90) + "\u{1F600}", seen: 5, started: null } };
+  const name = (await readAgyNames([AGY_T7], namesIo(note), 10_000)).get("t7").name;
+  assert.ok(name.startsWith("a b c y"), JSON.stringify(name));
+  assert.ok(!/[\n\u202e]/.test(name) && [...name].length <= 80);
+});
+
+test("writer: an unchanged title isn't written again (Spaces watches these files), a changed one is", () => {
+  const home = mkdtempSync(join(tmpdir(), "agy-"));
+  try {
+    const ev = (title) => JSON.stringify({ ...JSON.parse(PAYLOAD), conversation_title: title });
+    write(home, ev("Same"));
+    const first = termOf(home, process.pid);
+    const p = join(home, AGY_TERMINALS_REL, `${process.pid}.json`);
+    utimesSync(p, 1000, 1000); // a marker: a rewrite would move it
+    write(home, ev("Same"));
+    assert.deepEqual(termOf(home, process.pid), first);
+    assert.equal(Math.round(statSync(p).mtimeMs / 1000), 1000);
+    write(home, ev("Renamed"));
+    assert.equal(termOf(home, process.pid).title, "Renamed");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
