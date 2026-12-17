@@ -1,7 +1,7 @@
 // src/mods/dock-quotas/main.js
 import { View, div as div3, svg as svg3, image as image2 } from "gpui-kit";
 import { v_flex as v_flex2, h_flex as h_flex2 } from "gpui-base";
-import { theme, shared as shared2, setShared as setShared2, props, checking, home, appHome, readTextFile, writeTextFile, watchFolder, exec, knownAgents, notify, window as window2 } from "herdr";
+import { theme, shared as shared2, setShared as setShared2, props, checking, home, appHome, readTextFile, writeTextFile, watchFolder, exec, knownAgents, nextCommand, notify, window as window2 } from "herdr";
 
 // src/mods/_feature.js
 import { div, svg } from "gpui-kit";
@@ -865,6 +865,12 @@ var Quotas = class extends View {
       this.reloadCodex(cx2);
       this.reloadCli(cx2);
       this.reloadAgy(cx2);
+    });
+    cx.spawn(async (cx2) => {
+      for (; ; ) {
+        const c = await nextCommand();
+        if (c === "reload-agy") this.reloadAgyUsage(cx2, 0);
+      }
     });
     this.reloadCli(cx);
     this.reloadAgy(cx);
