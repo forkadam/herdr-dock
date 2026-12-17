@@ -61,6 +61,32 @@ function spendRow(usage, w, nowMs, provider) {
     tooltip: parts.join(" · "), percent: w.usedPercent ?? null, pace, reset: shortReset(w.resetsMs, nowMs) };
 }
 
+// A rate in $ per 1M tokens: two decimals, three when it needs them ($0.075).
+const rateText = (r) => `$${Number(r.toFixed(3)) === Number(r.toFixed(2)) ? r.toFixed(2) : r.toFixed(3)}`;
+// A model as its line reads: "gemini-4-neon" -> "neon"; any other name as it is.
+const modelShort = (family) => family.replace(/^gemini-4-/, "");
+
+// A spend total's models used on Google Cloud in its period (antigravity-payg.js costOf byFamily), one line each, most
+// expensive first, then the unpriced ones by tokens: { kind: "spend-model", label, value, tooltip, ... } with the price
+// in the tooltip (count × rate = dollars per kind of token, each with the location's factor).
+function spendModelRows(usage, w) {
+  const sp = usage.spend ?? {};
+  const where = sp.location ?? "global";
+  const used = Object.entries(w.byFamily ?? {}).filter(([, f]) => tokenTotal(f.tokens) > 0);
+  used.sort(([, a], [, b]) => (a.usd == null) - (b.usd == null) || (a.usd != null ? b.usd - a.usd : tokenTotal(b.tokens) - tokenTotal(a.tokens)));
+  return used.map(([family, f]) => {
+    const t = f.tokens;
+    const value = f.usd != null ? `$${f.usd.toFixed(2)}` : `${tokensShort(tokenTotal(t))} tok`;
+    const part = (n, kind, rate) => `${tokensShort(n)} ${kind} × ${rateText(rate)} = $${((n * rate) / 1e6 * f.factor).toFixed(2)}`;
+    const tooltip = f.rate
+      ? [`${family} · ${w.label}: ${value}`, part(t.in, "in", f.rate.input), part(t.cached, "cached", f.rate.cachedInput), part(t.out, "out", f.rate.output),
+        ...(f.factor !== 1 ? [`×${f.factor} outside global`] : []), `$ per 1M tokens, ${where}, list prices ${PRICES_AS_OF}`].join(" · ")
+      : `${family} · ${w.label}: ${value} · no rate for it · ${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`;
+    return { kind: "spend-model", label: modelShort(family), short: null, value, usage: value, detail: "", stale: Boolean(sp.stale),
+      tooltip, percent: null, pace: null, reset: null };
+  });
+}
+
 // One provider's reading -> rows { label, value, detail, stale, tooltip, percent, pace, usage, reset }. A row is drawn
 // on one line (label, bar, usage, reset); `detail` (reset and age, in full) goes in the tooltip. `pace` (0..1, or null): how
 // much of the window's time has passed, drawn as a tick on the bar (a bar past it is being used up too fast).
@@ -99,14 +125,18 @@ export function quotaRows(usage, nowMs, provider) {
 export function quotaGroups(byId, nowMs) {
   return PROVIDERS
     .filter((p) => byId?.[p.id]?.windows?.length)
-    .map((p) => ({ id: p.id, title: p.title, agent: p.agent, icon: p.icon ?? null, plan: planLabel(byId[p.id].plan), rows: withSections(byId[p.id], quotaRows(byId[p.id], nowMs, p)) }));
+    .map((p) => ({ id: p.id, title: p.title, agent: p.agent, icon: p.icon ?? null, plan: planLabel(byId[p.id].plan), rows: withSections(byId[p.id], withModels(byId[p.id], quotaRows(byId[p.id], nowMs, p))) }));
 }
+
+// Each spend total followed by its line per model (quotaRows gives one row per window, in order).
+const withModels = (reading, rows) => rows.flatMap((r, i) => (r.kind === "spend" ? [r, ...spendModelRows(reading, reading.windows[i])] : [r]));
 
 // Antigravity with both plans used this month: a section line over the subscription's quota (named by its plan) and
 // one over the Google Cloud spend. One part only: no section lines.
 function withSections(reading, rows) {
-  const spend = rows.filter((r) => r.kind === "spend");
-  const quota = rows.filter((r) => r.kind !== "spend");
+  const isSpend = (r) => r.kind === "spend" || r.kind === "spend-model";
+  const spend = rows.filter(isSpend);
+  const quota = rows.filter((r) => !isSpend(r));
   if (!spend.length || !quota.length) return rows;
   const section = (label, tooltip) => ({ kind: "section", label, short: null, value: "", usage: null, detail: "", stale: false, tooltip, percent: null, pace: null, reset: null });
   return [
@@ -208,7 +238,7 @@ export function publishable(reading) {
 export function stripItems(groups) {
   return (groups ?? []).map((g) => ({
     id: g.id, title: g.title, agent: g.agent, icon: g.icon ?? null, plan: g.plan ?? null,
-    items: g.rows.filter((r) => r.kind !== "section").map((r) => {
+    items: g.rows.filter((r) => r.kind !== "section" && r.kind !== "spend-model").map((r) => {
       const level = r.percent == null ? "ok" : barLevel(r.percent);
       return { kind: r.kind ?? null, short: r.short, usage: r.usage, reset: level === "ok" ? null : r.reset ?? null, percent: r.percent, pace: r.pace, level, stale: r.stale, tooltip: r.tooltip };
     }),

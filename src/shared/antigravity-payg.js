@@ -59,22 +59,26 @@ export function readRateSettings(text) {
   return { rates, budgetUsd, problem: problems.length ? `antigravity.json: ${problems.join("; ")}` : null };
 }
 
-// Token sums by family ({ [family]: { in, cached, out } }) -> { usd, unpriced, unpricedTokens, tokens }. usd: the priced
-// families only, or null when none has a rate (never 0 for tokens nobody priced); unpricedTokens: { family: total }.
+// Token sums by family ({ [family]: { in, cached, out } }) -> { usd, unpriced, unpricedTokens, tokens, byFamily }. usd: the
+// priced families only, or null when none has a rate (never 0 for tokens nobody priced); unpricedTokens: { family: total };
+// byFamily: { family: { usd (null: no rate), tokens, rate (null: none), factor } }, for Quotas' line per model.
 export function costOf(tok, rates, location) {
   const factor = location && location !== "global" ? NON_GLOBAL_FACTOR : 1;
   const tokens = { in: 0, cached: 0, out: 0 };
   const unpriced = [];
   const unpricedTokens = {};
+  const byFamily = {};
   let usd = null;
   for (const [family, t] of Object.entries(tok ?? {})) {
     const n = { in: Number(t?.in) || 0, cached: Number(t?.cached) || 0, out: Number(t?.out) || 0 };
     tokens.in += n.in; tokens.cached += n.cached; tokens.out += n.out;
     const r = rates?.[family];
-    if (!r) { unpriced.push(family); unpricedTokens[family] = n.in + n.cached + n.out; continue; }
-    usd = (usd ?? 0) + ((n.in * r.input + n.cached * r.cachedInput + n.out * r.output) / 1e6) * factor;
+    if (!r) { unpriced.push(family); unpricedTokens[family] = n.in + n.cached + n.out; byFamily[family] = { usd: null, tokens: n, rate: null, factor }; continue; }
+    const cost = ((n.in * r.input + n.cached * r.cachedInput + n.out * r.output) / 1e6) * factor;
+    byFamily[family] = { usd: cost, tokens: n, rate: r, factor };
+    usd = (usd ?? 0) + cost;
   }
-  return { usd, unpriced, unpricedTokens, tokens };
+  return { usd, unpriced, unpricedTokens, tokens, byFamily };
 }
 
 // The helper's output (its last line) -> the usage, or null (failed, junk, or no sums).

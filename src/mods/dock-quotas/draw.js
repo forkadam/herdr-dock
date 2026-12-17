@@ -35,7 +35,8 @@ export function groupHeaderEl(t, g, i, icons, { id = `quota-group-${i}`, px = 16
 }
 
 // A spend row (Antigravity on a Google Cloud project) has a bar only with a monthly budget.
-export const hasBar = (r) => !(r.kind === "spend" && r.percent == null);
+// A model line under a spend total (Antigravity on Google Cloud) has none.
+export const hasBar = (r) => r.kind !== "spend-model" && !(r.kind === "spend" && r.percent == null);
 
 // One line per window: label, bar, usage, time to reset; the rest is in its tooltip.
 export function quotaRowEl(t, r, id, { px = 16 } = {}) {
@@ -44,11 +45,13 @@ export function quotaRowEl(t, r, id, { px = 16 } = {}) {
     return div().id(id).px(px).pt(4).flex_none().truncate().text_size(10.5).text_color(t.dim).tooltip(r.tooltip).child(r.label);
   }
   const level = barLevel(r.percent ?? 0);
+  // A model line (one model's share of a spend total): indented under its total, dim.
+  const model = r.kind === "spend-model";
   return h_flex().id(id).px(px).h(24).gap(8).flex_none().items_center().tooltip(r.tooltip)
     .when(r.stale, (el) => el.opacity(0.55))
-    .child(div().w(92).flex_none().truncate().text_size(12).text_color(t.foreground).child(r.label))
+    .child(div().w(92).flex_none().truncate().text_size(12).text_color(model ? t.dim : t.foreground).when(model, (el) => el.pl(12)).child(r.label))
     .child(hasBar(r) ? quotaBar(t, r) : div().flex_1().min_w(24))
-    .child(div().w(r.kind === "spend" ? 52 : 34).flex_none().flex().justify_end().text_size(12)
+    .child(div().w(r.kind === "spend" || model ? 52 : 34).flex_none().flex().justify_end().text_size(12)
       .text_color(r.percent == null ? t.dim : level === "ok" ? t.muted : levelColor(t, level)).child(r.usage ?? r.value))
     .child(div().w(46).flex_none().flex().justify_end().text_size(11).text_color(t.dim).child(r.stale ? "stale" : r.reset ?? ""));
 }

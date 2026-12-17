@@ -257,10 +257,10 @@ const both = (over = {}) => withSpend({ ...CLOUD, quotaPlan: "Antigravity Starte
 test("quotaGroups: both plans used → a section line over each part", () => {
   const g = quotaGroups({ antigravity: both() }, PNOW)[0];
   assert.equal(g.plan, CLOUD_PLAN);
-  assert.deepEqual(g.rows.map((r) => r.label), ["Antigravity Starter Quota", "weekly", "Google Cloud", "today", "month"]);
+  assert.deepEqual(g.rows.map((r) => r.label), ["Antigravity Starter Quota", "weekly", "Google Cloud", "today", "neon", "month", "neon"]);
   assert.deepEqual(g.rows.filter((r) => r.kind === "section").map((r) => r.label), ["Antigravity Starter Quota", "Google Cloud"]);
   // Each part has its own age: the Starter row is stale, the spend rows are not.
-  assert.deepEqual(g.rows.filter((r) => r.kind !== "section").map((r) => r.stale), [true, false, false]);
+  assert.deepEqual(g.rows.filter((r) => r.kind !== "section").map((r) => r.stale), [true, false, false, false, false]);
 });
 
 test("quotaGroups: one part only → no section lines", () => {
@@ -308,4 +308,50 @@ test("quotaRows: a partly priced row reads $x.xx+ and the tooltip gives the unpr
   assert.equal(month.value, "$3.00+");
   assert.equal(month.usage, "$3.00+");
   assert.match(month.tooltip, /month: \$3\.00\+ · 6\.0M in \/ 0 cached \/ 0 out · no rate for claude-x \(5\.0M tok, not in the \$\)/);
+});
+
+// ---- the Google Cloud spend per model: a line per model after each total ----
+const THREE = { "gemini-4-neon": { in: 1e6, cached: 2e6, out: 1e5 }, "gemini-4-hydrogen": { in: 1e6, cached: 0, out: 0 }, "claude-x": { in: 5e5, cached: 0, out: 0 } };
+const agyRows = (reading) => quotaGroups({ antigravity: reading }, PNOW)[0].rows;
+const monthLine = (rows, label) => rows.slice(rows.findIndex((r) => r.label === "month")).find((r) => r.label === label);
+
+test("quotaGroups: a line per model after each spend total, most expensive first", () => {
+  const rows = agyRows(spendReading(null, THREE));
+  assert.deepEqual(rows.map((r) => r.label), ["today", "neon", "month", "neon", "hydrogen", "claude-x"]);
+  const neon = monthLine(rows, "neon");
+  assert.deepEqual([neon.kind, neon.value, neon.usage, neon.short, neon.percent, neon.reset], ["spend-model", "$4.80", "$4.80", null, null, null]);
+});
+
+test("quotaGroups: a model line's tooltip lists the price", () => {
+  const rows = agyRows(spendReading(null, THREE));
+  assert.equal(monthLine(rows, "neon").tooltip,
+    "gemini-4-neon · month: $4.80 · 1.0M in × $3.00 = $3.00 · 2.0M cached × $0.15 = $0.30 · 100k out × $15.00 = $1.50 · $ per 1M tokens, global, list prices 2026-12-16");
+  assert.match(monthLine(rows, "hydrogen").tooltip, /0 cached × \$0\.075 = \$0\.00/);
+});
+
+test("quotaGroups: an unpriced model reads tokens, last", () => {
+  const rows = agyRows(spendReading(null, THREE));
+  const x = monthLine(rows, "claude-x");
+  assert.equal(x.value, "500k tok");
+  assert.equal(x.tooltip, "claude-x · month: 500k tok · no rate for it · 500k in / 0 cached / 0 out");
+  assert.equal(rows.at(-1), x);
+});
+
+test("quotaGroups: regional tooltip", () => {
+  const rows = agyRows(withSpend({ ...CLOUD, location: "us-central1" }, spendUsage(THREE), readRateSettings(null), PNOW));
+  const neon = monthLine(rows, "neon");
+  assert.equal(neon.value, "$5.28");
+  assert.match(neon.tooltip, / · 1\.0M in × \$3\.00 = \$3\.30 · /);
+  assert.match(neon.tooltip, / · ×1\.1 outside global · \$ per 1M tokens, us-central1, list prices 2026-12-16$/);
+});
+
+test("quotaGroups: no cloud tokens, no model lines (turns not attributed stay in the total's tooltip)", () => {
+  const rows = agyRows(spendReading(null, {}, { "gemini-4-hydrogen": { in: 1e6, cached: 0, out: 0 } }));
+  assert.deepEqual(rows.map((r) => r.label), ["today", "neon", "month"]);
+  assert.match(rows[0].tooltip, /not attributed: \$1\.50/);
+});
+
+test("stripItems leaves model lines out", () => {
+  const items = stripItems(quotaGroups({ antigravity: spendReading(null, THREE) }, PNOW))[0].items;
+  assert.deepEqual(items.map((it) => [it.kind, it.short]), [["spend", "today"], ["spend", "mo"]]);
 });

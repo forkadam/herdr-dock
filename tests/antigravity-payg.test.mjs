@@ -42,11 +42,12 @@ test("costOf: neon at global and non-global prices", () => {
 });
 
 test("costOf: a family with no rate is listed, never priced at 0", () => {
-  assert.deepEqual(costOf({ "claude-x": { in: 10, cached: 0, out: 5 } }, DEFAULT_RATES, "global"), { usd: null, unpriced: ["claude-x"], unpricedTokens: { "claude-x": 15 }, tokens: { in: 10, cached: 0, out: 5 } });
+  assert.deepEqual(costOf({ "claude-x": { in: 10, cached: 0, out: 5 } }, DEFAULT_RATES, "global"), { usd: null, unpriced: ["claude-x"], unpricedTokens: { "claude-x": 15 }, tokens: { in: 10, cached: 0, out: 5 },
+    byFamily: { "claude-x": { usd: null, tokens: { in: 10, cached: 0, out: 5 }, rate: null, factor: 1 } } });
   const mixed = costOf({ "claude-x": { in: 10, cached: 0, out: 5 }, "gemini-4-hydrogen": { in: 1e6, cached: 0, out: 0 } }, DEFAULT_RATES, "global");
   assert.equal(mixed.usd, 1.5);
   assert.deepEqual(mixed.unpriced, ["claude-x"]);
-  assert.deepEqual(costOf({}, DEFAULT_RATES, "global"), { usd: null, unpriced: [], unpricedTokens: {}, tokens: { in: 0, cached: 0, out: 0 } });
+  assert.deepEqual(costOf({}, DEFAULT_RATES, "global"), { usd: null, unpriced: [], unpricedTokens: {}, tokens: { in: 0, cached: 0, out: 0 }, byFamily: {} });
 });
 
 test("readRateSettings: overrides one family, keeps the rest; junk falls back with a problem", () => {
@@ -158,4 +159,23 @@ test("withSpend: on Google Cloud but idle, the spend isn't stale between the 10-
   const reading = { source: "agy-statusline", plan: CLOUD_PLAN, mode: "cloud", location: "global", fetchedMs: NOW, stale: false, windows: [], lastEventMs: NOW - 20 * 60e3 };
   assert.equal(withSpend(reading, usageOf({ fetchedMs: NOW - 12 * 60e3 }), readRateSettings(null), NOW).spend.stale, false);
   assert.equal(withSpend({ ...reading, lastEventMs: NOW - 60e3 }, usageOf({ fetchedMs: NOW - 12 * 60e3 }), readRateSettings(null), NOW).spend.stale, true);
+});
+
+// ---- the cost per family (Quotas' model lines) ----
+const THREE = { "gemini-4-neon": { in: 1e6, cached: 2e6, out: 1e5 }, "gemini-4-hydrogen": { in: 1e6, cached: 0, out: 0 }, "claude-x": { in: 5e5, cached: 0, out: 0 } };
+
+test("costOf: byFamily prices each family", () => {
+  const c = costOf(THREE, DEFAULT_RATES, "global");
+  close(c.byFamily["gemini-4-neon"].usd, 4.8);
+  assert.deepEqual(c.byFamily["gemini-4-neon"].rate, DEFAULT_RATES["gemini-4-neon"]);
+  assert.equal(c.byFamily["gemini-4-neon"].factor, 1);
+  close(c.byFamily["gemini-4-hydrogen"].usd, 1.5);
+  assert.deepEqual(c.byFamily["claude-x"], { usd: null, tokens: { in: 5e5, cached: 0, out: 0 }, rate: null, factor: 1 });
+  close(c.usd, 6.3);
+});
+
+test("costOf: byFamily at a regional location", () => {
+  const c = costOf(THREE, DEFAULT_RATES, "us-central1");
+  close(c.byFamily["gemini-4-neon"].usd, 5.28);
+  assert.equal(c.byFamily["gemini-4-neon"].factor, NON_GLOBAL_FACTOR);
 });
