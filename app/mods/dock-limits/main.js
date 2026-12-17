@@ -52,6 +52,7 @@ function planLabel(plan) {
 // src/shared/antigravity-payg.js
 var PRICES_AS_OF = "2026-12-16";
 var SPEND_STALE_MS = 10 * 6e4;
+var SPEND_IDLE_STALE_MS = 25 * 6e4;
 
 // src/mods/dock-quotas/view.js
 var PROVIDERS = [
@@ -79,15 +80,16 @@ var tokensShort = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${M
 var tokenTotal = (t) => (t?.in ?? 0) + (t?.cached ?? 0) + (t?.out ?? 0);
 var costText = (c) => c.usd != null ? `$${c.usd.toFixed(2)}` : tokenTotal(c.tokens) ? `${tokensShort(tokenTotal(c.tokens))} tok` : "$0.00";
 function spendRow(usage, w, nowMs, provider) {
+  const sp = usage.spend ?? {};
   const value = costText(w);
   const t = w.tokens ?? {};
   const pace = w.usedPercent != null && Number.isFinite(w.startsMs) && w.durationMs > 0 ? Math.max(0, Math.min(1, (nowMs - w.startsMs) / w.durationMs)) : null;
   const parts = [`${provider.title} \xB7 ${w.label}: ${value}${w.budgetUsd ? ` of $${w.budgetUsd} budget` : ""}`];
   if (tokenTotal(t)) parts.push(`${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`);
   if (w.unpriced?.length) parts.push(`no rate for ${w.unpriced.join(", ")}`);
-  parts.push(`estimate at list prices (${usage.location ?? "global"}, ${PRICES_AS_OF})`);
+  parts.push(`estimate at list prices (${sp.location ?? "global"}, ${PRICES_AS_OF})`);
   if (tokenTotal(w.other?.tokens)) parts.push(`not attributed: ${costText(w.other)}`);
-  if (usage.ratesProblem) parts.push(usage.ratesProblem);
+  if (sp.ratesProblem) parts.push(sp.ratesProblem);
   parts.push("source: agy transcripts");
   return {
     kind: "spend",
@@ -95,8 +97,8 @@ function spendRow(usage, w, nowMs, provider) {
     short: w.short,
     value,
     usage: value,
-    detail: formatAge(nowMs - usage.fetchedMs),
-    stale: Boolean(usage.stale),
+    detail: formatAge(nowMs - sp.fetchedMs),
+    stale: Boolean(sp.stale),
     tooltip: parts.join(" \xB7 "),
     percent: w.usedPercent ?? null,
     pace,
@@ -141,7 +143,19 @@ function quotaRows(usage, nowMs, provider) {
   });
 }
 function quotaGroups(byId, nowMs) {
-  return PROVIDERS.filter((p) => byId?.[p.id]?.windows?.length).map((p) => ({ id: p.id, title: p.title, agent: p.agent, icon: p.icon ?? null, plan: planLabel(byId[p.id].plan), rows: quotaRows(byId[p.id], nowMs, p) }));
+  return PROVIDERS.filter((p) => byId?.[p.id]?.windows?.length).map((p) => ({ id: p.id, title: p.title, agent: p.agent, icon: p.icon ?? null, plan: planLabel(byId[p.id].plan), rows: withSections(byId[p.id], quotaRows(byId[p.id], nowMs, p)) }));
+}
+function withSections(reading, rows) {
+  const spend = rows.filter((r) => r.kind === "spend");
+  const quota = rows.filter((r) => r.kind !== "spend");
+  if (!spend.length || !quota.length) return rows;
+  const section = (label, tooltip) => ({ kind: "section", label, short: null, value: "", usage: null, detail: "", stale: false, tooltip, percent: null, pace: null, reset: null });
+  return [
+    section(planLabel(reading.quotaPlan) ?? "Subscription", "The subscription's quota; it refills only while the subscription is in use"),
+    ...quota,
+    section("Google Cloud", "Estimated spend billed to the Google Cloud project this month"),
+    ...spend
+  ];
 }
 var barLevel = (p) => p >= 90 ? "high" : p >= 70 ? "warn" : "ok";
 function stripItems(groups) {
@@ -151,7 +165,7 @@ function stripItems(groups) {
     agent: g.agent,
     icon: g.icon ?? null,
     plan: g.plan ?? null,
-    items: g.rows.map((r) => {
+    items: g.rows.filter((r) => r.kind !== "section").map((r) => {
       const level = r.percent == null ? "ok" : barLevel(r.percent);
       return { kind: r.kind ?? null, short: r.short, usage: r.usage, reset: level === "ok" ? null : r.reset ?? null, percent: r.percent, pace: r.pace, level, stale: r.stale, tooltip: r.tooltip };
     })
@@ -180,6 +194,9 @@ function groupHeaderEl(t, g, i, icons, { id = `quota-group-${i}`, px = 16 } = {}
 }
 var hasBar = (r) => !(r.kind === "spend" && r.percent == null);
 function quotaRowEl(t, r, id, { px = 16 } = {}) {
+  if (r.kind === "section") {
+    return div().id(id).px(px).pt(4).flex_none().truncate().text_size(10.5).text_color(t.dim).tooltip(r.tooltip).child(r.label);
+  }
   const level = barLevel(r.percent ?? 0);
   return h_flex2().id(id).px(px).h(24).gap(8).flex_none().items_center().tooltip(r.tooltip).when(r.stale, (el) => el.opacity(0.55)).child(div().w(92).flex_none().truncate().text_size(12).text_color(t.foreground).child(r.label)).child(hasBar(r) ? quotaBar(t, r) : div().flex_1().min_w(24)).child(div().w(r.kind === "spend" ? 52 : 34).flex_none().flex().justify_end().text_size(12).text_color(r.percent == null ? t.dim : level === "ok" ? t.muted : levelColor(t, level)).child(r.usage ?? r.value)).child(div().w(46).flex_none().flex().justify_end().text_size(11).text_color(t.dim).child(r.stale ? "stale" : r.reset ?? ""));
 }

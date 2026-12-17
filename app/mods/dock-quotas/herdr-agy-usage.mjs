@@ -8,9 +8,9 @@
 //
 // Reads ~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript.jsonl (never
 // transcript_full.jsonl, which repeats it) changed this month: its PLANNER_RESPONSE lines (created_at, model,
-// input_tokens, cache_read_tokens, output_tokens). A turn is "cloud" when herdr-agy-statusline.mjs recorded its
-// conversation in the cloud mode (from 2 minutes before the first cloud event, and after the last quota), else
-// "other". Days and the month are local time. Models are grouped by family (gemini-4-neon-high -> gemini-4-neon).
+// input_tokens, cache_read_tokens, output_tokens). A turn is "cloud" when it falls in one of its conversation's cloud
+// spans as herdr-agy-statusline.mjs recorded them (from 2 minutes before a span's first cloud event to its last; an open
+// span, the conversation still on Google Cloud, runs on), else "other". Days and the month are local time. Models are grouped by family (gemini-4-neon-high -> gemini-4-neon).
 // --cache <file>: sums kept per conversation, reused while the transcript's time, size and record are the same, and
 // each conversation's record as last seen (so a record the writer later loses still counts). Only
 // numbers, dates, model families and conversation ids are kept: no text, no paths. HERDR_DOCK_NOW_MS: now (tests).
@@ -44,8 +44,8 @@ function add(into, family, i, c, o) {
 // One transcript -> { <local day>: { cloud: {family: tokens}, other: {...} } }.
 function sumsOf(file, rec) {
   const days = {};
-  const cloudFrom = isCount(rec?.cloud_from) ? rec.cloud_from * 1000 - LEAD_MS : null;
-  const quotaLast = isCount(rec?.quota_last) ? rec.quota_last * 1000 : 0;
+  const spans = (rec?.spans ?? []).map(([a, b], i, all) => [a * 1000 - LEAD_MS, rec.open && i === all.length - 1 ? Infinity : b * 1000]);
+  const isCloud = (t) => spans.some(([a, b]) => t >= a && t <= b);
   for (const line of readFileSync(file, "utf8").split("\n")) {
     if (!line.includes('"PLANNER_RESPONSE"')) continue;
     let d;
@@ -54,18 +54,39 @@ function sumsOf(file, rec) {
     if (![d.input_tokens, d.cache_read_tokens, d.output_tokens].every(isCount)) continue;
     const t = Date.parse(d.created_at);
     if (!Number.isFinite(t)) continue;
-    const side = cloudFrom != null && t >= cloudFrom && t > quotaLast ? "cloud" : "other";
+    const side = isCloud(t) ? "cloud" : "other";
     const day = (days[dayOf(new Date(t))] ??= { cloud: {}, other: {} });
     add(day[side], familyOf(d.model), d.input_tokens, d.cache_read_tokens, d.output_tokens);
   }
   return days;
 }
 
-// The writer's record and the one remembered here -> { cloud_from: earliest, quota_last: latest }, or null.
+// A record's cloud spans ([from, to] seconds) and whether the last is still open. A record from before spans (cloud_from,
+// quota_last only): one span from cloud_from, closed at a later quota_last, else open.
+function spansOf(r) {
+  if (!r) return { spans: [], open: false };
+  if (Array.isArray(r.spans)) {
+    const spans = r.spans.filter((p) => Array.isArray(p) && isCount(p[0]) && isCount(p[1]) && p[1] >= p[0]).map((p) => [p[0], p[1]]);
+    return { spans, open: r.open === true && spans.length > 0 };
+  }
+  if (!isCount(r.cloud_from)) return { spans: [], open: false };
+  const closed = isCount(r.quota_last) && r.quota_last > r.cloud_from;
+  return { spans: [[r.cloud_from, closed ? r.quota_last : r.cloud_from]], open: !closed };
+}
+
+// The writer's record and the one remembered here -> { spans, open }: every span either has seen (overlaps joined), open
+// as the writer says now (as remembered when the writer lost the record), or null when neither has a span.
 function recordOf(a, b) {
-  if (!a && !b) return null;
-  const pick = (k, f) => { const v = [a?.[k], b?.[k]].filter(isCount); return v.length ? f(...v) : null; };
-  return { cloud_from: pick("cloud_from", Math.min), quota_last: pick("quota_last", Math.max) };
+  const x = spansOf(a), y = spansOf(b);
+  const all = [...x.spans, ...y.spans].sort((p, q) => p[0] - q[0]);
+  if (!all.length) return null;
+  const spans = [];
+  for (const [from, to] of all) {
+    const last = spans[spans.length - 1];
+    if (last && from <= last[1]) last[1] = Math.max(last[1], to);
+    else spans.push([from, to]);
+  }
+  return { spans, open: a ? x.open : y.open };
 }
 
 function main() {
@@ -84,8 +105,8 @@ function main() {
   const prev = cacheFile ? readJson(cacheFile) : null;
   const old = isObj(prev?.files) ? prev.files : {};
   // Each conversation's attribution as this helper last saw it. The writer's record can be lost (two agy sessions
-  // writing at once) or dropped (it keeps 200): the earliest cloud start and the latest quota seen are kept here, so
-  // turns already counted as cloud stay cloud.
+  // writing at once) or dropped (it keeps 200): its cloud spans are kept here, an open one as lasting until this run
+  // (still on Google Cloud then), so turns already counted as cloud stay cloud.
   const oldRecords = isObj(prev?.records) ? prev.records : {};
   const records = {};
   const files = {};
@@ -97,8 +118,15 @@ function main() {
     try { st = statSync(file); } catch { continue; }
     if (!st.isFile() || st.mtimeMs < monthStart.getTime()) continue;
     const rec = recordOf(isObj(sessions[id]) ? sessions[id] : null, isObj(oldRecords[id]) ? oldRecords[id] : null);
-    if (rec) records[id] = rec;
-    const key = `${Math.round(st.mtimeMs)}:${st.size}:${JSON.stringify(rec)}`;
+    if (rec) {
+      const spans = rec.spans.map((p) => [...p]);
+      if (rec.open) spans[spans.length - 1][1] = Math.max(spans[spans.length - 1][1], nowMs / 1000);
+      records[id] = { spans, open: rec.open };
+    }
+    // An open span's end doesn't change the sums (it runs on): left out of the key, so an open conversation isn't
+    // read again on every run.
+    const keyRec = rec && { open: rec.open, spans: rec.spans.map((p, n, all) => (rec.open && n === all.length - 1 ? [p[0], null] : p)) };
+    const key = `${Math.round(st.mtimeMs)}:${st.size}:${JSON.stringify(keyRec)}`;
     try {
       files[id] = old[id]?.key === key && isObj(old[id].days) ? old[id] : { key, days: sumsOf(file, rec) };
     } catch { /* unreadable now: left out this time */ }
