@@ -448,7 +448,10 @@ function reportView(share, readings, sel, nowMs) {
   const at = new Date(share.fetchedMs);
   const asOf = `${pad2(at.getHours())}:${pad2(at.getMinutes())}`;
   const stale = nowMs - share.fetchedMs > SPEND_IDLE_STALE_MS;
-  return { others, agy: { months, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
+  const i = months.indexOf(shown);
+  const canOlder = i >= 0 && i < months.length - 1;
+  const canNewer = i > 0;
+  return { others, agy: { months, canOlder, canNewer, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
 }
 function reportCommand(sel, cmd, months, nowMs) {
   if (cmd === "report-older") return { sel: stepMonth(sel, months, -1, nowMs) };
@@ -498,11 +501,14 @@ var tokens = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.r
 function textButton(t, id, label, on, active = false) {
   return div2().id(id).px(8).py(2).rounded(5).text_size(12).cursor_pointer().text_color(active ? t.foreground : t.dim).when(active, (el) => el.bg(t.border)).hover((st) => st.bg(t.hover)).on_click((_e, cx) => on(cx)).child(label);
 }
+function stepButton(t, id, label, can, tip, off, on) {
+  const el = div2().id(id).px(8).py(2).rounded(5).text_size(14).font_medium();
+  return can ? el.cursor_pointer().text_color(t.foreground).hover((st) => st.bg(t.hover)).tooltip(tip).on_click((_e, cx) => on(cx)).child(label) : el.text_color(t.muted).tooltip(off).child(label);
+}
 function header(t, v, ui) {
   const a = v.agy;
   const shown = a ? a.month.month : null;
-  const i = a ? a.months.indexOf(shown) : -1;
-  return h_flex2().flex_none().gap(8).items_center().child(div2().text_size(14).font_semibold().child("Quota report")).child(div2().flex_1()).when(Boolean(a), (el) => el.child(textButton(t, "qr-older", "\u2039", (cx) => ui.on.step(-1, cx)).when(i >= a.months.length - 1, (b) => b.opacity(0.35))).child(div2().min_w(72).flex().justify_center().text_size(12.5).text_color(t.foreground).child(monthLabel(shown))).child(textButton(t, "qr-newer", "\u203A", (cx) => ui.on.step(1, cx)).when(i <= 0, (b) => b.opacity(0.35))).child(div2().w(8)).child(textButton(t, "qr-month", "Month", (cx) => ui.on.mode("month", cx), !a.day)).child(textButton(t, "qr-day", "Day", (cx) => ui.on.mode("day", cx), Boolean(a.day))));
+  return h_flex2().flex_none().gap(8).items_center().child(div2().text_size(14).font_semibold().child("Quota report")).child(div2().flex_1()).when(Boolean(a), (el) => el.child(stepButton(t, "qr-older", "\u2039", a.canOlder, "Previous month", "No earlier month with Google Cloud spend", (cx) => ui.on.step(-1, cx))).child(div2().min_w(72).flex().justify_center().text_size(12.5).text_color(t.foreground).child(monthLabel(shown))).child(stepButton(t, "qr-newer", "\u203A", a.canNewer, "Next month", "No later month", (cx) => ui.on.step(1, cx))).child(div2().w(8)).child(textButton(t, "qr-month", "Month", (cx) => ui.on.mode("month", cx), !a.day)).child(textButton(t, "qr-day", "Day", (cx) => ui.on.mode("day", cx), Boolean(a.day))));
 }
 function otherLines2(t, v) {
   if (!v.others.length) return null;
