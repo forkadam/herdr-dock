@@ -1,7 +1,7 @@
 // src/mods/dock-quotas/main.js
 import { View, div as div3, svg as svg3, image as image2 } from "gpui-kit";
 import { v_flex as v_flex2, h_flex as h_flex2 } from "gpui-base";
-import { theme, shared as shared2, setShared as setShared2, props, checking, home, appHome, readTextFile, watchFolder, exec, knownAgents, window as window2 } from "herdr";
+import { theme, shared as shared2, setShared as setShared2, props, checking, home, appHome, readTextFile, writeTextFile, watchFolder, exec, knownAgents, notify, window as window2 } from "herdr";
 
 // src/mods/_feature.js
 import { div, svg } from "gpui-kit";
@@ -397,7 +397,7 @@ function parseAgyUsageOutput(stdout) {
   }
   if (!isObj4(d) || d.ok !== true) return null;
   const sums = (s) => isObj4(s) && isObj4(s.today) && isObj4(s.month);
-  if (!sums(d.cloud) || !sums(d.other)) return null;
+  if (!sums(d.cloud) || !sums(d.other) || !isObj4(d.days)) return null;
   if (![d.fetchedMs, d.monthStartsMs, d.todayEndsMs, d.monthEndsMs].every(Number.isFinite)) return null;
   return d;
 }
@@ -728,6 +728,69 @@ function parseAgyCache(text, nowMs) {
   };
 }
 
+// src/shared/quota-report.js
+var REPORT_THRESHOLDS = [80, 100];
+var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+var pad2 = (n) => String(n).padStart(2, "0");
+var dayOf = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+var tokenTotal2 = (t) => (t?.in ?? 0) + (t?.cached ?? 0) + (t?.out ?? 0);
+function cloudTokens(days, dayKeys) {
+  const out = {};
+  for (const key of dayKeys) {
+    for (const [family, t] of Object.entries(days?.[key]?.cloud ?? {})) {
+      const into = out[family] ??= { in: 0, cached: 0, out: 0 };
+      into.in += Number(t?.in) || 0;
+      into.cached += Number(t?.cached) || 0;
+      into.out += Number(t?.out) || 0;
+    }
+  }
+  return out;
+}
+function periodSpend(days, dayKeys, rates, location) {
+  const c = costOf(cloudTokens(days, dayKeys), rates, location);
+  const models = Object.entries(c.byFamily).map(([family, f]) => ({ family, usd: f.usd, tokens: tokenTotal2(f.tokens) })).filter((m) => m.tokens > 0).sort((a, b) => (a.usd == null) - (b.usd == null) || (a.usd != null ? b.usd - a.usd : b.tokens - a.tokens));
+  return { usd: c.usd ?? 0, models };
+}
+var monthLabel = (month) => `${MONTHS[Number(month.slice(5, 7)) - 1]} ${month.slice(0, 4)}`;
+function monthReport(days, month, rates, location, budgetUsd, nowMs) {
+  const [y, m] = month.split("-").map(Number);
+  const daysIn = new Date(y, m, 0).getDate();
+  const keys = Array.from({ length: daysIn }, (_, i) => `${month}-${pad2(i + 1)}`);
+  const columns = keys.map((day, i) => ({ day, n: i + 1, ...periodSpend(days, [day], rates, location) }));
+  const total = periodSpend(days, keys, rates, location);
+  const today = dayOf(new Date(nowMs));
+  const current = today.startsWith(month);
+  const elapsed = current ? Number(today.slice(8, 10)) : null;
+  return {
+    month,
+    label: monthLabel(month),
+    current,
+    columns,
+    usd: total.usd,
+    models: total.models,
+    budgetUsd: budgetUsd ?? null,
+    usedPercent: budgetUsd ? total.usd / budgetUsd * 100 : null,
+    paceUsd: current ? total.usd / elapsed * daysIn : null
+  };
+}
+function reportShare(usage, settings, location) {
+  return { days: usage.days, rates: settings.rates, budgetUsd: settings.budgetUsd ?? null, location: location ?? null, fetchedMs: usage.fetchedMs, problem: settings.problem ?? null };
+}
+function budgetAlerts(state, month, usd, budgetUsd) {
+  if (!budgetUsd) return { fire: null, state };
+  const same = state?.month === month && state?.budgetUsd === budgetUsd;
+  const fired = same ? [...state.fired ?? []] : [];
+  const pct = usd / budgetUsd * 100;
+  const crossed = REPORT_THRESHOLDS.filter((t) => pct >= t && !fired.includes(t));
+  const next = { month, budgetUsd, fired: [...fired, ...crossed].sort((a, b) => a - b) };
+  return { fire: crossed.length ? crossed[crossed.length - 1] : null, state: next };
+}
+var limitText = (usd) => `$${Number.isInteger(usd) ? usd : usd.toFixed(2)}`;
+function alertToast(threshold, usd, budgetUsd) {
+  const title = threshold >= 100 ? `Antigravity reached ${limitText(budgetUsd)}` : `Antigravity at ${threshold}% of ${limitText(budgetUsd)}`;
+  return { title, body: `Estimated $${usd.toFixed(2)} of ${limitText(budgetUsd)} this month on Google Cloud`, level: threshold >= 100 ? "error" : "warning" };
+}
+
 // src/mods/dock-quotas/draw.js
 import { div as div2, svg as svg2, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
@@ -764,6 +827,8 @@ var CODEX_ABSENT_MS = 3e5;
 var EMPTY_WATCH_MS = 1e3;
 var TOP_KEY = "dock.quotas.top";
 var READINGS_KEY = "dock.quotas.readings";
+var REPORT_KEY = "dock.quotas.agyReport";
+var ALERTS_REL = "herdr-dock/agy-budget-alerts.json";
 var TOOLS = {
   claude: { dir: ".claude", writer: "herdr-statusline-cache.mjs", mark: WRITER_MARK, args: [], notice: setupNotice },
   agy: { dir: ".gemini/antigravity-cli", writer: "herdr-agy-statusline.mjs", mark: AGY_MARK, args: ["--agy"], notice: agySetupNotice }
@@ -1018,12 +1083,19 @@ var Quotas = class extends View {
     cx.spawn(async (cx2) => {
       try {
         const root = slashPath(appHome());
-        const r = await exec("node", [`${root}/mods/dock-quotas/herdr-agy-usage.mjs`, "--cache", `${root}/herdr-dock/agy-usage-cache.json`], { timeout: 3e4 });
+        const r = await exec("node", [
+          `${root}/mods/dock-quotas/herdr-agy-usage.mjs`,
+          "--cache",
+          `${root}/herdr-dock/agy-usage-cache.json`,
+          "--tidy",
+          `${root}/herdr-dock/report`
+        ], { timeout: 3e4 });
         const usage = parseAgyUsageOutput(r.stdout);
         this.agyUsageError = usage ? null : (r.stdout || r.stderr || `exit ${r.code}`).trim().slice(0, 200);
         if (usage) this.agyUsage = usage;
         else console.log(`dock-quotas: Antigravity usage: ${(r.stdout || r.stderr || "").trim().slice(0, 200)}`);
         this.agySettings = readRateSettings(await readTextFile(`${root}/herdr-dock/antigravity.json`).catch(() => null));
+        if (usage) await this.afterAgyUsage(root, usage);
       } catch (e) {
         console.log(`dock-quotas: Antigravity usage failed: ${e}`);
         this.agyUsageError = String(e).slice(0, 200);
@@ -1040,6 +1112,32 @@ var Quotas = class extends View {
   // Written when any of p, stale, what or resetsMs changes,
   // and again once `at` is TOP_REFRESH_MS old (the 30 s timer calls this), so a reading that stops being
   // refreshed (this mod unmounted or stuck) ages out of the warnings after 120 s.
+  // After a good sum: share the history for Overview's report (when it changed), then check this month's spend against
+  // the limit and toast a threshold crossed for the first time this month. The state is written before the toast, so a
+  // failed write never repeats one.
+  async afterAgyUsage(root, usage) {
+    const share = reportShare(usage, this.agySettings, this.agyBase?.location ?? null);
+    const text = JSON.stringify(share);
+    if (text !== this.lastReport) {
+      this.lastReport = text;
+      setShared2(REPORT_KEY, share);
+    }
+    const budget = this.agySettings.budgetUsd;
+    if (!budget) return;
+    const path = `${root}/${ALERTS_REL}`;
+    const before = await readTextFile(path).catch(() => null);
+    let state = null;
+    try {
+      state = before ? JSON.parse(before) : null;
+    } catch {
+      state = null;
+    }
+    const usd = monthReport(usage.days, usage.month, share.rates, share.location, budget, usage.fetchedMs).usd;
+    const r = budgetAlerts(state ?? { month: null, budgetUsd: null, fired: [] }, usage.month, usd, budget);
+    if (JSON.stringify(r.state) === JSON.stringify(state)) return;
+    await writeTextFile(path, JSON.stringify(r.state) + "\n", before);
+    if (r.fire) notify(alertToast(r.fire, usd, budget));
+  }
   publishTop() {
     this.publishReadings();
     const now = Date.now();
