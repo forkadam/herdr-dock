@@ -318,6 +318,102 @@ function slashPath(p) {
   return s === "" ? "/" : s;
 }
 
+// src/shared/antigravity-payg.js
+var PRICES_AS_OF = "2026-12-16";
+var DEFAULT_RATES = {
+  "gemini-4-neon": { input: 3, cachedInput: 0.15, output: 15 },
+  "gemini-4-hydrogen": { input: 1.5, cachedInput: 0.075, output: 7.5 },
+  "gemini-4-carbon": { input: 4, cachedInput: 0.2, output: 20 },
+  "gemini-4-argon": { input: 4, cachedInput: 0.2, output: 20 }
+};
+var NON_GLOBAL_FACTOR = 1.1;
+var SPEND_STALE_MS = 10 * 6e4;
+var isObj4 = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+var isRate = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+var KINDS2 = ["input", "cachedInput", "output"];
+function readRateSettings(text) {
+  const out = { rates: DEFAULT_RATES, budgetUsd: null, problem: null };
+  if (text == null) return out;
+  let d;
+  try {
+    d = JSON.parse(String(text).replace(/^﻿/, ""));
+  } catch (e) {
+    return { ...out, problem: `antigravity.json isn't valid JSON (${e.message}); using the built-in rates` };
+  }
+  if (!isObj4(d)) return { ...out, problem: "antigravity.json isn't a JSON object; using the built-in rates" };
+  const problems = [];
+  const rates = { ...DEFAULT_RATES };
+  if (isObj4(d.rates)) {
+    for (const [family, r] of Object.entries(d.rates)) {
+      if (isObj4(r) && KINDS2.every((k) => isRate(r[k]))) rates[family] = { input: r.input, cachedInput: r.cachedInput, output: r.output };
+      else problems.push(`rates.${family} needs input, cachedInput and output (USD per 1M tokens, 0 or more)`);
+    }
+  } else if ("rates" in d) problems.push("rates must be an object");
+  let budgetUsd = null;
+  if (d.monthlyBudgetUsd != null) {
+    if (typeof d.monthlyBudgetUsd === "number" && Number.isFinite(d.monthlyBudgetUsd) && d.monthlyBudgetUsd > 0) budgetUsd = d.monthlyBudgetUsd;
+    else problems.push("monthlyBudgetUsd must be a number above 0");
+  }
+  return { rates, budgetUsd, problem: problems.length ? `antigravity.json: ${problems.join("; ")}` : null };
+}
+function costOf(tok, rates, location) {
+  const factor = location && location !== "global" ? NON_GLOBAL_FACTOR : 1;
+  const tokens = { in: 0, cached: 0, out: 0 };
+  const unpriced = [];
+  let usd = null;
+  for (const [family, t] of Object.entries(tok ?? {})) {
+    const n = { in: Number(t?.in) || 0, cached: Number(t?.cached) || 0, out: Number(t?.out) || 0 };
+    tokens.in += n.in;
+    tokens.cached += n.cached;
+    tokens.out += n.out;
+    const r = rates?.[family];
+    if (!r) {
+      unpriced.push(family);
+      continue;
+    }
+    usd = (usd ?? 0) + (n.in * r.input + n.cached * r.cachedInput + n.out * r.output) / 1e6 * factor;
+  }
+  return { usd, unpriced, tokens };
+}
+function parseAgyUsageOutput(stdout) {
+  let d;
+  try {
+    d = JSON.parse(String(stdout ?? "").trim().split("\n").pop());
+  } catch {
+    return null;
+  }
+  if (!isObj4(d) || d.ok !== true) return null;
+  const sums = (s) => isObj4(s) && isObj4(s.today) && isObj4(s.month);
+  if (!sums(d.cloud) || !sums(d.other)) return null;
+  if (![d.fetchedMs, d.monthStartsMs, d.todayEndsMs, d.monthEndsMs].every(Number.isFinite)) return null;
+  return d;
+}
+function spendWindows(usage, settings, location, nowMs) {
+  const rates = settings?.rates ?? DEFAULT_RATES;
+  const budget = settings?.budgetUsd ?? null;
+  const row = (period, label, short, resetsMs) => {
+    const c = costOf(usage.cloud[period], rates, location);
+    return { kind: "spend", label, short, ...c, other: costOf(usage.other[period], rates, location), usedPercent: null, resetsMs, durationMs: null };
+  };
+  const today = row("today", "today", "today", usage.todayEndsMs);
+  const month = row("month", "month", "mo", usage.monthEndsMs);
+  month.startsMs = usage.monthStartsMs;
+  month.durationMs = usage.monthEndsMs - usage.monthStartsMs;
+  month.budgetUsd = budget;
+  if (budget && month.usd != null) month.usedPercent = month.usd / budget * 100;
+  return [today, month];
+}
+function withSpend(reading, usage, settings, nowMs) {
+  return {
+    ...reading,
+    plan: "Google Cloud \xB7 est.",
+    windows: spendWindows(usage, settings, reading?.location ?? null, nowMs),
+    fetchedMs: usage.fetchedMs,
+    stale: nowMs - usage.fetchedMs > SPEND_STALE_MS,
+    ratesProblem: settings?.problem ?? null
+  };
+}
+
 // src/mods/dock-quotas/view.js
 var PROVIDERS = [
   { id: "claude", title: "Claude", agent: "claude", source: "Claude status line" },
@@ -327,9 +423,9 @@ var PROVIDERS = [
 ];
 var LABELS = { five_hour: "5-hour", weekly: "weekly" };
 var sourceOf = (usage, provider) => usage.source === "cli" ? "Claude Code (/usage)" : provider.source;
-var labelOf = (w) => w.kind === "model" ? `weekly \xB7 ${w.label}` : w.kind === "bucket" ? w.label : LABELS[w.kind] ?? w.kind;
+var labelOf = (w) => w.kind === "model" ? `weekly \xB7 ${w.label}` : w.kind === "bucket" || w.kind === "spend" ? w.label : LABELS[w.kind] ?? w.kind;
 var SHORT = { five_hour: "5h", weekly: "wk" };
-var shortOf = (w) => w.kind === "model" ? w.label : w.kind === "bucket" ? w.short ?? w.label : SHORT[w.kind] ?? w.kind;
+var shortOf = (w) => w.kind === "model" ? w.label : w.kind === "bucket" || w.kind === "spend" ? w.short ?? w.label : SHORT[w.kind] ?? w.kind;
 var isReset = (w, nowMs) => Number.isFinite(nowMs) && Number.isFinite(w.resetsMs) && w.resetsMs <= nowMs;
 function shortReset(resetsMs, nowMs) {
   if (!Number.isFinite(resetsMs) || resetsMs <= nowMs) return null;
@@ -340,10 +436,39 @@ function shortReset(resetsMs, nowMs) {
   if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
   return `${m}m`;
 }
+var tokensShort = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
+var tokenTotal = (t) => (t?.in ?? 0) + (t?.cached ?? 0) + (t?.out ?? 0);
+var costText = (c) => c.usd != null ? `$${c.usd.toFixed(2)}` : tokenTotal(c.tokens) ? `${tokensShort(tokenTotal(c.tokens))} tok` : "$0.00";
+function spendRow(usage, w, nowMs, provider) {
+  const value = costText(w);
+  const t = w.tokens ?? {};
+  const pace = w.usedPercent != null && Number.isFinite(w.startsMs) && w.durationMs > 0 ? Math.max(0, Math.min(1, (nowMs - w.startsMs) / w.durationMs)) : null;
+  const parts = [`${provider.title} \xB7 ${w.label}: ${value}${w.budgetUsd ? ` of $${w.budgetUsd} budget` : ""}`];
+  if (tokenTotal(t)) parts.push(`${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`);
+  if (w.unpriced?.length) parts.push(`no rate for ${w.unpriced.join(", ")}`);
+  parts.push(`estimate at list prices (${usage.location ?? "global"}, ${PRICES_AS_OF})`);
+  if (tokenTotal(w.other?.tokens)) parts.push(`not attributed: ${costText(w.other)}`);
+  if (usage.ratesProblem) parts.push(usage.ratesProblem);
+  parts.push("source: agy transcripts");
+  return {
+    kind: "spend",
+    label: w.label,
+    short: w.short,
+    value,
+    usage: value,
+    detail: formatAge(nowMs - usage.fetchedMs),
+    stale: Boolean(usage.stale),
+    tooltip: parts.join(" \xB7 "),
+    percent: w.usedPercent ?? null,
+    pace,
+    reset: shortReset(w.resetsMs, nowMs)
+  };
+}
 function quotaRows(usage, nowMs, provider) {
   const age = formatAge(nowMs - usage.fetchedMs);
   const source = sourceOf(usage, provider);
   return usage.windows.map((w) => {
+    if (w.kind === "spend") return spendRow(usage, w, nowMs, provider);
     const label = labelOf(w);
     const short = shortOf(w);
     if (isReset(w, nowMs)) {
@@ -476,6 +601,11 @@ function publishable(reading) {
   const { source = null, plan = null, fetchedMs, stale, windows } = reading;
   return { source, plan, fetchedMs, stale: Boolean(stale), windows: (windows ?? []).map((w) => ({ ...w })) };
 }
+function agyCloudNotice({ cloud, hasUsage, error }) {
+  if (!cloud || hasUsage) return null;
+  if (error) return { text: "Antigravity: couldn't add up the transcripts", tip: `mods/dock-quotas/herdr-agy-usage.mjs: ${error}. Quotas tries again every minute.` };
+  return { text: "Antigravity: adding up this month's transcripts\u2026", tip: "agy bills a Google Cloud project: Quotas shows the estimated spend from its transcripts once they are added up." };
+}
 
 // src/shared/antigravity.js
 var AGY_CACHE_REL = ".gemini/antigravity-cli/statusline-cache/agy-statusline.json";
@@ -492,7 +622,13 @@ function parseAgyCache(text, nowMs) {
   } catch {
     return null;
   }
-  if (!d || d.provider !== "antigravity" || !isNum4(d.fetched_at_unix) || typeof d.buckets !== "object" || !d.buckets) return null;
+  if (!d || d.provider !== "antigravity") return null;
+  const location = typeof d.gcp_location === "string" ? d.gcp_location : null;
+  if (d.mode === "cloud" && isNum4(d.last_event_unix)) {
+    const fetchedMs2 = d.last_event_unix * 1e3;
+    return { source: "agy-statusline", plan: typeof d.plan === "string" && d.plan ? d.plan : null, fetchedMs: fetchedMs2, stale: nowMs - fetchedMs2 > AGY_STALE_MS, windows: [], mode: "cloud", location };
+  }
+  if (!isNum4(d.fetched_at_unix) || typeof d.buckets !== "object" || !d.buckets) return null;
   const windows = [];
   const order = (k) => k === "gemini-5h" ? 0 : k === "gemini-weekly" ? 1 : NAMED[k] ? 2 : 3;
   for (const key of Object.keys(d.buckets).sort((a, b) => order(a) - order(b) || a.localeCompare(b))) {
@@ -507,7 +643,15 @@ function parseAgyCache(text, nowMs) {
   }
   if (!windows.length) return null;
   const fetchedMs = d.fetched_at_unix * 1e3;
-  return { source: "agy-statusline", plan: typeof d.plan === "string" && d.plan ? d.plan : null, fetchedMs, stale: nowMs - fetchedMs > AGY_STALE_MS, windows };
+  return {
+    source: "agy-statusline",
+    plan: typeof d.plan === "string" && d.plan ? d.plan : null,
+    fetchedMs,
+    stale: nowMs - fetchedMs > AGY_STALE_MS,
+    windows,
+    mode: typeof d.mode === "string" ? d.mode : "quota",
+    location
+  };
 }
 
 // src/mods/dock-quotas/draw.js
@@ -530,9 +674,10 @@ function quotaBar(t, r, w = null) {
 function groupHeaderEl(t, g, i, icons, { id = `quota-group-${i}`, px = 16 } = {}) {
   return h_flex().id(id).px(px).pt(i ? 8 : 2).pb(1).gap(6).flex_none().items_center().child(providerFace(t, g, icons)).child(div2().text_size(11.5).font_medium().text_color(t.muted).child(g.title)).when(Boolean(g.plan), (el) => el.child(div2().px(5).rounded(4).bg(t.border).text_size(10).text_color(t.muted).child(g.plan)));
 }
+var hasBar = (r) => !(r.kind === "spend" && r.percent == null);
 function quotaRowEl(t, r, id, { px = 16 } = {}) {
   const level = barLevel(r.percent ?? 0);
-  return h_flex().id(id).px(px).h(24).gap(8).flex_none().items_center().tooltip(r.tooltip).when(r.stale, (el) => el.opacity(0.55)).child(div2().w(92).flex_none().truncate().text_size(12).text_color(t.foreground).child(r.label)).child(quotaBar(t, r)).child(div2().w(34).flex_none().flex().justify_end().text_size(12).text_color(r.percent == null ? t.dim : level === "ok" ? t.muted : levelColor(t, level)).child(r.usage ?? r.value)).child(div2().w(46).flex_none().flex().justify_end().text_size(11).text_color(t.dim).child(r.stale ? "stale" : r.reset ?? ""));
+  return h_flex().id(id).px(px).h(24).gap(8).flex_none().items_center().tooltip(r.tooltip).when(r.stale, (el) => el.opacity(0.55)).child(div2().w(92).flex_none().truncate().text_size(12).text_color(t.foreground).child(r.label)).child(hasBar(r) ? quotaBar(t, r) : div2().flex_1().min_w(24)).child(div2().w(r.kind === "spend" ? 52 : 34).flex_none().flex().justify_end().text_size(12).text_color(r.percent == null ? t.dim : level === "ok" ? t.muted : levelColor(t, level)).child(r.usage ?? r.value)).child(div2().w(46).flex_none().flex().justify_end().text_size(11).text_color(t.dim).child(r.stale ? "stale" : r.reset ?? ""));
 }
 
 // src/mods/dock-quotas/main.js
@@ -548,6 +693,7 @@ var TOOLS = {
 var CLI_EVERY_MS = 5 * 6e4;
 var TOP_REFRESH_MS = 55e3;
 var SETUP_CHECK_MS = 6e4;
+var AGY_USAGE_EVERY_MS = 6e4;
 var Quotas = class extends View {
   init(_props, cx) {
     this.statusline = null;
@@ -557,6 +703,11 @@ var Quotas = class extends View {
     this.icons = {};
     this.setups = { claude: { state: null, busy: false, error: null, nextAt: 0 }, agy: { state: null, busy: false, error: null, nextAt: 0 } };
     this.agy = null;
+    this.agyCloud = null;
+    this.agyUsage = null;
+    this.agySettings = readRateSettings(null);
+    this.agyUsageAt = 0;
+    this.agyUsageError = null;
     if (checking()) return;
     cx.spawn(async (cx2) => {
       try {
@@ -761,12 +912,47 @@ var Quotas = class extends View {
     cx.spawn(async (cx2) => {
       try {
         const text = await readTextFile(`${slashPath(home())}/${AGY_CACHE_REL}`).catch(() => null);
-        this.agy = parseAgyCache(text, Date.now());
-        if (!this.agy) this.checkSetup(cx2, "agy");
+        const reading = parseAgyCache(text, Date.now());
+        this.agyCloud = reading?.mode === "cloud" ? reading : null;
+        this.agy = this.agyView(reading);
+        if (this.agyCloud) this.reloadAgyUsage(cx2);
+        if (!reading) this.checkSetup(cx2, "agy");
       } catch (e) {
         console.log(`dock-quotas: Antigravity read failed: ${e}`);
       } finally {
         this.agyReading = false;
+        this.publishTop();
+        cx2.notify();
+      }
+    });
+  }
+  // What Quotas shows for Antigravity: its quota reading, or on a Google Cloud project the spend rows (none until the
+  // first sum arrives, so the group stays hidden rather than showing the old quota).
+  agyView(reading) {
+    if (reading?.mode !== "cloud") return reading;
+    return this.agyUsage ? withSpend(reading, this.agyUsage, this.agySettings, Date.now()) : reading;
+  }
+  // Antigravity's tokens this month from its transcripts (herdr-agy-usage.mjs, shipped in this mod), and the rates
+  // file. One run at a time, at most every AGY_USAGE_EVERY_MS. A failed run keeps the last sums (they go stale).
+  reloadAgyUsage(cx) {
+    if (this.agyUsageRunning || Date.now() - this.agyUsageAt < AGY_USAGE_EVERY_MS) return;
+    this.agyUsageRunning = true;
+    this.agyUsageAt = Date.now();
+    cx.spawn(async (cx2) => {
+      try {
+        const root = slashPath(appHome());
+        const r = await exec("node", [`${root}/mods/dock-quotas/herdr-agy-usage.mjs`, "--cache", `${root}/herdr-dock/agy-usage-cache.json`], { timeout: 3e4 });
+        const usage = parseAgyUsageOutput(r.stdout);
+        this.agyUsageError = usage ? null : (r.stdout || r.stderr || `exit ${r.code}`).trim().slice(0, 200);
+        if (usage) this.agyUsage = usage;
+        else console.log(`dock-quotas: Antigravity usage: ${(r.stdout || r.stderr || "").trim().slice(0, 200)}`);
+        this.agySettings = readRateSettings(await readTextFile(`${root}/herdr-dock/antigravity.json`).catch(() => null));
+      } catch (e) {
+        console.log(`dock-quotas: Antigravity usage failed: ${e}`);
+        this.agyUsageError = String(e).slice(0, 200);
+      } finally {
+        this.agyUsageRunning = false;
+        if (this.agyCloud) this.agy = this.agyView(this.agyCloud);
         this.publishTop();
         cx2.notify();
       }
@@ -856,8 +1042,10 @@ var Quotas = class extends View {
     const groups = quotaGroups({ claude: this.claude(), codex: this.codex, antigravity: this.agy }, Date.now());
     const setup = this.setupRow(t, "claude");
     const agySetup = this.setupRow(t, "agy");
+    const cloud = agyCloudNotice({ cloud: Boolean(this.agyCloud), hasUsage: Boolean(this.agyUsage), error: this.agyUsageError });
+    const cloudRow = cloud && div3().id("quota-agy-cloud").px(16).py(4).flex_none().truncate().text_size(12).text_color(this.agyUsageError ? t.blocked ?? HIGH : t.muted).tooltip(cloud.tip).child(cloud.text);
     let n = 0;
-    return v_flex2().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13).child(this.header(t, null, focusedNow(myId, props()?.dockRegion))).child(v_flex2().id("dock-quotas-list").flex_1().min_h(0).overflow_y_scrollbar().when(Boolean(setup), (el) => el.child(setup)).when(Boolean(agySetup), (el) => el.child(agySetup)).when(!groups.length && !setup, (el) => el.child(div3().px(16).py(4).text_size(12).text_color(t.dim).tooltip("Claude: arrives after a Claude Code reply. Codex: use it once.").child("no usage recorded yet"))).children(groups.flatMap((g, gi) => [this.groupHeader(t, g, gi), ...g.rows.map((r) => this.row(t, r, n++))])));
+    return v_flex2().size_full().min_h(0).bg(t.chrome).border_t(1).border_color(t.border).text_size(13).child(this.header(t, null, focusedNow(myId, props()?.dockRegion))).child(v_flex2().id("dock-quotas-list").flex_1().min_h(0).overflow_y_scrollbar().when(Boolean(setup), (el) => el.child(setup)).when(Boolean(agySetup), (el) => el.child(agySetup)).when(Boolean(cloudRow), (el) => el.child(cloudRow)).when(!groups.length && !setup, (el) => el.child(div3().px(16).py(4).text_size(12).text_color(t.dim).tooltip("Claude: arrives after a Claude Code reply. Codex: use it once.").child("no usage recorded yet"))).children(groups.flatMap((g, gi) => [this.groupHeader(t, g, gi), ...g.rows.map((r) => this.row(t, r, n++))])));
   }
 };
 export {

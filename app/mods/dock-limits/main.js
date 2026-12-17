@@ -49,6 +49,10 @@ function planLabel(plan) {
   return words.map((w, i) => i === 0 ? w[0].toUpperCase() + w.slice(1) : w).join(" ");
 }
 
+// src/shared/antigravity-payg.js
+var PRICES_AS_OF = "2026-12-16";
+var SPEND_STALE_MS = 10 * 6e4;
+
 // src/mods/dock-quotas/view.js
 var PROVIDERS = [
   { id: "claude", title: "Claude", agent: "claude", source: "Claude status line" },
@@ -58,9 +62,9 @@ var PROVIDERS = [
 ];
 var LABELS = { five_hour: "5-hour", weekly: "weekly" };
 var sourceOf = (usage, provider) => usage.source === "cli" ? "Claude Code (/usage)" : provider.source;
-var labelOf = (w) => w.kind === "model" ? `weekly \xB7 ${w.label}` : w.kind === "bucket" ? w.label : LABELS[w.kind] ?? w.kind;
+var labelOf = (w) => w.kind === "model" ? `weekly \xB7 ${w.label}` : w.kind === "bucket" || w.kind === "spend" ? w.label : LABELS[w.kind] ?? w.kind;
 var SHORT = { five_hour: "5h", weekly: "wk" };
-var shortOf = (w) => w.kind === "model" ? w.label : w.kind === "bucket" ? w.short ?? w.label : SHORT[w.kind] ?? w.kind;
+var shortOf = (w) => w.kind === "model" ? w.label : w.kind === "bucket" || w.kind === "spend" ? w.short ?? w.label : SHORT[w.kind] ?? w.kind;
 var isReset = (w, nowMs) => Number.isFinite(nowMs) && Number.isFinite(w.resetsMs) && w.resetsMs <= nowMs;
 function shortReset(resetsMs, nowMs) {
   if (!Number.isFinite(resetsMs) || resetsMs <= nowMs) return null;
@@ -71,10 +75,39 @@ function shortReset(resetsMs, nowMs) {
   if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
   return `${m}m`;
 }
+var tokensShort = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
+var tokenTotal = (t) => (t?.in ?? 0) + (t?.cached ?? 0) + (t?.out ?? 0);
+var costText = (c) => c.usd != null ? `$${c.usd.toFixed(2)}` : tokenTotal(c.tokens) ? `${tokensShort(tokenTotal(c.tokens))} tok` : "$0.00";
+function spendRow(usage, w, nowMs, provider) {
+  const value = costText(w);
+  const t = w.tokens ?? {};
+  const pace = w.usedPercent != null && Number.isFinite(w.startsMs) && w.durationMs > 0 ? Math.max(0, Math.min(1, (nowMs - w.startsMs) / w.durationMs)) : null;
+  const parts = [`${provider.title} \xB7 ${w.label}: ${value}${w.budgetUsd ? ` of $${w.budgetUsd} budget` : ""}`];
+  if (tokenTotal(t)) parts.push(`${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`);
+  if (w.unpriced?.length) parts.push(`no rate for ${w.unpriced.join(", ")}`);
+  parts.push(`estimate at list prices (${usage.location ?? "global"}, ${PRICES_AS_OF})`);
+  if (tokenTotal(w.other?.tokens)) parts.push(`not attributed: ${costText(w.other)}`);
+  if (usage.ratesProblem) parts.push(usage.ratesProblem);
+  parts.push("source: agy transcripts");
+  return {
+    kind: "spend",
+    label: w.label,
+    short: w.short,
+    value,
+    usage: value,
+    detail: formatAge(nowMs - usage.fetchedMs),
+    stale: Boolean(usage.stale),
+    tooltip: parts.join(" \xB7 "),
+    percent: w.usedPercent ?? null,
+    pace,
+    reset: shortReset(w.resetsMs, nowMs)
+  };
+}
 function quotaRows(usage, nowMs, provider) {
   const age = formatAge(nowMs - usage.fetchedMs);
   const source = sourceOf(usage, provider);
   return usage.windows.map((w) => {
+    if (w.kind === "spend") return spendRow(usage, w, nowMs, provider);
     const label = labelOf(w);
     const short = shortOf(w);
     if (isReset(w, nowMs)) {
@@ -120,7 +153,7 @@ function stripItems(groups) {
     plan: g.plan ?? null,
     items: g.rows.map((r) => {
       const level = r.percent == null ? "ok" : barLevel(r.percent);
-      return { short: r.short, usage: r.usage, reset: level === "ok" ? null : r.reset ?? null, percent: r.percent, pace: r.pace, level, stale: r.stale, tooltip: r.tooltip };
+      return { kind: r.kind ?? null, short: r.short, usage: r.usage, reset: level === "ok" ? null : r.reset ?? null, percent: r.percent, pace: r.pace, level, stale: r.stale, tooltip: r.tooltip };
     })
   }));
 }
@@ -145,9 +178,10 @@ function quotaBar(t, r, w = null) {
 function groupHeaderEl(t, g, i, icons, { id = `quota-group-${i}`, px = 16 } = {}) {
   return h_flex2().id(id).px(px).pt(i ? 8 : 2).pb(1).gap(6).flex_none().items_center().child(providerFace(t, g, icons)).child(div().text_size(11.5).font_medium().text_color(t.muted).child(g.title)).when(Boolean(g.plan), (el) => el.child(div().px(5).rounded(4).bg(t.border).text_size(10).text_color(t.muted).child(g.plan)));
 }
+var hasBar = (r) => !(r.kind === "spend" && r.percent == null);
 function quotaRowEl(t, r, id, { px = 16 } = {}) {
   const level = barLevel(r.percent ?? 0);
-  return h_flex2().id(id).px(px).h(24).gap(8).flex_none().items_center().tooltip(r.tooltip).when(r.stale, (el) => el.opacity(0.55)).child(div().w(92).flex_none().truncate().text_size(12).text_color(t.foreground).child(r.label)).child(quotaBar(t, r)).child(div().w(34).flex_none().flex().justify_end().text_size(12).text_color(r.percent == null ? t.dim : level === "ok" ? t.muted : levelColor(t, level)).child(r.usage ?? r.value)).child(div().w(46).flex_none().flex().justify_end().text_size(11).text_color(t.dim).child(r.stale ? "stale" : r.reset ?? ""));
+  return h_flex2().id(id).px(px).h(24).gap(8).flex_none().items_center().tooltip(r.tooltip).when(r.stale, (el) => el.opacity(0.55)).child(div().w(92).flex_none().truncate().text_size(12).text_color(t.foreground).child(r.label)).child(hasBar(r) ? quotaBar(t, r) : div().flex_1().min_w(24)).child(div().w(r.kind === "spend" ? 52 : 34).flex_none().flex().justify_end().text_size(12).text_color(r.percent == null ? t.dim : level === "ok" ? t.muted : levelColor(t, level)).child(r.usage ?? r.value)).child(div().w(46).flex_none().flex().justify_end().text_size(11).text_color(t.dim).child(r.stale ? "stale" : r.reset ?? ""));
 }
 
 // src/mods/dock-limits/main.js
@@ -167,7 +201,7 @@ var Limits = class extends View {
     cx.timer.every(3e4, (cx2) => cx2.notify());
   }
   item(t, it, key) {
-    return h_flex3().id(key).gap(5).flex_none().items_center().when(it.stale, (el) => el.opacity(0.55)).child(div2().text_color(t.dim).child(it.short)).child(quotaBar(t, it, 26)).child(div2().text_color(it.level === "ok" ? t.muted : levelColor(t, it.level)).child(it.usage ?? "")).when(Boolean(it.reset), (el) => el.child(div2().text_color(t.dim).child(`\xB7 ${it.reset}`)));
+    return h_flex3().id(key).gap(5).flex_none().items_center().when(it.stale, (el) => el.opacity(0.55)).child(div2().text_color(t.dim).child(it.short)).when(hasBar(it), (el) => el.child(quotaBar(t, it, 26))).child(div2().text_color(it.level === "ok" ? t.muted : levelColor(t, it.level)).child(it.usage ?? "")).when(Boolean(it.reset), (el) => el.child(div2().text_color(t.dim).child(`\xB7 ${it.reset}`)));
   }
   panel(t, groups) {
     let n = 0;
