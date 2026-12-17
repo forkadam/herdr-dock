@@ -4,7 +4,7 @@ process.env.TZ = "Asia/Taipei";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_RATES } from "../src/shared/antigravity-payg.js";
-import { alertToast, budgetAlerts, dayReport, modelOrder, monthReport, monthsWithSpend, parseLimit, periodSpend, reportShare, withLimit } from "../src/shared/quota-report.js";
+import { alertToast, budgetAlerts, dayReport, modelOrder, monthReport, monthsWithSpend, parseLimit, periodSpend, pieKey, pieSlices, pieSvg, reportShare, withLimit } from "../src/shared/quota-report.js";
 
 const NOW = Date.parse("2026-12-17T02:00:00Z"); // 10:00 on 17 Dec in Taipei
 const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
@@ -143,4 +143,41 @@ test("alertToast: the copy", () => {
   assert.deepEqual(alertToast(80, 241.2, 300), { title: "Antigravity at 80% of $300", body: "Estimated $241.20 of $300 this month on Google Cloud", level: "warning" });
   assert.deepEqual(alertToast(100, 303, 300), { title: "Antigravity reached $300", body: "Estimated $303.00 of $300 this month on Google Cloud", level: "error" });
   assert.equal(alertToast(80, 200, 250.5).title, "Antigravity at 80% of $250.50");
+});
+
+// ---- the pie ----
+const COLORS = { "gemini-4-neon": "#4c8bf5", "gemini-4-hydrogen": "#3fb950", "claude-x": "#999999" };
+const colorOf = (f) => COLORS[f];
+
+test("pieSlices: priced models with $ only, shares summing to 1", () => {
+  const slices = pieSlices([{ family: "gemini-4-neon", usd: 15, tokens: 1 }, { family: "gemini-4-hydrogen", usd: 5, tokens: 1 },
+    { family: "gemini-4-carbon", usd: 0, tokens: 1 }, { family: "claude-x", usd: null, tokens: 9 }], colorOf);
+  assert.deepEqual(slices, [{ family: "gemini-4-neon", share: 0.75, color: "#4c8bf5" }, { family: "gemini-4-hydrogen", share: 0.25, color: "#3fb950" }]);
+});
+
+test("pieSvg: two slices → two paths, the larger with the large-arc flag", () => {
+  const svg = pieSvg([{ family: "a", share: 0.75, color: "#111111" }, { family: "b", share: 0.25, color: "#222222" }], 140, "#000000");
+  assert.match(svg, /^<svg [^>]*width="140" height="140"/);
+  const paths = [...svg.matchAll(/<path d="([^"]+)" fill="(#[0-9a-f]+)"/g)];
+  assert.equal(paths.length, 2);
+  assert.match(paths[0][1], / A [\d.]+ [\d.]+ 0 1 1 /);
+  assert.match(paths[1][1], / A [\d.]+ [\d.]+ 0 0 1 /);
+  assert.deepEqual(paths.map((p) => p[2]), ["#111111", "#222222"]);
+});
+
+test("pieSvg: one slice is a full circle; none draws no shapes", () => {
+  const one = pieSvg([{ family: "a", share: 1, color: "#111111" }], 140, "#000000");
+  assert.match(one, /<circle [^>]*fill="#111111"/);
+  assert.doesNotMatch(one, /<path/);
+  const none = pieSvg([], 140, "#000000");
+  assert.match(none, /^<svg /);
+  assert.doesNotMatch(none, /<(path|circle)/);
+});
+
+test("pieKey: 8 hex chars, the same for the same pie, another for a changed share", () => {
+  const a = [{ family: "a", share: 0.75, color: "#111111" }, { family: "b", share: 0.25, color: "#222222" }];
+  assert.match(pieKey(a, 140), /^[0-9a-f]{8}$/);
+  assert.equal(pieKey(a, 140), pieKey(a.map((x) => ({ ...x })), 140));
+  assert.notEqual(pieKey(a, 140), pieKey([{ ...a[0], share: 0.752 }, { ...a[1], share: 0.248 }], 140));
+  assert.notEqual(pieKey(a, 140), pieKey(a, 120));
 });

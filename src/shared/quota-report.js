@@ -122,3 +122,42 @@ export function alertToast(threshold, usd, budgetUsd) {
   const title = threshold >= 100 ? `Antigravity reached ${limitText(budgetUsd)}` : `Antigravity at ${threshold}% of ${limitText(budgetUsd)}`;
   return { title, body: `Estimated $${usd.toFixed(2)} of ${limitText(budgetUsd)} this month on Google Cloud`, level: threshold >= 100 ? "error" : "warning" };
 }
+
+// ---- the pie (an SVG file Overview writes and shows with image(...): the kit draws no arcs) ----
+
+// A period's models -> the pie's slices [{ family, share, color }]: priced models with $ only, shares summing to 1.
+export function pieSlices(models, colorOf) {
+  const priced = (models ?? []).filter((m) => m.usd != null && m.usd > 0);
+  const total = priced.reduce((s, m) => s + m.usd, 0);
+  return priced.map((m) => ({ family: m.family, share: m.usd / total, color: colorOf(m.family) }));
+}
+
+// The slices as an SVG `size` px square: from 12 o'clock clockwise, a 1 px line in `background` between slices; one
+// slice is a full circle, none draws nothing.
+export function pieSvg(slices, size, background) {
+  const c = size / 2;
+  const r = c - 1;
+  const f = (n) => n.toFixed(2);
+  const at = (turn) => [c + r * Math.cos(turn * 2 * Math.PI - Math.PI / 2), c + r * Math.sin(turn * 2 * Math.PI - Math.PI / 2)];
+  const shapes = [];
+  if (slices.length === 1) shapes.push(`<circle cx="${f(c)}" cy="${f(c)}" r="${f(r)}" fill="${slices[0].color}"/>`);
+  else {
+    let from = 0;
+    for (const s of slices) {
+      const to = from + s.share;
+      const [x0, y0] = at(from);
+      const [x1, y1] = at(to);
+      shapes.push(`<path d="M ${f(c)} ${f(c)} L ${f(x0)} ${f(y0)} A ${f(r)} ${f(r)} 0 ${s.share > 0.5 ? 1 : 0} 1 ${f(x1)} ${f(y1)} Z" fill="${s.color}" stroke="${background}" stroke-width="1"/>`);
+      from = to;
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" width="${size}" height="${size}">${shapes.join("")}</svg>\n`;
+}
+
+// The pie's file key: 8 hex chars (FNV-1a) over its size and each slice's colour and share to 0.001.
+export function pieKey(slices, size) {
+  const text = [size, ...slices.map((s) => `${s.color}:${s.share.toFixed(3)}`)].join("|");
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return h.toString(16).padStart(8, "0");
+}
