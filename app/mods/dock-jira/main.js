@@ -1,7 +1,7 @@
 // src/mods/dock-jira/main.js
-import { View, div as div10, svg as svg5 } from "gpui-kit";
+import { View, div as div10, image as image2, svg as svg5 } from "gpui-kit";
 import { h_flex as h_flex9, v_flex as v_flex8, InputState as InputState2, Input as Input2, Popover as Popover2, ScrollHandle } from "gpui-base";
-import { agents, appHome, checking, exec, focused, nextCommand, panes, pickFolder, props, readTextFile, run, setShared as setShared2, shared as shared2, spaces, theme, window, writeTextFile } from "herdr";
+import { agents, appHome, checking, exec, focused, knownAgents, nextCommand, panes, pickFolder, props, readTextFile, run, setShared as setShared2, shared as shared2, spaces, theme, window, writeTextFile } from "herdr";
 
 // src/mods/_page.js
 import { setShared, shared } from "herdr";
@@ -1820,6 +1820,24 @@ function applyBlockJson(draft, path, text) {
 }
 var draftReload = (draft, fileText) => fileText === draft.base ? "same" : draft.dirty ? "conflict" : "load";
 
+// src/shared/jira/agent-pick.js
+var CLAUDE = { key: "claude", name: "Claude", run: ["claude"], icon: null, tint: false };
+var TASK_ARGS = { agy: ["-i"], opencode: ["--prompt"] };
+function taskArgv(run2) {
+  const name = String(run2[0] ?? "").split(/[\\/]/).pop().replace(/\.exe$/i, "");
+  const more = (TASK_ARGS[name] ?? []).filter((w) => !run2.includes(w));
+  return [...run2, ...more];
+}
+var runnable = (a) => a && a.installed === true && typeof a.key === "string" && a.key !== "" && Array.isArray(a.run) && a.run.length > 0 && a.run.every((w) => typeof w === "string");
+function agentChoices(known) {
+  const list3 = (Array.isArray(known) ? known : []).filter(runnable).map((a) => ({ key: a.key, name: a.name ?? a.key, run: taskArgv(a.run), icon: a.icon ?? null, tint: Boolean(a.tint) }));
+  const seen = /* @__PURE__ */ new Set();
+  const unique = list3.filter((a) => seen.has(a.key) ? false : seen.add(a.key));
+  return [unique.find((a) => a.key === CLAUDE.key) ?? CLAUDE, ...unique.filter((a) => a.key !== CLAUDE.key)];
+}
+var pickedAgent = (choices, key) => choices.find((a) => a.key === key) ?? choices[0];
+var withAgent = (c, argv) => c ? { command: c.command, args: { ...c.args, argv } } : null;
+
 // src/shared/agent-rows.js
 var URGENCY = { blocked: 4, done: 3, working: 2, idle: 1 };
 
@@ -2722,6 +2740,7 @@ var DETAIL_W = 420;
 var HEADER_BUTTONS = 2;
 var FILTER_MENU = { w: 300, maxH: 360 };
 var STATUS_MENU = { w: 260, maxH: 320 };
+var AGENT_MENU = { w: 220, maxH: 320 };
 var SCROLL_POOL = 64;
 var WARN5 = "#d29922";
 var PAGE_PROBLEMS = ["auth", "forbidden", "offline", "tls", "timeout", "server", "nocurl", "unknown"];
@@ -2810,6 +2829,9 @@ var Jira = class extends View {
     this.picker = null;
     this.pickerFocus = cx.focus_handle();
     this.workSeq = latestOnly();
+    this.agents = [CLAUDE];
+    this.agentPick = null;
+    this.agentOpen = false;
     this.scrollPool = Array.from({ length: SCROLL_POOL }, () => ScrollHandle.new());
     this.scrolls = /* @__PURE__ */ new Map();
     this.searchInput = InputState2.new({ placeholder: "Search this filter\u2026" });
@@ -2840,6 +2862,10 @@ var Jira = class extends View {
       cx2.notify();
       if (this.jira.settings.baseUrl && this.jira.token) await this.connect(cx2);
     });
+    cx.spawn(async (cx2) => {
+      await this.loadAgents();
+      cx2.notify();
+    });
     cx.timer.every(TICK_MS, (cx2) => this.tick(cx2));
     cx.spawn(async (cx2) => {
       for (; ; ) {
@@ -2856,7 +2882,7 @@ var Jira = class extends View {
   // Commands (keys.json can bind them: "dock-jira.next"): list, board, refresh, settings, next, prev, close, the tabs
   // (tab-next, tab-prev, tab-<id>), and on the open issue: status (its status menu), assign (to me), comment (the
   // cursor into the comment box), start (Start work), start-in (Start work, always asking where: the picker), finish
-  // (Finish, when an action rule gives one). Close closes the picker first, when it is open.
+  // (Finish, when an action rule gives one), agent (the agent pill's menu). Close closes the picker first, when it is open.
   command(c, cx) {
     if (c === "status") {
       if (this.detail) this.openTransitions(!this.transOpen, cx);
@@ -2880,6 +2906,10 @@ var Jira = class extends View {
     }
     if (c === "finish") {
       if (this.detail) this.finishWork(this.detail, cx);
+      return;
+    }
+    if (c === "agent") {
+      if (this.detail) this.openAgents(!this.agentOpen, cx);
       return;
     }
     if (c === "tab-next" || c === "tab-prev") {
@@ -3880,7 +3910,7 @@ var Jira = class extends View {
     if (this.selected !== row2.key) this.select(row2.key, cx);
     this.doTransition(tr, cx, row2.url, fields);
   }
-  // Start work: a Claude tab named after the issue, with the message of its flow (the `start` of the first action rule
+  // Start work: a tab of the pill's agent (launch) named after the issue, with the message of its flow (the `start` of the first action rule
   // that matches it, else the settings' Start-work message), in the ticket's folder (openWork); then the terminal
   // comes to the front. From a list row, a template that uses {description} first fetches the full issue (rows don't
   // carry it). `ask`: Start in…, the picker whatever is remembered or mapped.
@@ -3905,7 +3935,7 @@ var Jira = class extends View {
     if (!c) return;
     this.openWork("start", issue, c, cx, ask);
   }
-  // Finish: a Claude tab named "<key> finish" with the `finish` message of the issue's flow (the detail has the
+  // Finish: a tab of the pill's agent (launch) named "<key> finish" with the `finish` message of the issue's flow (the detail has the
   // description already), in the ticket's folder as Start work's (openWork; no Finish in…); then the terminal.
   // Nothing in Jira changes: the skill it names does that, step by step.
   finishWork(issue, cx) {
@@ -3963,16 +3993,60 @@ var Jira = class extends View {
       return null;
     }
   }
-  // Runs a tab.new or space.new, then shows the terminal; a refusal is said in the detail pane.
+  // Runs a tab.new or space.new with the pill's agent, then shows the terminal and the pill is Claude again; a
+  // refusal is said in the detail pane and keeps the pick.
   launch(c, cx) {
+    const w = withAgent(c, this.agentChoice().run);
     try {
-      run(c.command, c.args);
+      run(w.command, w.args);
     } catch (e) {
       this.actionMsg = { ok: false, message: `Couldn't open the tab: ${e?.message ?? e}` };
       cx.notify();
       return;
     }
+    this.agentPick = null;
     showTerminal();
+  }
+  // ---- the agent pill ----
+  // The pill's choices from Herdr's installed agents (agent-pick.js agentChoices); when Herdr can't say, the list
+  // stays as it was (Claude at least).
+  async loadAgents() {
+    try {
+      this.agents = agentChoices(await knownAgents());
+    } catch (e) {
+      console.log(`dock-jira: agents unavailable: ${e?.message ?? e}`);
+    }
+  }
+  // The agent the next launch runs: the picked one, else (none picked, or no longer listed) Claude.
+  agentChoice() {
+    return pickedAgent(this.agents, this.agentPick);
+  }
+  // The menu opened (asks Herdr again, which checks at most once a minute) or closed.
+  openAgents(open, cx) {
+    this.agentOpen = open;
+    cx.notify();
+    if (open) cx.spawn(async (cx2) => {
+      await this.loadAgents();
+      cx2.notify();
+    });
+  }
+  pickAgent(key, cx) {
+    this.agentPick = key === CLAUDE.key ? null : key;
+    this.agentOpen = false;
+    cx.notify();
+  }
+  // An agent's icon as Herdr's tables give it (a one-colour glyph is tinted), else its name's first letter.
+  agentFace(t, a, size = 13) {
+    if (a.icon) return a.tint ? svg5(a.icon).size(size).flex_none().text_color(t.muted) : image2(a.icon).size(size).flex_none();
+    return div10().size(size).flex_none().flex().items_center().justify_center().text_size(size - 3).font_semibold().text_color(t.dim).child(a.name.slice(0, 1));
+  }
+  // The pill: the agent the next launch runs, and a menu of the installed ones (the current one ticked).
+  agentMenu(t) {
+    const cur = this.agentChoice();
+    const pill = h_flex9().id("jira-agent").h(28).px(8).gap(5).flex_none().items_center().rounded(7).bg(t.border).text_size(12).cursor_pointer().hover((s) => s.opacity(0.85)).tooltip(`The agent the next Start or Finish runs (then ${CLAUDE.name} again)`).child(this.agentFace(t, cur)).child(div10().max_w(120).truncate().child(cur.name)).child(svg5("mods/workspace-chrome/chevron-down.svg").size(11));
+    const rows = this.agents.map((a) => h_flex9().id(`jira-agent-${a.key}`).h(30).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer().hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.pickAgent(a.key, cx)).child(this.agentFace(t, a)).child(div10().flex_1().min_w(0).truncate().child(a.name)).when(a.key === cur.key, (el) => el.child(svg5("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.accent))));
+    const height = fitHeight({ rows: rows.length, rowH: 30, gap: 1, pad: 10, max: AGENT_MENU.maxH });
+    return Popover2.new("jira-agent-menu").open(this.agentOpen).on_open_change((open, cx) => this.openAgents(open, cx)).trigger(pill).content(v_flex8().flex_none().w(AGENT_MENU.w).h(height).min_h(0).rounded(8).bg(t.popover).border_1().border_color(t.border).text_size(12.5).text_color(t.foreground).child(v_flex8().id("jira-agent-list").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(rows)));
   }
   // ---- the picker (start-picker.js draws it) ----
   // An entry picked: a row's folder, Here (the focused terminal's folder) or Other folder… (Herdr's folder dialog).
@@ -4488,7 +4562,7 @@ ${s.caFile}`;
     const on = this.selected === r.key;
     const hot = r.priority === "Highest" || r.priority === "High";
     const chip = chips && this.chip(t, r, chips.severity);
-    return h_flex9().id(`jira-row-${r.key}`).h(34).px(16).gap(10).flex_none().items_center().cursor_pointer().bg(on ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.select(r.key, cx)).child(this.typeMark(t, r)).when(Boolean(chips), (el) => el.child(h_flex9().w(chips.width).flex_none().overflow_hidden().items_center().children(chip ? [chip] : []))).child(div10().w(keyW).flex_none().truncate().text_size(12).text_color(t.dim).child(r.key)).child(div10().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(r.summary)).child(div10().w(70).flex_none().truncate().text_size(11.5).text_color(hot ? WARN5 : t.dim).child(r.priority ?? "")).child(div10().w(110).flex_none().truncate().text_size(11.5).text_color(r.assignee ? t.muted : t.dim).child(r.assignee ?? "Unassigned")).child(div10().w(34).flex_none().text_size(11.5).text_color(t.dim).child(ago(r.updatedMs, Date.now()))).child(h_flex9().w(36).flex_none().items_center().justify_center().children([this.termMarker(t, r.key, "jira-row-term")].filter(Boolean))).child(div10().id(`jira-start-${r.key}`).size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover((st) => st.bg(t.raised ?? t.hover).text_color(t.foreground)).tooltip(`Start work on ${r.key}: a Claude tab with
+    return h_flex9().id(`jira-row-${r.key}`).h(34).px(16).gap(10).flex_none().items_center().cursor_pointer().bg(on ? t.selected : t.background).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.select(r.key, cx)).child(this.typeMark(t, r)).when(Boolean(chips), (el) => el.child(h_flex9().w(chips.width).flex_none().overflow_hidden().items_center().children(chip ? [chip] : []))).child(div10().w(keyW).flex_none().truncate().text_size(12).text_color(t.dim).child(r.key)).child(div10().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(r.summary)).child(div10().w(70).flex_none().truncate().text_size(11.5).text_color(hot ? WARN5 : t.dim).child(r.priority ?? "")).child(div10().w(110).flex_none().truncate().text_size(11.5).text_color(r.assignee ? t.muted : t.dim).child(r.assignee ?? "Unassigned")).child(div10().w(34).flex_none().text_size(11.5).text_color(t.dim).child(ago(r.updatedMs, Date.now()))).child(h_flex9().w(36).flex_none().items_center().justify_center().children([this.termMarker(t, r.key, "jira-row-term")].filter(Boolean))).child(div10().id(`jira-start-${r.key}`).size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover((st) => st.bg(t.raised ?? t.hover).text_color(t.foreground)).tooltip(`Start work on ${r.key}: a ${this.agentChoice().name} tab with
 ${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.startTask))}`).on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => {
       cx.stop_propagation();
       this.startWork(r, cx);
@@ -4668,8 +4742,8 @@ ${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.star
       this.actionBusy === "assign" ? "Assigning\u2026" : "Assign to me",
       (cx) => this.assignMe(cx),
       { enabled: !this.actionBusy }
-    ))).child(div10().flex_1()).child(h_flex9().gap(1).items_center().child(this.button(t, "jira-start", "Start work", (cx) => this.startWork(d, cx), { primary: true, tip: `Opens a Claude tab with:
-${startWork(d, startTemplate(this.options.actions, d, this.jira?.settings.startTask))?.args.task ?? ""}` }).rounded_r(0)).child(h_flex9().id("jira-start-in").h(28).w(22).flex_none().items_center().justify_center().rounded_r(7).bg(t.solid).text_color(t.solid_foreground).cursor_pointer().hover((s) => s.opacity(0.9)).tooltip("Start in another folder\u2026").on_click((_e, cx) => this.startWork(d, cx, true)).child(svg5("mods/workspace-chrome/chevron-down.svg").size(12)))).when(Boolean(finish), (el) => el.child(this.button(t, "jira-finish", "Finish", (cx) => this.finishWork(d, cx), { tip: `Opens a Claude tab named ${d.key} finish with:
+    ))).child(div10().flex_1()).child(h_flex9().gap(1).items_center().child(this.button(t, "jira-start", "Start work", (cx) => this.startWork(d, cx), { primary: true, tip: `Opens a ${this.agentChoice().name} tab with:
+${startWork(d, startTemplate(this.options.actions, d, this.jira?.settings.startTask))?.args.task ?? ""}` }).rounded_r(0)).child(h_flex9().id("jira-start-in").h(28).w(22).flex_none().items_center().justify_center().rounded_r(7).bg(t.solid).text_color(t.solid_foreground).cursor_pointer().hover((s) => s.opacity(0.9)).tooltip("Start in another folder\u2026").on_click((_e, cx) => this.startWork(d, cx, true)).child(svg5("mods/workspace-chrome/chevron-down.svg").size(12)))).child(this.agentMenu(t)).when(Boolean(finish), (el) => el.child(this.button(t, "jira-finish", "Finish", (cx) => this.finishWork(d, cx), { tip: `Opens a ${this.agentChoice().name} tab named ${d.key} finish with:
 ${finish.args.task}` }))).child(this.button(t, "jira-open", "Open in browser", () => this.openUrl(d.url)))).when(Boolean(this.terms.get(d.key)?.length), (el) => el.child(this.terminalLines(t, this.terms.get(d.key)))).when(this.pendingStep?.key === d.key, (el) => el.child(this.stepBox(t))).when(Boolean(this.actionMsg) || this.actionBusy === "transition", (el) => el.child(this.actionLine(t))).child(v_flex8().gap(4).text_size(12.5).child(meta("Type", d.type)).child(meta("Priority", d.priority)).child(meta("Assignee", d.assignee ?? "Unassigned")).child(meta("Reporter", d.reporter)).child(meta("Updated", d.updatedMs ? `${ago(d.updatedMs, Date.now())} ago` : null))).child(changeView(this, t)).child(v_flex8().gap(4).text_size(12.8).text_color(t.foreground).child(div10().text_size(11.5).font_medium().text_color(t.muted).child("Description")).children(d.description ? lines(d.description) : [div10().text_color(t.dim).child("No description.")])).when(d.links.length > 0, (el) => el.child(v_flex8().gap(4).text_size(12.5).child(div10().text_size(11.5).font_medium().text_color(t.muted).child("Links")).children(d.links.map((l, i) => h_flex9().id(`jira-link-${i}`).gap(6).cursor_pointer().hover((s) => s.text_color(t.accent)).on_click(() => this.openUrl(l.url)).child(div10().text_color(t.dim).child(l.label)).child(div10().child(l.key)))))).child(v_flex8().gap(10).child(div10().text_size(11.5).font_medium().text_color(t.muted).child(d.commentTotal > d.comments.length ? `Comments \xB7 last ${d.comments.length} of ${d.commentTotal}` : `Comments \xB7 ${d.commentTotal}`)).children(d.comments.map((c) => v_flex8().gap(3).p(10).rounded(8).bg(t.surface ?? t.chrome).border_1().border_color(t.border).text_size(12.5).child(h_flex9().gap(6).child(div10().font_medium().child(c.author)).child(div10().text_color(t.dim).child(c.createdMs ? ago(c.createdMs, Date.now()) : ""))).children(lines(c.bodyText)))).child(v_flex8().gap(6).child(div10().rounded(8).border_1().border_color(t.border).bg(t.surface ?? t.chrome).px(10).py(8).child(Input2.new(this.commentInput).w_full().h(22).text_size(12.5).text_color(t.foreground))).child(h_flex9().gap(8).items_center().child(div10().flex_1().text_size(11).text_color(t.dim).child("Enter sends")).child(this.button(
       t,
       "jira-comment-send",
