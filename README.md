@@ -10,7 +10,11 @@ dialog, dock-config):
 - **dock-tabs**: the tab bar, a copy of Herdr's `tabs` with Herdr's Files/Changes buttons replaced by the
   right-panel button (right beside "+").
 - **dock-rail**: the icon rail on the far right, one icon per right-region mod.
-- **dock-spaces**: your spaces. Click one to select it.
+- **dock-spaces**: your spaces. Click one to select it. Each space's agents sit under it, by name: a Claude agent by its
+  session name, an Antigravity (agy) agent by its conversation title (noted by herdr-dock's agy status line, so after
+  its first update), else a pane or tab you named, else the program. Hover an agent for **Copy**: a Claude agent's
+  session name (what other sessions message it by), or for any other agent on this computer its address (`t7`, what
+  `hc send` takes).
 - **dock-agents**: your agents. Click one to focus it. Each local Claude agent shows its context as "NN% used"
   (dimmed when the reading is older than 2 minutes).
 - **dock-quotas**: usage limits grouped by provider, each under its icon: Claude and Codex 5-hour and weekly windows

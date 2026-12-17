@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { withAgents, rowLabel, sharedNames, spaceTags, foldRows } from "../src/shared/agent-rows.js";
+import { withAgents, rowLabel, sharedNames, spaceTags, foldRows, copyTarget } from "../src/shared/agent-rows.js";
 
 const row = (id, tree = null) => ({ w: { id, machine: null }, tree });
 const ag = (address, space) => ({ address, space });
@@ -58,4 +58,20 @@ test("foldRows: a folded parent holds the active worktree hidden inside it", () 
   const rows = fr(); rows[2].w.active = true;
   assert.equal(foldRows(rows, new Set(["A"]))[0].holdsActive, true);
   assert.ok(!foldRows(rows, new Set())[0].holdsActive);
+});
+
+test("rowLabel: a title that is just the address doesn't count; a named tab wins", () => {
+  const agy = { address: "t7", pane_name: null, title: "t7", tab_name: "Email sharing", program: { name: "Antigravity" } };
+  assert.equal(rowLabel(agy, null), "Email sharing");
+  assert.equal(rowLabel({ ...agy, tab_name: "4" }, null), "Antigravity");
+  assert.equal(rowLabel(agy, "Fix the build"), "Fix the build");
+});
+
+test("copyTarget: Claude copies its peer name (nothing without one), another local agent its address, a remote one nothing", () => {
+  const claude = { address: "t1", app: "claude-code", program: { key: "claude" } };
+  assert.deepEqual(copyTarget(claude, "api-7a"), { text: "api-7a", tip: "Copy the name other sessions message it by" });
+  assert.equal(copyTarget(claude, null), null); // as before: a Claude row offers only its proven name
+  const agy = { address: "t7", app: "antigravity", program: { key: "antigravity" } };
+  assert.deepEqual(copyTarget(agy, "Email sharing"), { text: "t7", tip: "Copy its address (hc send t7 …)" });
+  assert.equal(copyTarget({ ...agy, address: "mac/t7" }, null), null);
 });

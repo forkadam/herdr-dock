@@ -3,6 +3,8 @@
 // them: gemini-5h, gemini-weekly, 3p-5h / 3p-weekly (third-party models; all four always shown), and any other
 // (gemini-argon-wtu-weekly, ...), shown once used under its own name.
 
+import { sigOf } from "./claude.js";
+
 // The cache, under the home folder (the writer runs from agy, which doesn't know Herdr's app home).
 export const AGY_CACHE_REL = ".gemini/antigravity-cli/statusline-cache/agy-statusline.json";
 // The status line reports only while an agy session runs: a reading older than this is marked stale.
@@ -56,4 +58,36 @@ export function parseAgyCache(text, nowMs) {
   if (fetchedMs == null) return null;
   return { source: "agy-statusline", plan: mode === "cloud" ? CLOUD_PLAN : quotaPlan, quotaPlan, fetchedMs, stale: nowMs - fetchedMs > AGY_STALE_MS, windows,
     mode, location, lastEventMs, cloudSeen };
+}
+
+// ---- Spaces: an Antigravity agent's name ----
+
+// An Antigravity (agy) agent on this machine (an address with "/" is another machine's).
+export const isLocalAgy = (a) => !a.address.includes("/") && (a.app === "antigravity" || a.program?.key === "antigravity");
+
+// address -> { sig, pid, createdMs, name } for each local agy agent in `list` named by its process's conversation title,
+// as herdr-agy-statusline.mjs noted it (cache `terminals`). The title counts only for the pid hc reports in front of the
+// terminal and only when noted after the terminal was made (a reused pid's old title never names a new terminal).
+// io.get(address): the parsed `hc get <address> --json`, or null; io.readCache(): the cache text, or null. A lookup
+// that throws costs only that agent its name.
+export async function readAgyNames(list, io, nowMs) {
+  const out = new Map();
+  const local = list.filter(isLocalAgy);
+  if (!local.length) return out;
+  let terminals = null;
+  try { terminals = JSON.parse((await io.readCache()) ?? "null")?.terminals ?? null; } catch { terminals = null; }
+  if (!terminals || typeof terminals !== "object") return out;
+  for (const a of local) {
+    try {
+      const info = await io.get(a.address);
+      const pid = info?.foreground?.pid;
+      const createdMs = info?.created_ms;
+      if (!isNum(pid) || !isNum(createdMs)) continue;
+      const t = terminals[String(pid)];
+      if (!t || typeof t.title !== "string" || !t.title.trim() || !isNum(t.seen)) continue;
+      if (t.seen * 1000 < createdMs - 5000 || t.seen * 1000 > nowMs + 60_000) continue;
+      out.set(a.address, { sig: sigOf(a), pid, createdMs, name: t.title.trim().slice(0, 80) });
+    } catch { /* this agent goes without a name this pass */ }
+  }
+  return out;
 }

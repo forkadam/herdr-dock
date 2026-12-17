@@ -17,11 +17,22 @@ export function withAgents(rows, agents) {
   return rows.flatMap((r) => [r, ...(bySpace.get(r.w.id) ?? []).map((agent) => ({ w: r.w, agent, depth: r.tree ? 2 : 1 }))]);
 }
 
-// What an agent row reads: its peer name, else its pane's name, its title, a tab someone named
-// (not Herdr's automatic number), its program, its address.
-export function rowLabel(a, peerName) {
+// What an agent row reads: its name (a Claude peer name, an agy conversation title), else its pane's name, its title (not
+// one that is just its address: what Herdr shows for a program that sets none), a tab someone named (not Herdr's
+// automatic number), its program, its address.
+export function rowLabel(a, name) {
   const tab = a.tab_name && !/^\d+$/.test(a.tab_name) ? a.tab_name : "";
-  return peerName || a.pane_name || cleanTitle(a.title) || tab || a.program?.name || a.address;
+  const title = cleanTitle(a.title);
+  return name || a.pane_name || (title !== a.address ? title : "") || tab || a.program?.name || a.address;
+}
+
+// What an agent row's Copy pill copies: a Claude agent's peer name (what SendMessage takes; none until it's proven),
+// another local agent's address (what `hc send` takes). -> { text, tip } or null (no pill).
+export function copyTarget(a, peerName) {
+  if (a.address.includes("/")) return null;
+  const claude = a.app === "claude-code" || a.program?.key === "claude";
+  if (claude) return peerName ? { text: peerName, tip: "Copy the name other sessions message it by" } : null;
+  return { text: a.address, tip: `Copy its address (hc send ${a.address} …)` };
 }
 
 // Names that two or more agents share (a message by name may reach either).

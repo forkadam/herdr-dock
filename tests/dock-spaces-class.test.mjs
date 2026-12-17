@@ -5,6 +5,7 @@ import { resetHost, handlers, scrolls, bgs, clearBgs } from "./fixtures/host-stu
 
 const herdr = await import("herdr");
 const { default: Spaces } = await import("../src/mods/dock-spaces/main.js");
+const resetHandlers = () => { globalThis.__handlers = {}; };
 const cx = { spawn: (f) => { cx.last = f(cx); }, notify() {}, stop_propagation() {}, timer: { every() {} } };
 const left = (px) => ({ id: "root", children: [{ id: "dock-left", size: { px } }] });
 
@@ -275,4 +276,46 @@ test("dock-spaces: an unsure place's own old answer wins over the space's last o
   assert.equal(w.g?.repo, '[null,"/q/.git"]');
   assert.equal(w.tree, null);
   localStorage.removeItem("spaces.folded");
+});
+
+test("dock-spaces: an agy agent gets its title from the name pass and a Copy pill with its address", async () => {
+  resetHost();
+  herdr.data.checking = false;
+  herdr.data.layout = left(300);
+  herdr.data.spaces = [{ id: "A", name: "scratch", tabs: [{ id: "ta" }], active: true }];
+  herdr.data.agents = [{ address: "t7", space: "A", pane: "p7", app: "antigravity", program: { key: "antigravity", name: "Antigravity" }, status: "idle", title: "t7", tab_name: "4" }];
+  herdr.data.hc = () => ({ code: 0, stdout: JSON.stringify({ foreground: { pid: 99 }, created_ms: Date.now() - 60_000 }), stderr: "" });
+  herdr.data.files.set("C:/home/.gemini/antigravity-cli/statusline-cache/agy-statusline.json",
+    JSON.stringify({ provider: "antigravity", terminals: { 99: { title: "Email sharing", seen: Date.now() / 1000 - 5 } } }));
+  const s = new Spaces(); s.init({}, cx); s.render(cx);
+  s.refreshNames(cx); await cx.last;
+  assert.equal(s.names.get("t7")?.name, "Email sharing");
+  globalThis.__texts = [];
+  s.hoveredAgent = "t7";
+  s.render(cx);
+  assert.ok(globalThis.__texts.includes("Email sharing"));
+  assert.ok(globalThis.__texts.includes("Copy"));
+  let copied = null;
+  handlers()["space-agent-copy-t7:on_click"]({}, { ...cx, write_to_clipboard: (v) => { copied = v; } });
+  assert.equal(copied, "t7");
+});
+
+test("dock-spaces: a Claude row's Copy is its peer name, and an unnamed Claude row has none", async () => {
+  resetHost();
+  herdr.data.checking = false;
+  herdr.data.layout = left(300);
+  herdr.data.spaces = [{ id: "A", name: "api", tabs: [{ id: "ta" }], active: true }];
+  herdr.data.agents = [{ address: "t1", space: "A", pane: "p1", app: "claude-code", program: { key: "claude" }, status: "idle", title: "" },
+                       { address: "t2", space: "A", pane: "p2", app: "claude-code", program: { key: "claude" }, status: "idle", title: "" }];
+  herdr.data.hc = (args) => ({ code: 0, stdout: JSON.stringify({ foreground: { pid: args[1] === "t1" ? 42 : 43 }, created_ms: Date.now() - 60_000 }), stderr: "" });
+  herdr.data.files.set("C:/home/.claude/sessions/42.json", JSON.stringify({ pid: 42, sessionId: "73636264-03cb-4b62-bb2d-36ccfbcbee15", kind: "interactive", startedAt: Date.now() - 1000, name: "api-7a" }));
+  const s = new Spaces(); s.init({}, cx); s.render(cx);
+  s.refreshNames(cx); await cx.last;
+  s.hoveredAgent = "t1"; s.render(cx);
+  let copied = null;
+  handlers()["space-agent-copy-t1:on_click"]({}, { ...cx, write_to_clipboard: (v) => { copied = v; } });
+  assert.equal(copied, "api-7a");
+  resetHandlers();
+  s.hoveredAgent = "t2"; s.render(cx);
+  assert.equal(handlers()["space-agent-copy-t2:on_click"], undefined);
 });
