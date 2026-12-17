@@ -89,7 +89,10 @@ function main(raw) {
     buckets: have ? buckets : isObj(prev.buckets) ? prev.buckets : {},
     mode,
     last_event_unix: now,
-    gcp_location: gcp && typeof gcp.location === "string" && gcp.location.length <= 64 ? gcp.location : null,
+    // The project's location (prices differ off "global"); kept when gcp leaves settings.json, so this month's cloud
+    // spend isn't repriced after switching back to the subscription.
+    gcp_location: gcp ? (typeof gcp.location === "string" && gcp.location.length <= 64 ? gcp.location : null)
+      : typeof prev.gcp_location === "string" && prev.gcp_location.length <= 64 ? prev.gcp_location : null,
     sessions: Object.fromEntries(kept),
   };
   mkdirSync(DIR, { recursive: true });
