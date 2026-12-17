@@ -325,8 +325,8 @@ test("quotaGroups: a line per model after each spend total, most expensive first
 test("quotaGroups: a model line's tooltip lists the price", () => {
   const rows = agyRows(spendReading(null, THREE));
   assert.equal(monthLine(rows, "neon").tooltip,
-    "gemini-4-neon · month: $4.80 · 1.0M in × $3.00 = $3.00 · 2.0M cached × $0.15 = $0.30 · 100k out × $15.00 = $1.50 · $ per 1M tokens, global, list prices 2026-12-16");
-  assert.match(monthLine(rows, "hydrogen").tooltip, /0 cached × \$0\.075 = \$0\.00/);
+    "gemini-4-neon · month: $4.80 · 1,000,000 in × $3.00/1M = $3.00 · 2,000,000 cached × $0.15/1M = $0.30 · 100,000 out × $15.00/1M = $1.50 · global, list prices 2026-12-16");
+  assert.match(monthLine(rows, "hydrogen").tooltip, / 0 cached × \$0\.075\/1M = \$0\.00/);
 });
 
 test("quotaGroups: an unpriced model reads tokens, last", () => {
@@ -337,12 +337,17 @@ test("quotaGroups: an unpriced model reads tokens, last", () => {
   assert.equal(rows.at(-1), x);
 });
 
+test("quotaGroups: a model line's count is exact, so count × rate gives its dollars", () => {
+  const rows = agyRows(spendReading(null, { "gemini-4-neon": { in: 0, cached: 0, out: 162410 } }));
+  assert.match(monthLine(rows, "neon").tooltip, / · 162,410 out × \$15\.00\/1M = \$2\.44 · /);
+});
+
 test("quotaGroups: regional tooltip", () => {
   const rows = agyRows(withSpend({ ...CLOUD, location: "us-central1" }, spendUsage(THREE), readRateSettings(null), PNOW));
   const neon = monthLine(rows, "neon");
   assert.equal(neon.value, "$5.28");
-  assert.match(neon.tooltip, / · 1\.0M in × \$3\.00 = \$3\.30 · /);
-  assert.match(neon.tooltip, / · ×1\.1 outside global · \$ per 1M tokens, us-central1, list prices 2026-12-16$/);
+  assert.match(neon.tooltip, / · 1,000,000 in × \$3\.00\/1M = \$3\.30 · /);
+  assert.match(neon.tooltip, / · ×1\.1 outside global · us-central1, list prices 2026-12-16$/);
 });
 
 test("quotaGroups: no cloud tokens, no model lines (turns not attributed stay in the total's tooltip)", () => {

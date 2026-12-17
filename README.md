@@ -1215,7 +1215,7 @@ No Python is needed anywhere; everything runs on Node.
   - **On a Google Cloud project** (agy's "Use a Google Cloud project" sign-in, billed per token through Vertex AI):
     the group's badge reads "Google Cloud · est." and the group shows the **estimated spend**: **today** and **month**
     in US dollars, each followed by one indented line per model used on Google Cloud in it (most expensive first; a
-    model with no rate reads its tokens). A model line's tooltip shows its price: each kind of token's count × the rate
+    model with no rate reads its tokens). A model line's tooltip shows its price: each kind of token's exact count × the rate
     ($ per 1M tokens) = dollars. The bottom strip keeps the two totals. Used both plans this month? The group shows
     both parts, each under a small section line: the
     subscription's quota (named by its plan, "Subscription" when the writer hasn't seen its name), until each window's

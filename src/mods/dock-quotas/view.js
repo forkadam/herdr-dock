@@ -61,14 +61,16 @@ function spendRow(usage, w, nowMs, provider) {
     tooltip: parts.join(" · "), percent: w.usedPercent ?? null, pace, reset: shortReset(w.resetsMs, nowMs) };
 }
 
-// A rate in $ per 1M tokens: two decimals, three when it needs them ($0.075).
-const rateText = (r) => `$${Number(r.toFixed(3)) === Number(r.toFixed(2)) ? r.toFixed(2) : r.toFixed(3)}`;
+// A rate in $ per 1M tokens, its unit written: two decimals, three when it needs them ($0.075/1M).
+const rateText = (r) => `$${Number(r.toFixed(3)) === Number(r.toFixed(2)) ? r.toFixed(2) : r.toFixed(3)}/1M`;
+// An exact token count with thousands separators (162410 -> "162,410"); no toLocaleString, Herdr's runtime may lack it.
+const tokensExact = (n) => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 // A model as its line reads: "gemini-4-neon" -> "neon"; any other name as it is.
 const modelShort = (family) => family.replace(/^gemini-4-/, "");
 
 // A spend total's models used on Google Cloud in its period (antigravity-payg.js costOf byFamily), one line each, most
 // expensive first, then the unpriced ones by tokens: { kind: "spend-model", label, value, tooltip, ... } with the price
-// in the tooltip (count × rate = dollars per kind of token, each with the location's factor).
+// in the tooltip (exact count × rate per 1M = dollars per kind of token, each with the location's factor).
 function spendModelRows(usage, w) {
   const sp = usage.spend ?? {};
   const where = sp.location ?? "global";
@@ -77,10 +79,10 @@ function spendModelRows(usage, w) {
   return used.map(([family, f]) => {
     const t = f.tokens;
     const value = f.usd != null ? `$${f.usd.toFixed(2)}` : `${tokensShort(tokenTotal(t))} tok`;
-    const part = (n, kind, rate) => `${tokensShort(n)} ${kind} × ${rateText(rate)} = $${((n * rate) / 1e6 * f.factor).toFixed(2)}`;
+    const part = (n, kind, rate) => `${tokensExact(n)} ${kind} × ${rateText(rate)} = $${((n * rate) / 1e6 * f.factor).toFixed(2)}`;
     const tooltip = f.rate
       ? [`${family} · ${w.label}: ${value}`, part(t.in, "in", f.rate.input), part(t.cached, "cached", f.rate.cachedInput), part(t.out, "out", f.rate.output),
-        ...(f.factor !== 1 ? [`×${f.factor} outside global`] : []), `$ per 1M tokens, ${where}, list prices ${PRICES_AS_OF}`].join(" · ")
+        ...(f.factor !== 1 ? [`×${f.factor} outside global`] : []), `${where}, list prices ${PRICES_AS_OF}`].join(" · ")
       : `${family} · ${w.label}: ${value} · no rate for it · ${tokensShort(t.in)} in / ${tokensShort(t.cached)} cached / ${tokensShort(t.out)} out`;
     return { kind: "spend-model", label: modelShort(family), short: null, value, usage: value, detail: "", stale: Boolean(sp.stale),
       tooltip, percent: null, pace: null, reset: null };
