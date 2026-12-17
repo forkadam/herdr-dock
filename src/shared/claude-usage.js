@@ -28,6 +28,8 @@ export function parseUsageOutput(text, nowMs) {
     window("model", l.seven_day_sonnet, WEEK, "Sonnet"),
     ...(Array.isArray(l.model_scoped) ? l.model_scoped.map((m) => window("model", m, WEEK, m.display_name || "model")) : []),
   ].filter(Boolean);
+  // An answer with no limits at all (the CLI's reply had no rate_limits) is no answer: the last reading stays.
+  if (!windows.length) return null;
   return { source: "cli", plan: typeof d.plan === "string" && d.plan ? d.plan : null, fetchedMs: nowMs, stale: false, windows };
 }
 
@@ -36,10 +38,14 @@ export function parseUsageOutput(text, nowMs) {
 export function mergeClaude(cli, statusline, nowMs) {
   if (!cli) return statusline ?? null;
   const fresher = statusline && statusline.fetchedMs > cli.fetchedMs ? statusline : null;
-  const windows = cli.windows.map((w) => {
+  const merged = cli.windows.map((w) => {
     const s = fresher?.windows.find((x) => x.kind === w.kind && w.kind !== "model");
     return s ? { ...w, usedPercent: s.usedPercent, resetsMs: s.resetsMs ?? w.resetsMs } : w;
   });
+  // The CLI's reading lacks the 5-hour or weekly window: the status line's (fresher or not) fills it in, first.
+  const missing = (statusline?.windows ?? []).filter((x) => (x.kind === "five_hour" || x.kind === "weekly") && !merged.some((w) => w.kind === x.kind));
+  const rank = (w) => (w.kind === "five_hour" ? 0 : w.kind === "weekly" ? 1 : 2);
+  const windows = [...missing, ...merged].sort((a, b) => rank(a) - rank(b));
   const fetchedMs = fresher ? fresher.fetchedMs : cli.fetchedMs;
   return { ...cli, windows, fetchedMs, stale: fresher ? Boolean(fresher.stale) && nowMs - cli.fetchedMs > CLI_STALE_MS : nowMs - cli.fetchedMs > CLI_STALE_MS };
 }

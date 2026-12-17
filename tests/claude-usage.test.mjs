@@ -85,6 +85,28 @@ test("mergeClaude: the CLI's reading, with a fresher status line's 5-hour and we
   assert.equal(mergeClaude(cli, null, NOW).stale, false);
 });
 
+test("parseUsageOutput: an ok answer with no limits at all is no answer (the last reading stays)", () => {
+  const empty = JSON.stringify({ ok: true, plan: "team", limits: { five_hour: null, seven_day: null, seven_day_opus: null, seven_day_sonnet: null, model_scoped: [] } });
+  assert.equal(parseUsageOutput(empty, NOW), null);
+  assert.equal(parseUsageOutput(JSON.stringify({ ok: true, plan: "team", limits: { five_hour: { utilization: null, resets_at: null } } }), NOW), null);
+});
+
+test("mergeClaude: the status line's 5-hour and weekly fill in when the CLI's reading lacks them", () => {
+  const sl = { fetchedMs: NOW - 10 * 60e3, stale: false, windows: [{ kind: "five_hour", usedPercent: 3, resetsMs: 1 }, { kind: "weekly", usedPercent: 27, resetsMs: 2 }] };
+  // An empty CLI reading (as one was in Herdr on 2026-12-17) must not hide the status line's rows, even an older one.
+  const none = mergeClaude({ source: "cli", plan: "team", fetchedMs: NOW - 60e3, stale: false, windows: [] }, sl, NOW);
+  assert.deepEqual(none.windows.map((w) => [w.kind, w.usedPercent]), [["five_hour", 3], ["weekly", 27]]);
+  assert.equal(none.plan, "team");
+  // Only a model window from the CLI: the two from the status line come first.
+  const model = mergeClaude({ source: "cli", plan: "team", fetchedMs: NOW - 60e3, stale: false,
+    windows: [{ kind: "model", label: "Fable", usedPercent: 18, resetsMs: 3, durationMs: 7 * 86400e3 }] }, sl, NOW);
+  assert.deepEqual(model.windows.map((w) => [w.kind, w.label ?? null, w.usedPercent]), [["five_hour", null, 3], ["weekly", null, 27], ["model", "Fable", 18]]);
+  // Only the weekly missing: it still goes after the 5-hour.
+  const five = mergeClaude({ source: "cli", plan: "team", fetchedMs: NOW - 60e3, stale: false,
+    windows: [{ kind: "five_hour", usedPercent: 6, resetsMs: 1, durationMs: 5 * 3600e3 }, { kind: "model", label: "Fable", usedPercent: 18, resetsMs: 3, durationMs: 7 * 86400e3 }] }, sl, NOW);
+  assert.deepEqual(five.windows.map((w) => [w.kind, w.usedPercent]), [["five_hour", 6], ["weekly", 27], ["model", 18]]);
+});
+
 test("paceOf: how much of the window's time has passed (the tick)", () => {
   const w = { durationMs: 5 * 3600e3, resetsMs: NOW + 3600e3 };
   assert.equal(paceOf(w, NOW), 0.8);
