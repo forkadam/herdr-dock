@@ -125,7 +125,8 @@ function main() {
   const prev = cacheFile ? readJson(cacheFile) : null;
   // Days are local: sums cached under another time zone are split again.
   const tz = `${Intl.DateTimeFormat().resolvedOptions().timeZone}${now.getTimezoneOffset()}`;
-  const old = isObj(prev?.files) && prev.tz === tz ? prev.files : {};
+  const prevFiles = isObj(prev?.files) ? prev.files : {};
+  const old = prev?.tz === tz ? prevFiles : {};
   // Each conversation's attribution as this helper last saw it. The writer's record can be lost (two agy sessions
   // writing at once) or dropped (it keeps 200): its cloud spans are kept here, an open one as lasting until this run
   // (still on Google Cloud then), so turns already counted as cloud stay cloud.
@@ -153,8 +154,9 @@ function main() {
       files[id] = old[id]?.key === key && isObj(old[id].days) ? old[id] : { key, days: sumsOf(file, rec) };
     } catch { /* unreadable now: left out this time */ }
   }
-  // A conversation whose transcript is gone (or unreadable this time) keeps its last sums and record.
-  for (const [id, f] of Object.entries(old)) {
+  // A conversation whose transcript is gone (or unreadable this time) keeps its last sums and record, even after a
+  // time-zone change (its days can't be split again without the transcript).
+  for (const [id, f] of Object.entries(prevFiles)) {
     if (files[id] || !ID.test(id) || !isObj(f?.days)) continue;
     files[id] = f;
     if (!records[id] && isObj(oldRecords[id])) records[id] = oldRecords[id];

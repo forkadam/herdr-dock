@@ -165,6 +165,8 @@ function pieKey(slices, size) {
   }
   return h.toString(16).padStart(8, "0");
 }
+var PIE_REWRITE_MS = 864e5;
+var pieNeedsWrite = (writtenMs, nowMs) => writtenMs == null || nowMs - writtenMs > PIE_REWRITE_MS;
 
 // src/mods/dock-overview/view.js
 var STATUS_ORDER = ["blocked", "done", "working", "idle"];
@@ -418,14 +420,18 @@ function reportView(share, readings, sel, nowMs) {
   const months = [.../* @__PURE__ */ new Set([cur, ...monthsWithSpend(days)])].sort().reverse();
   const shown = sel.month ?? cur;
   const month = monthReport(days, shown, rates, location, budgetUsd, nowMs);
-  const day = sel.mode === "day" ? dayReport(days, sel.day ?? dayFor(shown, days, nowMs), rates, location) : null;
+  const picked = sel.day && sel.day.startsWith(shown) ? sel.day : null;
+  const day = sel.mode === "day" ? dayReport(days, picked ?? dayFor(shown, days, nowMs), rates, location) : null;
   const focus = day ? { label: day.label, usd: day.usd, models: day.models } : { label: month.label, usd: month.usd, models: month.models };
   const limit = budgetUsd ? { usd: budgetUsd, text: `${money(month.usd)} of ${limitText(budgetUsd)}` } : { usd: null, text: "Set a monthly limit" };
   const empty = month.models.length ? null : `No Google Cloud spend in ${monthLabel(shown)}`;
   const [y, m] = shown.split("-").map(Number);
   const from = new Date(y, m - 1, 1).getTime(), to = new Date(y, m, 1).getTime();
   const pace = month.current ? (nowMs - from) / (to - from) : null;
-  return { others, agy: { months, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
+  const at = new Date(share.fetchedMs);
+  const asOf = `${pad2(at.getHours())}:${pad2(at.getMinutes())}`;
+  const stale = nowMs - share.fetchedMs > SPEND_IDLE_STALE_MS;
+  return { others, agy: { months, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
 }
 function reportCommand(sel, cmd, months, nowMs) {
   if (cmd === "report-older") return { sel: stepMonth(sel, months, -1, nowMs) };
@@ -514,7 +520,7 @@ function reportEl(t, v, ui) {
   const a = v.agy;
   const colorOf = a ? modelColors(t, a.order) : null;
   const narrow = (ui.width ?? 1e3) < REPORT_NARROW_PX;
-  return v_flex().id("quota-report").flex_none().mx(24).mb(16).p(14).gap(12).rounded(10).bg(t.surface ?? t.chrome).border_1().border_color(t.border).child(header(t, v, ui)).when(v.others.length > 0, (el) => el.child(otherLines2(t, v))).when(Boolean(a), (el) => el.child(h_flex2().gap(8).items_center().child(div2().text_size(12.5).font_medium().text_color(t.muted).child("Antigravity \xB7 Google Cloud \xB7 est.")).when(Boolean(a.problem), (h) => h.child(div2().text_size(11).text_color(t.working).tooltip(a.problem).child("rates problem")))).child(limitLine(t, a, ui)).child(a.empty ? div2().text_size(12).text_color(t.dim).child(a.empty) : (narrow ? v_flex().gap(14) : h_flex2().gap(24).items_start()).child(columns(t, a, ui, colorOf)).child(pieAndLegend(t, a, ui, colorOf)))).when(!a && !v.others.length, (el) => el.child(div2().text_size(12).text_color(t.dim).child("No quota readings yet. They come from the Quotas panel.")));
+  return v_flex().id("quota-report").flex_none().mx(24).mb(16).p(14).gap(12).rounded(10).bg(t.surface ?? t.chrome).border_1().border_color(t.border).child(header(t, v, ui)).when(v.others.length > 0, (el) => el.child(otherLines2(t, v))).when(Boolean(a), (el) => el.child(h_flex2().gap(8).items_center().child(div2().text_size(12.5).font_medium().text_color(t.muted).child("Antigravity \xB7 Google Cloud \xB7 est.")).when(a.stale, (h) => h.child(div2().text_size(11).text_color(t.working).tooltip("Quotas hasn't summed Antigravity's transcripts for a while; these figures may be behind").child(`stale \xB7 as of ${a.asOf}`))).when(Boolean(a.problem), (h) => h.child(div2().text_size(11).text_color(t.working).tooltip(a.problem).child("rates problem")))).child(limitLine(t, a, ui)).child(a.empty ? div2().text_size(12).text_color(t.dim).child(a.empty) : (narrow ? v_flex().gap(14) : h_flex2().gap(24).items_start()).child(columns(t, a, ui, colorOf)).child(pieAndLegend(t, a, ui, colorOf)))).when(!a && !v.others.length, (el) => el.child(div2().text_size(12).text_color(t.dim).child("No quota readings yet. They come from the Quotas panel.")));
 }
 
 // src/mods/dock-overview/main.js
@@ -528,7 +534,7 @@ var Overview = class extends View {
     this.width = null;
     this.editing = false;
     this.limitError = null;
-    this.pies = /* @__PURE__ */ new Set();
+    this.pies = /* @__PURE__ */ new Map();
     this.pieWriting = null;
     this.limitInput = InputState.new({ placeholder: "e.g. 300" });
     this.limitInput.on("submit", (_e, cx2) => this.saveLimit(cx2));
@@ -608,8 +614,8 @@ var Overview = class extends View {
     if (!slices.length) return null;
     const key = pieKey(slices, PIE_PX);
     const rel = `${PIE_REL}/pie-${key}.svg`;
-    if (this.pies.has(key)) return rel;
-    if (this.pieWriting !== key && !checking()) {
+    const written = this.pies.get(key);
+    if (pieNeedsWrite(written, Date.now()) && this.pieWriting !== key && !checking()) {
       this.pieWriting = key;
       const svgText = pieSvg(slices, PIE_PX, t.surface ?? t.chrome ?? t.background);
       cx.spawn(async (cx2) => {
@@ -617,7 +623,7 @@ var Overview = class extends View {
           const dir = `${slashPath(appHome())}/${PIE_REL}`;
           await fs.mkdir(dir, { recursive: true });
           await fs.writeFile(`${dir}/pie-${key}.svg`, svgText);
-          this.pies.add(key);
+          this.pies.set(key, Date.now());
         } catch (e) {
           console.log(`dock-overview: pie not written: ${e}`);
         } finally {
@@ -626,7 +632,7 @@ var Overview = class extends View {
         }
       });
     }
-    return null;
+    return written != null ? rel : null;
   }
   reportUi(t, v, cx) {
     const months = v.agy?.months ?? [];
