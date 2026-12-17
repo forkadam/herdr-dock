@@ -131,9 +131,16 @@ function withAgents(rows, agents2) {
   }
   return rows.flatMap((r) => [r, ...(bySpace.get(r.w.id) ?? []).map((agent) => ({ w: r.w, agent, depth: r.tree ? 2 : 1 }))]);
 }
-function rowLabel(a, peerName) {
+function rowLabel(a, name) {
   const tab = a.tab_name && !/^\d+$/.test(a.tab_name) ? a.tab_name : "";
-  return peerName || a.pane_name || cleanTitle(a.title) || tab || a.program?.name || a.address;
+  const title = cleanTitle(a.title);
+  return name || a.pane_name || (title !== a.address ? title : "") || tab || a.program?.name || a.address;
+}
+function copyTarget(a, peerName) {
+  if (a.address.includes("/")) return null;
+  const claude = a.app === "claude-code" || a.program?.key === "claude";
+  if (claude) return peerName ? { text: peerName, tip: "Copy the name other sessions message it by" } : null;
+  return { text: a.address, tip: `Copy its address (hc send ${a.address} \u2026)` };
 }
 function sharedNames(names) {
   const seen = /* @__PURE__ */ new Set(), twice = /* @__PURE__ */ new Set();
@@ -175,6 +182,38 @@ function foldRows(rows, folded) {
   return out;
 }
 
+// src/shared/antigravity.js
+var AGY_CACHE_REL = ".gemini/antigravity-cli/statusline-cache/agy-statusline.json";
+var AGY_STALE_MS = 15 * 6e4;
+var isNum2 = (v) => typeof v === "number" && Number.isFinite(v);
+var isLocalAgy = (a) => !a.address.includes("/") && (a.app === "antigravity" || a.program?.key === "antigravity");
+async function readAgyNames(list, io, nowMs) {
+  const out = /* @__PURE__ */ new Map();
+  const local = list.filter(isLocalAgy);
+  if (!local.length) return out;
+  let terminals = null;
+  try {
+    terminals = JSON.parse(await io.readCache() ?? "null")?.terminals ?? null;
+  } catch {
+    terminals = null;
+  }
+  if (!terminals || typeof terminals !== "object") return out;
+  for (const a of local) {
+    try {
+      const info = await io.get(a.address);
+      const pid = info?.foreground?.pid;
+      const createdMs = info?.created_ms;
+      if (!isNum2(pid) || !isNum2(createdMs)) continue;
+      const t = terminals[String(pid)];
+      if (!t || typeof t.title !== "string" || !t.title.trim() || !isNum2(t.seen)) continue;
+      if (t.seen * 1e3 < createdMs - 5e3 || t.seen * 1e3 > nowMs + 6e4) continue;
+      out.set(a.address, { sig: sigOf(a), pid, createdMs, name: t.title.trim().slice(0, 80) });
+    } catch {
+    }
+  }
+  return out;
+}
+
 // src/shared/path.js
 function slashPath(p) {
   let s = String(p).replace(/\\/g, "/");
@@ -208,6 +247,7 @@ var FALLBACK = 6e4;
 var AT_ONCE = 6;
 var NAMES_MS = 15e3;
 var NAMES_CHECK_MS = 1e3;
+var namesKeyOf = (list) => `${claudeKey(list)};${list.filter(isLocalAgy).map((a) => `${a.address}=${sigOf(a)}`).join(",")}`;
 async function both(a, b) {
   const done = await Promise.allSettled([a, b]);
   const failed = done.find((d) => d.status === "rejected");
@@ -268,14 +308,14 @@ var Spaces = class extends View {
     if (checking()) return;
     cx.timer.every(NAMES_MS, (cx2) => this.refreshNames(cx2));
     cx.timer.every(NAMES_CHECK_MS, (cx2) => {
-      if (this.drawsAgents && claudeKey(agents()) !== this.namesKey) this.refreshNames(cx2);
+      if (this.drawsAgents && namesKeyOf(agents()) !== this.namesKey) this.refreshNames(cx2);
     });
   }
   // One pass at a time; a request meanwhile runs once more after it. A pass replaces the names, so
   // a session that ended or was restarted in its terminal never keeps its old name.
   refreshNames(cx) {
     if (!this.drawsAgents || checking()) return;
-    this.namesKey = claudeKey(agents());
+    this.namesKey = namesKeyOf(agents());
     if (this.fetchingNames) {
       this.namesAgain = true;
       return;
@@ -288,12 +328,15 @@ var Spaces = class extends View {
           const r = await hc(["get", address, "--json"]);
           return r.code === 0 ? JSON.parse(r.stdout) : null;
         },
-        readRecord: (pid) => readTextFile(`${root}/.claude/sessions/${pid}.json`)
+        readRecord: (pid) => readTextFile(`${root}/.claude/sessions/${pid}.json`),
+        // Antigravity's status-line cache: each agy process's conversation title (herdr-agy-statusline.mjs).
+        readCache: () => readTextFile(`${root}/${AGY_CACHE_REL}`)
       };
       try {
         do {
           this.namesAgain = false;
-          const next = await readPeerNames(agents(), io, Date.now());
+          const list = agents();
+          const next = new Map([...await readPeerNames(list, io, Date.now()), ...await readAgyNames(list, io, Date.now())]);
           const same = next.size === this.names.size && [...next].every(([k, v]) => this.names.get(k)?.name === v.name && this.names.get(k)?.sig === v.sig);
           this.names = next;
           if (!same) cx2.notify();
@@ -303,10 +346,11 @@ var Spaces = class extends View {
       }
     });
   }
-  // The agent's peer name, only while the entry is still the same local Claude agent it was read for.
+  // The agent's name (a Claude peer name, an agy conversation title), only while the entry is still the same local agent
+  // it was read for.
   nameFor(a) {
     const e = this.names.get(a.address);
-    return e && isLocalClaude(a) && e.sig === sigOf(a) ? e.name : null;
+    return e && (isLocalClaude(a) || isLocalAgy(a)) && e.sig === sigOf(a) ? e.name : null;
   }
   checkNew(cx) {
     const now = Date.now();
@@ -590,7 +634,7 @@ var Spaces = class extends View {
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed) {
     const rows = collapsed ? this.ordered() : foldRows(withAgents(this.ordered(), agents()), this.foldedSpaces);
-    const dupes = sharedNames(rows.filter((r) => r.agent).map((r) => this.nameFor(r.agent)));
+    const dupes = sharedNames(rows.filter((r) => r.agent && isLocalClaude(r.agent)).map((r) => this.nameFor(r.agent)));
     const draw = (r) => r.agent ? this.agentRow(r, t, dupes) : collapsed ? this.compact(r, t) : this.row(r, t);
     this.activeAt = -1;
     this.agentsAbove = 0;
@@ -693,10 +737,12 @@ var Spaces = class extends View {
       }).child(svg3(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11))))
     );
   }
-  // herdr-dock: an agent under its space: its icon, its name (the peer name when proven), a Copy
-  // pill on hover when it has one, and its state. A click goes to the agent.
+  // herdr-dock: an agent under its space: its icon, its name (a proven Claude peer name or agy title), a Copy pill on
+  // hover (copyTarget: the peer name, else the address), and its state. A click goes to the agent.
   agentRow({ w, agent: a, depth }, t, dupes) {
     const name = this.nameFor(a);
+    const peerName = isLocalClaude(a) ? name : null;
+    const target = copyTarget(a, peerName);
     const hovered = this.hoveredAgent === a.address;
     const copied = this.copiedAgent === a.address;
     const idle = a.status === "idle" && !a.focused;
@@ -713,9 +759,9 @@ var Spaces = class extends View {
     }).on_mouse_move((_e, cx) => this.dragOver(w, cx)).on_mouse_up("left", (_e, cx) => this.dragEnd(w, cx)).on_click(() => {
       showTerminal();
       run("pane.focus", { pane: a.pane });
-    }).child(h_flex().flex_1().min_w(0).gap(9).items_center().pl(depth === 1 ? 22 : 44).child(agentIcon(a.program, 13, t.muted) ?? div3().size(13).flex_none()).child(div3().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(rowLabel(a, name))).when(Boolean(name) && dupes.has(name), (el) => el.child(div3().id(`space-agent-same-${a.address}`).flex_none().text_size(11).text_color(t.dim).tooltip("Another session has this name too: a message by name may reach either").child("same name")))).when(Boolean(name) && hovered, (el) => el.child(div3().id(`space-agent-copy-${a.address}`).flex_none().ml(5).px(5).py(2).rounded(4).text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip("Copy the name other sessions message it by").on_click((_e, cx) => {
+    }).child(h_flex().flex_1().min_w(0).gap(9).items_center().pl(depth === 1 ? 22 : 44).child(agentIcon(a.program, 13, t.muted) ?? div3().size(13).flex_none()).child(div3().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(rowLabel(a, name))).when(Boolean(peerName) && dupes.has(peerName), (el) => el.child(div3().id(`space-agent-same-${a.address}`).flex_none().text_size(11).text_color(t.dim).tooltip("Another session has this name too: a message by name may reach either").child("same name")))).when(Boolean(target) && hovered, (el) => el.child(div3().id(`space-agent-copy-${a.address}`).flex_none().ml(5).px(5).py(2).rounded(4).text_size(11).text_color(t.foreground).bg(t.raised).cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(target?.tip ?? "").on_click((_e, cx) => {
       cx.stop_propagation();
-      cx.write_to_clipboard(name);
+      cx.write_to_clipboard(target.text);
       this.copiedAgent = a.address;
       cx.notify();
     }).child(copied ? "Copied" : "Copy"))).child(h_flex().w(16).ml(5).flex_none().items_center().justify_center().child(agentStatus(t, a, true)));
