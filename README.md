@@ -388,6 +388,10 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
 - **Start work** (detail button, or ▶ on a row) opens a tab named after the issue running Claude, with a first message
   from your template (or the message of the issue's flow: **Action rules**, below), in the ticket's folder (**Where
   Start work opens**, below), then shows the terminal.
+  **The agent pill** beside Start work│▾ picks which agent that tab runs: Claude by default, or another agent Herdr
+  finds installed. It counts for one launch (Start work, Start in…, Finish or a row's ▶), then it is Claude again.
+  The first message is the same whichever agent runs it, so a message that names a Claude skill only works in Claude.
+  Antigravity (`agy`) is started with `-i`, which it needs to take a first message.
   Placeholders: `{key} {summary} {url} {type} {status} {priority} {assignee} {description}`; type `\n` for a line
   break. For example `/init-ticket {key}` hands it to your own skill. Settings previews the message for the selected
   issue, and so does the ▶'s tooltip. **Mind `{description}`:** anyone who can edit the issue writes that text, and it becomes part of Claude's first message, so a hostile
@@ -463,7 +467,7 @@ board, a daily brief and your team's sprint board on **Today**, an issue's detai
   once. A new address forgets the old site's issues.
 - **The Pages badge** is the number of the brief's unread items (Today's count): warning-coloured while a
   high-priority bug is unread, and no badge when nothing is.
-- **Keys**: `dock-jira.next|prev|close|list|board|refresh|settings|status|assign|comment|start|start-in|finish` can be
+- **Keys**: `dock-jira.next|prev|close|list|board|refresh|settings|status|assign|comment|start|start-in|finish|agent` can be
   bound in `keys.json` (`close` closes the Start picker first, when it is open), and the tabs:
   `dock-jira.tab-next|tab-prev`, or `dock-jira.tab-<id>` for one tab (`tab-today`, `tab-mine`, `tab-all`,
   `tab-sec`). `list` and `board` set the shown tab's layout.

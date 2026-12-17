@@ -3,9 +3,9 @@
 // detail beside them. Connects with a personal access token kept in a private file (src/shared/jira/store.js);
 // requests go through Herdr's fetch or curl (src/shared/jira/client.js). Everything that decides something is pure and
 // tested under src/shared/jira/; this file draws and keeps state.
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, Popover, ScrollHandle } from "gpui-base";
-import { agents, appHome, checking, exec, focused, nextCommand, panes, pickFolder, props, readTextFile, run, setShared, shared, spaces, theme, window, writeTextFile } from "herdr";
+import { agents, appHome, checking, exec, focused, knownAgents, nextCommand, panes, pickFolder, props, readTextFile, run, setShared, shared, spaces, theme, window, writeTextFile } from "herdr";
 import { pageShown, showTerminal } from "../_page.js";
 import { agentIcon, agentStatus } from "../_agent.js";
 import { fitHeight, textHeight } from "../../shared/fit-height.js";
@@ -23,6 +23,7 @@ import {
 import { jiraOptions, normalizeBaseUrl, parseSettings, settingsReload, siteName } from "../../shared/jira/settings.js";
 import { applyBlockJson, blockJson, canSave, draftProblems, draftReload, editField, fieldText, getAt, openDraft, setAt, toSettings } from "../../shared/jira/settings-draft.js";
 import { attentionLine, chipOf, chipWidth, colorOf, severityFields, severityRow, tint } from "../../shared/jira/severity.js";
+import { agentChoices, CLAUDE, pickedAgent, withAgent } from "../../shared/jira/agent-pick.js";
 import { folderProbe, normPath, openCommand, parseFolderProbe, pickerChoices, pickerKey, pickerReason, probePaths, remember, spaceFor, startPlace } from "../../shared/jira/start-in.js";
 import { markerTone, statusWord, terminalsTip, ticketTerminals } from "../../shared/jira/terminals.js";
 import { closedNeeded, columnDrop, laneCells, pickSprint, shownSprint, sprintCacheDue, sprintColumns, sprintJql, sprintMineJql, sprintRows } from "../../shared/jira/sprint.js";
@@ -63,6 +64,7 @@ const HEADER_BUTTONS = 2;
 // (src/shared/fit-height.js).
 const FILTER_MENU = { w: 300, maxH: 360 };
 const STATUS_MENU = { w: 260, maxH: 320 };
+const AGENT_MENU = { w: 220, maxH: 320 };
 // Scroll handles made when the page starts: ScrollHandle.new() can't run while the page draws, and a tab's list can
 // first be drawn before its settings are read. Enough for a few tabs' lists, boards and board columns.
 const SCROLL_POOL = 64;
@@ -185,6 +187,12 @@ export default class Jira extends View {
     this.picker = null;
     this.pickerFocus = cx.focus_handle();
     this.workSeq = latestOnly();
+    // The agent pill beside Start work (agent-pick.js): the menu's choices (Claude until knownAgents answers), the
+    // picked one's key (null: Claude) and whether its menu is open. The next launch (Start work, Start in…, Finish,
+    // a row's ▶) runs the picked agent, then the pick is Claude again (launch).
+    this.agents = [CLAUDE];
+    this.agentPick = null;
+    this.agentOpen = false;
 
     // Each tab's scroll positions (its list, its board, each board column), so switching back finds them where they
     // were: handles from the pool, given out by key as scrollers are first drawn ("<tab>/list", "<tab>/board",
@@ -217,6 +225,7 @@ export default class Jira extends View {
       cx.notify();
       if (this.jira.settings.baseUrl && this.jira.token) await this.connect(cx);
     });
+    cx.spawn(async (cx) => { await this.loadAgents(); cx.notify(); });
     cx.timer.every(TICK_MS, (cx) => this.tick(cx));
     cx.spawn(async (cx) => {
       for (;;) {
@@ -230,7 +239,7 @@ export default class Jira extends View {
   // Commands (keys.json can bind them: "dock-jira.next"): list, board, refresh, settings, next, prev, close, the tabs
   // (tab-next, tab-prev, tab-<id>), and on the open issue: status (its status menu), assign (to me), comment (the
   // cursor into the comment box), start (Start work), start-in (Start work, always asking where: the picker), finish
-  // (Finish, when an action rule gives one). Close closes the picker first, when it is open.
+  // (Finish, when an action rule gives one), agent (the agent pill's menu). Close closes the picker first, when it is open.
   command(c, cx) {
     if (c === "status") { if (this.detail) this.openTransitions(!this.transOpen, cx); return; }
     if (c === "assign") { if (canAssignToMe(this.detail, this.me)) this.assignMe(cx); return; }
@@ -238,6 +247,7 @@ export default class Jira extends View {
     if (c === "start") { if (this.detail) this.startWork(this.detail, cx); return; }
     if (c === "start-in") { if (this.detail) this.startWork(this.detail, cx, true); return; }
     if (c === "finish") { if (this.detail) this.finishWork(this.detail, cx); return; }
+    if (c === "agent") { if (this.detail) this.openAgents(!this.agentOpen, cx); return; }
     if (c === "tab-next" || c === "tab-prev") { this.showTab(stepTab(this.tabs(), this.tab().id, c === "tab-next" ? 1 : -1), cx); return; }
     if (c.startsWith("tab-")) { const id = c.slice(4); if (this.tabs().some((x) => x.id === id)) this.showTab(id, cx); return; }
     if (c === "list" || c === "board") setShared(LAYOUT_KEY(this.tab().id), c);
@@ -1169,7 +1179,7 @@ export default class Jira extends View {
     this.doTransition(tr, cx, row.url, fields);
   }
 
-  // Start work: a Claude tab named after the issue, with the message of its flow (the `start` of the first action rule
+  // Start work: a tab of the pill's agent (launch) named after the issue, with the message of its flow (the `start` of the first action rule
   // that matches it, else the settings' Start-work message), in the ticket's folder (openWork); then the terminal
   // comes to the front. From a list row, a template that uses {description} first fetches the full issue (rows don't
   // carry it). `ask`: Start in…, the picker whatever is remembered or mapped.
@@ -1189,7 +1199,7 @@ export default class Jira extends View {
     this.openWork("start", issue, c, cx, ask);
   }
 
-  // Finish: a Claude tab named "<key> finish" with the `finish` message of the issue's flow (the detail has the
+  // Finish: a tab of the pill's agent (launch) named "<key> finish" with the `finish` message of the issue's flow (the detail has the
   // description already), in the ticket's folder as Start work's (openWork; no Finish in…); then the terminal.
   // Nothing in Jira changes: the skill it names does that, step by step.
   finishWork(issue, cx) {
@@ -1251,10 +1261,64 @@ export default class Jira extends View {
     }
   }
 
-  // Runs a tab.new or space.new, then shows the terminal; a refusal is said in the detail pane.
+  // Runs a tab.new or space.new with the pill's agent, then shows the terminal and the pill is Claude again; a
+  // refusal is said in the detail pane and keeps the pick.
   launch(c, cx) {
-    try { run(c.command, c.args); } catch (e) { this.actionMsg = { ok: false, message: `Couldn't open the tab: ${e?.message ?? e}` }; cx.notify(); return; }
+    const w = withAgent(c, this.agentChoice().run);
+    try { run(w.command, w.args); } catch (e) { this.actionMsg = { ok: false, message: `Couldn't open the tab: ${e?.message ?? e}` }; cx.notify(); return; }
+    this.agentPick = null;
     showTerminal();
+  }
+
+  // ---- the agent pill ----
+
+  // The pill's choices from Herdr's installed agents (agent-pick.js agentChoices); when Herdr can't say, the list
+  // stays as it was (Claude at least).
+  async loadAgents() {
+    try { this.agents = agentChoices(await knownAgents()); } catch (e) { console.log(`dock-jira: agents unavailable: ${e?.message ?? e}`); }
+  }
+
+  // The agent the next launch runs: the picked one, else (none picked, or no longer listed) Claude.
+  agentChoice() { return pickedAgent(this.agents, this.agentPick); }
+
+  // The menu opened (asks Herdr again, which checks at most once a minute) or closed.
+  openAgents(open, cx) {
+    this.agentOpen = open;
+    cx.notify();
+    if (open) cx.spawn(async (cx) => { await this.loadAgents(); cx.notify(); });
+  }
+
+  pickAgent(key, cx) {
+    this.agentPick = key === CLAUDE.key ? null : key;
+    this.agentOpen = false;
+    cx.notify();
+  }
+
+  // An agent's icon as Herdr's tables give it (a one-colour glyph is tinted), else its name's first letter.
+  agentFace(t, a, size = 13) {
+    if (a.icon) return a.tint ? svg(a.icon).size(size).flex_none().text_color(t.muted) : image(a.icon).size(size).flex_none();
+    return div().size(size).flex_none().flex().items_center().justify_center().text_size(size - 3).font_semibold().text_color(t.dim).child(a.name.slice(0, 1));
+  }
+
+  // The pill: the agent the next launch runs, and a menu of the installed ones (the current one ticked).
+  agentMenu(t) {
+    const cur = this.agentChoice();
+    const pill = h_flex().id("jira-agent").h(28).px(8).gap(5).flex_none().items_center().rounded(7).bg(t.border).text_size(12)
+      .cursor_pointer().hover((s) => s.opacity(0.85)).tooltip(`The agent the next Start or Finish runs (then ${CLAUDE.name} again)`)
+      .child(this.agentFace(t, cur)).child(div().max_w(120).truncate().child(cur.name))
+      .child(svg("mods/workspace-chrome/chevron-down.svg").size(11));
+    const rows = this.agents.map((a) => h_flex().id(`jira-agent-${a.key}`).h(30).px(8).gap(8).flex_none().items_center().rounded(6).cursor_pointer()
+      .hover((st) => st.bg(t.hover)).on_click((_e, cx) => this.pickAgent(a.key, cx))
+      .child(this.agentFace(t, a)).child(div().flex_1().min_w(0).truncate().child(a.name))
+      .when(a.key === cur.key, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(12).flex_none().text_color(t.accent))));
+    // Rows are 30 with 1 between; the box's padding 4 and border 1 all round.
+    const height = fitHeight({ rows: rows.length, rowH: 30, gap: 1, pad: 10, max: AGENT_MENU.maxH });
+    return Popover.new("jira-agent-menu").open(this.agentOpen)
+      .on_open_change((open, cx) => this.openAgents(open, cx))
+      .trigger(pill)
+      .content(v_flex().flex_none().w(AGENT_MENU.w).h(height).min_h(0).rounded(8).bg(t.popover)
+        .border_1().border_color(t.border).text_size(12.5).text_color(t.foreground)
+        .child(v_flex().id("jira-agent-list").flex_1().min_h(0).overflow_y_scrollbar().p(4).gap(1).children(rows)));
   }
 
   // ---- the picker (start-picker.js draws it) ----
@@ -1785,7 +1849,7 @@ export default class Jira extends View {
       // A fixed slot, so the columns line up whether or not the ticket has a terminal.
       .child(h_flex().w(36).flex_none().items_center().justify_center().children([this.termMarker(t, r.key, "jira-row-term")].filter(Boolean)))
       .child(div().id(`jira-start-${r.key}`).size(24).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim)
-        .hover((st) => st.bg(t.raised ?? t.hover).text_color(t.foreground)).tooltip(`Start work on ${r.key}: a Claude tab with\n${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.startTask))}`)
+        .hover((st) => st.bg(t.raised ?? t.hover).text_color(t.foreground)).tooltip(`Start work on ${r.key}: a ${this.agentChoice().name} tab with\n${previewTask(r, startTemplate(this.options.actions, r, this.jira?.settings.startTask))}`)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_click((_e, cx) => { cx.stop_propagation(); this.startWork(r, cx); })
         .child(svg("mods/dock-jira/play.svg").size(11)));
@@ -2038,13 +2102,15 @@ export default class Jira extends View {
           .when(canAssignToMe(d, this.me), (el) => el.child(this.button(t, "jira-assign", this.actionBusy === "assign" ? "Assigning…" : "Assign to me",
             (cx) => this.assignMe(cx), { enabled: !this.actionBusy })))
           .child(div().flex_1())
-          // Start work, and beside it ▾ Start in… (the picker, whatever is remembered or mapped).
+          // Start work, and beside it ▾ Start in… (the picker, whatever is remembered or mapped), then the agent pill.
           .child(h_flex().gap(1).items_center()
-            .child(this.button(t, "jira-start", "Start work", (cx) => this.startWork(d, cx), { primary: true, tip: `Opens a Claude tab with:\n${startWork(d, startTemplate(this.options.actions, d, this.jira?.settings.startTask))?.args.task ?? ""}` }).rounded_r(0))
+            .child(this.button(t, "jira-start", "Start work", (cx) => this.startWork(d, cx), { primary: true, tip: `Opens a ${this.agentChoice().name} tab with:\n${startWork(d, startTemplate(this.options.actions, d, this.jira?.settings.startTask))?.args.task ?? ""}` }).rounded_r(0))
             .child(h_flex().id("jira-start-in").h(28).w(22).flex_none().items_center().justify_center().rounded_r(7).bg(t.solid).text_color(t.solid_foreground)
               .cursor_pointer().hover((s) => s.opacity(0.9)).tooltip("Start in another folder…").on_click((_e, cx) => this.startWork(d, cx, true))
               .child(svg("mods/workspace-chrome/chevron-down.svg").size(12))))
-          .when(Boolean(finish), (el) => el.child(this.button(t, "jira-finish", "Finish", (cx) => this.finishWork(d, cx), { tip: `Opens a Claude tab named ${d.key} finish with:\n${finish.args.task}` })))
+          // The agent the next Start or Finish runs.
+          .child(this.agentMenu(t))
+          .when(Boolean(finish), (el) => el.child(this.button(t, "jira-finish", "Finish", (cx) => this.finishWork(d, cx), { tip: `Opens a ${this.agentChoice().name} tab named ${d.key} finish with:\n${finish.args.task}` })))
           .child(this.button(t, "jira-open", "Open in browser", () => this.openUrl(d.url))))
         .when(Boolean(this.terms.get(d.key)?.length), (el) => el.child(this.terminalLines(t, this.terms.get(d.key))))
         .when(this.pendingStep?.key === d.key, (el) => el.child(this.stepBox(t)))

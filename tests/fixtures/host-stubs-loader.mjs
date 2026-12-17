@@ -38,13 +38,13 @@ export const v_flex = () => chain();
     export const writeTextFile = async (p, text, expected) => { d().writes.push([p, text, expected]); await d().writeGate; }; // kept, not applied to files; a test can hold it on writeGate
     export const hc = async (args) => d().hc(args);
     export const exec = async (c, a, o) => (d().exec ? d().exec(c, a, o) : { code: 1, stdout: "", stderr: "not a git repository" }); // a test sets herdr.data.exec to answer
-    export const run = (c, a) => d().runs.push([c, a]);
+    export const run = (c, a) => { if (d().runThrows) throw new Error(d().runThrows); d().runs.push([c, a]); }; // a test sets herdr.data.runThrows to a message to refuse
     export const window = () => ({ active: false, platform: "macos" });
     export const watchFolder = (p) => (d().watchFolder ? d().watchFolder(p) : new Promise(() => {})); // a test sets herdr.data.watchFolder to drive it
     const noop = () => {};
     export const focused = () => null; export const setAgentOrder = noop; export const openOverlay = noop;
     export const closeOverlay = (id) => d().closedOverlays.push(id);
-    export const pickFolder = async () => d().pickFolder ?? null; export const knownAgents = async () => [];
+    export const pickFolder = async () => d().pickFolder ?? null; export const knownAgents = async () => { const k = d().knownAgents; if (k instanceof Error) throw k; return k ?? []; }; // a test sets herdr.data.knownAgents (an Error rejects)
     export const pickFiles = async () => d().pickFiles ?? null;
     export const notify = noop; export const playSound = noop; export const nextCommand = () => new Promise(() => {});`,
 };
