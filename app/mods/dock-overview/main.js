@@ -32,16 +32,16 @@ var SPEND_IDLE_STALE_MS = 25 * 6e4;
 var AGY_USAGE_IDLE_MS = 10 * 6e4;
 function costOf(tok, rates, location) {
   const factor = location && location !== "global" ? NON_GLOBAL_FACTOR : 1;
-  const tokens2 = { in: 0, cached: 0, out: 0 };
+  const tokens = { in: 0, cached: 0, out: 0 };
   const unpriced = [];
   const unpricedTokens = {};
   const byFamily = {};
   let usd = null;
   for (const [family, t] of Object.entries(tok ?? {})) {
     const n = { in: Number(t?.in) || 0, cached: Number(t?.cached) || 0, out: Number(t?.out) || 0 };
-    tokens2.in += n.in;
-    tokens2.cached += n.cached;
-    tokens2.out += n.out;
+    tokens.in += n.in;
+    tokens.cached += n.cached;
+    tokens.out += n.out;
     const r = rates?.[family];
     if (!r) {
       unpriced.push(family);
@@ -53,7 +53,7 @@ function costOf(tok, rates, location) {
     byFamily[family] = { usd: cost, tokens: n, rate: r, factor };
     usd = (usd ?? 0) + cost;
   }
-  return { usd, unpriced, unpricedTokens, tokens: tokens2, byFamily };
+  return { usd, unpriced, unpricedTokens, tokens, byFamily };
 }
 
 // src/shared/quota-report.js
@@ -104,15 +104,16 @@ function monthReport(days, month, rates, location, budgetUsd, nowMs) {
 function dayReport(days, day, rates, location) {
   return { day, label: dayLabel(day), ...periodSpend(days, [day], rates, location) };
 }
+var count = (v) => Math.max(0, Number(v) || 0);
 function periodTokens(days, dayKeys) {
   const rows = /* @__PURE__ */ new Map();
   for (const key of dayKeys) {
     for (const plan of ["cloud", "other"]) {
       for (const [family, t] of Object.entries(days?.[key]?.[plan] ?? {})) {
         const r = rows.get(`${plan}\0${family}`) ?? { family, plan, in: 0, cached: 0, out: 0, tokens: 0, share: 0 };
-        r.in += Number(t?.in) || 0;
-        r.cached += Number(t?.cached) || 0;
-        r.out += Number(t?.out) || 0;
+        r.in += count(t?.in);
+        r.cached += count(t?.cached);
+        r.out += count(t?.out);
         rows.set(`${plan}\0${family}`, r);
       }
     }
@@ -360,7 +361,7 @@ function quotaRows(usage, nowMs, provider) {
   return usage.windows.map((w) => {
     if (w.kind === "spend") return spendRow(usage, w, nowMs, provider);
     const label = labelOf(w);
-    const short2 = shortOf(w);
+    const short = shortOf(w);
     if (isReset(w, nowMs)) {
       return {
         label,
@@ -372,14 +373,14 @@ function quotaRows(usage, nowMs, provider) {
         pace: null,
         usage: "reset",
         reset: null,
-        short: short2
+        short
       };
     }
     const pace = paceOf(w, nowMs);
     const detail = w.resetsMs != null ? `${formatReset(w.resetsMs, nowMs)} \xB7 ${age}` : w.usedPercent === 0 ? `not started \xB7 ${age}` : age;
     return {
       label,
-      short: short2,
+      short,
       value: formatPercent(w.usedPercent),
       detail,
       stale: Boolean(usage.stale),
@@ -429,6 +430,16 @@ var dayOf2 = (d) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDa
 var currentMonth = (nowMs) => dayOf2(new Date(nowMs)).slice(0, 7);
 var money = (usd) => `$${usd.toFixed(2)}`;
 var defaultSel = () => ({ month: null, mode: "month", day: null });
+var shortModel = (family) => family.replace(/^gemini-4-/, "");
+var tokenText = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
+function columnTip(col, tokens) {
+  const head = dayLabel(col.day);
+  if (col.models.length) {
+    const models = col.models.map((x) => `${shortModel(x.family)} ${x.usd != null ? money(x.usd) : `${tokenText(x.tokens)} tok`}`);
+    return [head, money(col.usd), ...models, `${tokenText(tokens)} tokens`].join(" \xB7 ");
+  }
+  return tokens > 0 ? `${head} \xB7 no Google Cloud spend \xB7 ${tokenText(tokens)} tokens` : `${head} \xB7 nothing`;
+}
 function dayFor(month, days, nowMs) {
   if (month === currentMonth(nowMs)) return dayOf2(new Date(nowMs));
   const inMonth = Object.keys(days ?? {}).filter((d) => d.startsWith(month)).sort();
@@ -465,7 +476,8 @@ function reportView(share, readings, sel, nowMs) {
   const limit = budgetUsd ? { usd: budgetUsd, text: `${money(month.usd)} of ${limitText(budgetUsd)}` } : { usd: null, text: "Set a monthly limit" };
   const empty = month.models.length ? null : `No Google Cloud spend in ${monthLabel(shown)}`;
   const used = periodTokens(days, day ? [day.day] : month.columns.map((c) => c.day));
-  const tokens2 = { label: focus.label, ...used, empty: used.total ? null : `No Antigravity tokens in ${focus.label}` };
+  const tokens = { label: focus.label, ...used, empty: used.total ? null : `No Antigravity tokens in ${focus.label}` };
+  const dayTokens = month.columns.map((c) => periodTokens(days, [c.day]).total);
   const [y, m] = shown.split("-").map(Number);
   const from = new Date(y, m - 1, 1).getTime(), to = new Date(y, m, 1).getTime();
   const pace = month.current ? (nowMs - from) / (to - from) : null;
@@ -475,7 +487,7 @@ function reportView(share, readings, sel, nowMs) {
   const i = months.indexOf(shown);
   const canOlder = i >= 0 && i < months.length - 1;
   const canNewer = i > 0;
-  return { others, agy: { months, canOlder, canNewer, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, tokens: tokens2, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
+  return { others, agy: { months, canOlder, canNewer, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, tokens, dayTokens, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
 }
 function reportCommand(sel, cmd, months, nowMs) {
   if (cmd === "report-older") return { sel: stepMonth(sel, months, -1, nowMs) };
@@ -519,9 +531,7 @@ var modelColors = (t, order) => {
   const tones = [t.accent, t.done, t.working, t.blocked, t.muted];
   return (family) => tones[Math.max(0, order.indexOf(family)) % tones.length] ?? t.muted;
 };
-var short = (family) => family.replace(/^gemini-4-/, "");
 var money2 = (usd) => `$${usd.toFixed(2)}`;
-var tokens = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
 function textButton(t, id, label, on, active = false) {
   return div2().id(id).px(8).py(2).rounded(5).text_size(12).cursor_pointer().text_color(active ? t.foreground : t.dim).when(active, (el) => el.bg(t.border)).hover((st) => st.bg(t.hover)).on_click((_e, cx) => on(cx)).child(label);
 }
@@ -550,36 +560,36 @@ function columns(t, a, ui, colorOf) {
   const max = Math.max(...cols.map((c) => c.usd), 0);
   const picked = a.day?.day ?? null;
   const axis = (n) => div2().text_size(10.5).text_color(t.dim).child(String(n));
-  return v_flex().flex_1().min_w(0).gap(4).child(div2().text_size(11.5).text_color(t.dim).child(`per day, by model \xB7 tallest ${money2(max)}`)).child(h_flex2().id("qr-columns").h(COLUMNS_PX).gap(2).items_end().children(cols.map((c) => {
+  return v_flex().flex_1().min_w(0).gap(4).child(div2().text_size(11.5).text_color(t.dim).child(max > 0 ? `per day, by model \xB7 tallest ${money2(max)}` : "per day, by model")).child(h_flex2().id("qr-columns").h(COLUMNS_PX).gap(2).items_end().children(cols.map((c) => {
     const h = max > 0 ? Math.round(c.usd / max * (COLUMNS_PX - 4)) : 0;
     const priced = c.models.filter((x) => x.usd != null && x.usd > 0);
-    const tip = c.models.length ? [`${c.day.slice(8, 10).replace(/^0/, "")} ${a.month.label.slice(0, 3)} \xB7 ${money2(c.usd)}`, ...c.models.map((x) => `${short(x.family)} ${x.usd != null ? money2(x.usd) : `${tokens(x.tokens)} tok`}`)].join(" \xB7 ") : `${c.day} \xB7 nothing`;
+    const tip = columnTip(c, a.dayTokens[c.n - 1] ?? 0);
     return v_flex().id(`qr-col-${c.n}`).flex_1().min_w(2).h_full().justify_end().cursor_pointer().rounded(2).when(picked === c.day, (el) => el.bg(t.border)).when(picked != null && picked !== c.day, (el) => el.opacity(0.4)).hover((st) => st.bg(t.hover)).tooltip(tip).on_click((_e, cx) => ui.on.column(c.day, cx)).children([...priced].reverse().map((x) => div2().flex_none().h(Math.max(1, Math.round(x.usd / c.usd * h))).bg(colorOf(x.family))));
-  }))).child(h_flex2().gap(2).children(cols.map((c) => div2().flex_1().min_w(2).when([1, 10, 20, cols.length].includes(c.n), (el) => el.child(axis(c.n))))));
+  }))).child(h_flex2().h(4).gap(2).children(cols.map((c) => div2().flex_1().min_w(2).flex().justify_center().when(c.usd === 0 && (a.dayTokens[c.n - 1] ?? 0) > 0, (el) => el.child(div2().size(4).rounded(2).bg(t.dim)))))).child(h_flex2().gap(2).children(cols.map((c) => div2().flex_1().min_w(2).when([1, 10, 20, cols.length].includes(c.n), (el) => el.child(axis(c.n))))));
 }
 function pieAndLegend(t, a, ui, colorOf) {
   const f = a.focus;
   const priced = f.models.filter((x) => x.usd != null && x.usd > 0);
   const total = priced.reduce((s, x) => s + x.usd, 0);
-  return v_flex().flex_none().gap(6).child(div2().text_size(11.5).text_color(t.dim).child(`share of ${f.label} \xB7 ${money2(f.usd)}`)).child(h_flex2().gap(14).items_center().child(ui.pieFile ? image2(ui.pieFile).size(PIE_PX) : div2().size(PIE_PX).rounded(PIE_PX / 2).border_1().border_color(t.border).flex().items_center().justify_center().text_size(11).text_color(t.dim).child(priced.length ? "\u2026" : "no $")).child(v_flex().gap(4).children(f.models.map((x) => h_flex2().gap(8).items_center().child(div2().size(8).rounded(4).bg(x.usd != null ? colorOf(x.family) : t.border)).child(div2().w(80).truncate().text_size(12).text_color(t.foreground).child(short(x.family))).child(div2().w(64).flex().justify_end().text_size(12).text_color(t.foreground).child(x.usd != null ? money2(x.usd) : `${tokens(x.tokens)} tok`)).child(div2().w(36).flex().justify_end().text_size(12).text_color(t.dim).child(x.usd != null && total > 0 ? `${Math.round(x.usd / total * 100)}%` : ""))))));
+  return v_flex().flex_none().gap(6).child(div2().text_size(11.5).text_color(t.dim).child(`share of ${f.label} \xB7 ${money2(f.usd)}`)).child(h_flex2().gap(14).items_center().child(ui.pieFile ? image2(ui.pieFile).size(PIE_PX) : div2().size(PIE_PX).rounded(PIE_PX / 2).border_1().border_color(t.border).flex().items_center().justify_center().text_size(11).text_color(t.dim).child(priced.length ? "\u2026" : "no $")).child(v_flex().gap(4).children(f.models.map((x) => h_flex2().gap(8).items_center().child(div2().size(8).rounded(4).bg(x.usd != null ? colorOf(x.family) : t.border)).child(div2().w(80).truncate().text_size(12).text_color(t.foreground).child(shortModel(x.family))).child(div2().w(64).flex().justify_end().text_size(12).text_color(t.foreground).child(x.usd != null ? money2(x.usd) : `${tokenText(x.tokens)} tok`)).child(div2().w(36).flex().justify_end().text_size(12).text_color(t.dim).child(x.usd != null && total > 0 ? `${Math.round(x.usd / total * 100)}%` : ""))))));
 }
 var TOKEN_BAR_PX = 240;
 var PLAN = { cloud: "Google Cloud", other: "subscription" };
 var percentText = (share) => share > 0 && Math.round(share * 100) === 0 ? "<1%" : `${Math.round(share * 100)}%`;
 function tokensBlock(t, a, colorOf) {
   const k = a.tokens;
-  const head = h_flex2().id("qr-tokens").gap(8).items_center().child(div2().text_size(11.5).text_color(t.dim).child(`Tokens \xB7 ${k.label}`)).child(div2().flex_1()).when(!k.empty, (el) => el.child(div2().text_size(12).text_color(t.foreground).child(tokens(k.total))));
+  const head = h_flex2().id("qr-tokens").gap(8).items_center().child(div2().text_size(11.5).text_color(t.dim).child(`Tokens \xB7 ${k.label}`)).child(div2().flex_1()).when(!k.empty, (el) => el.child(div2().text_size(12).text_color(t.foreground).child(tokenText(k.total))));
   if (k.empty) return v_flex().gap(6).child(head).child(div2().text_size(12).text_color(t.dim).child(k.empty));
   const parts = [["in", t.accent], ["cached", t.muted], ["out", t.done]];
   const bar = h_flex2().flex_none().w(TOKEN_BAR_PX).h(8).rounded(4).overflow_hidden().bg(t.border).children(parts.filter(([key]) => k[key] > 0).map(([key, tone]) => div2().flex_none().h_full().w(Math.max(1, Math.round(k[key] / k.total * TOKEN_BAR_PX))).bg(tone)));
-  const legend = h_flex2().gap(10).children(parts.map(([key, tone]) => h_flex2().gap(4).items_center().child(div2().size(6).rounded(3).bg(tone)).child(div2().text_size(12).text_color(t.dim).child(`${key} ${tokens(k[key])}`))));
-  return v_flex().gap(6).child(head).child(h_flex2().gap(12).items_center().flex_wrap().child(bar).child(legend)).child(v_flex().gap(4).children(k.rows.map((r, i) => h_flex2().id(`qr-tok-${i}`).gap(8).items_center().tooltip(`in ${tokens(r.in)} \xB7 cached ${tokens(r.cached)} \xB7 out ${tokens(r.out)}${r.plan === "other" ? " \xB7 counted outside the Google Cloud spans the status line recorded" : ""}`).child(div2().size(8).rounded(4).bg(colorOf(r.family))).child(div2().w(80).truncate().text_size(12).text_color(t.foreground).child(short(r.family))).child(div2().w(96).truncate().text_size(12).text_color(t.dim).child(PLAN[r.plan] ?? r.plan)).child(div2().w(64).flex().justify_end().text_size(12).text_color(t.foreground).child(tokens(r.tokens))).child(div2().w(36).flex().justify_end().text_size(12).text_color(t.dim).child(percentText(r.share))))));
+  const legend = h_flex2().gap(10).children(parts.map(([key, tone]) => h_flex2().gap(4).items_center().child(div2().size(6).rounded(3).bg(tone)).child(div2().text_size(12).text_color(t.dim).child(`${key} ${tokenText(k[key])}`))));
+  return v_flex().gap(6).child(head).child(h_flex2().gap(12).items_center().flex_wrap().child(bar).child(legend)).child(v_flex().gap(4).children(k.rows.map((r, i) => h_flex2().id(`qr-tok-${i}`).gap(8).items_center().tooltip(`in ${tokenText(r.in)} \xB7 cached ${tokenText(r.cached)} \xB7 out ${tokenText(r.out)}${r.plan === "other" ? " \xB7 counted outside the Google Cloud spans the status line recorded" : ""}`).child(div2().size(8).rounded(4).bg(colorOf(r.family))).child(div2().w(80).truncate().text_size(12).text_color(t.foreground).child(shortModel(r.family))).child(div2().w(96).truncate().text_size(12).text_color(t.dim).child(PLAN[r.plan] ?? r.plan)).child(div2().w(64).flex().justify_end().text_size(12).text_color(t.foreground).child(tokenText(r.tokens))).child(div2().w(36).flex().justify_end().text_size(12).text_color(t.dim).child(percentText(r.share))))));
 }
 function reportEl(t, v, ui) {
   const a = v.agy;
   const colorOf = a ? modelColors(t, a.order) : null;
   const narrow = (ui.width ?? 1e3) < REPORT_NARROW_PX;
-  return v_flex().id("quota-report").flex_none().mx(24).mb(16).p(14).gap(12).rounded(10).bg(t.surface ?? t.chrome).border_1().border_color(t.border).child(header(t, v, ui)).when(v.others.length > 0, (el) => el.child(otherLines2(t, v))).when(Boolean(a), (el) => el.child(h_flex2().gap(8).items_center().child(div2().text_size(12.5).font_medium().text_color(t.muted).child("Antigravity \xB7 Google Cloud \xB7 est.")).when(a.stale, (h) => h.child(div2().text_size(11).text_color(t.working).tooltip("Quotas hasn't summed Antigravity's transcripts for a while; these figures may be behind").child(`stale \xB7 as of ${a.asOf}`))).when(Boolean(a.problem), (h) => h.child(div2().text_size(11).text_color(t.working).tooltip(a.problem).child("rates problem")))).child(limitLine(t, a, ui)).child(a.empty ? div2().text_size(12).text_color(t.dim).child(a.empty) : (narrow ? v_flex().gap(14) : h_flex2().gap(24).items_start()).child(columns(t, a, ui, colorOf)).child(pieAndLegend(t, a, ui, colorOf))).child(tokensBlock(t, a, colorOf))).when(!a && !v.others.length, (el) => el.child(div2().text_size(12).text_color(t.dim).child("No quota readings yet. They come from the Quotas panel.")));
+  return v_flex().id("quota-report").flex_none().mx(24).mb(16).p(14).gap(12).rounded(10).bg(t.surface ?? t.chrome).border_1().border_color(t.border).child(header(t, v, ui)).when(v.others.length > 0, (el) => el.child(otherLines2(t, v))).when(Boolean(a), (el) => el.child(h_flex2().gap(8).items_center().child(div2().text_size(12.5).font_medium().text_color(t.muted).child("Antigravity \xB7 Google Cloud $, est. \xB7 tokens on both plans")).when(a.stale, (h) => h.child(div2().text_size(11).text_color(t.working).tooltip("Quotas hasn't summed Antigravity's transcripts for a while; these figures may be behind").child(`stale \xB7 as of ${a.asOf}`))).when(Boolean(a.problem), (h) => h.child(div2().text_size(11).text_color(t.working).tooltip(a.problem).child("rates problem")))).child(limitLine(t, a, ui)).child((narrow ? v_flex().gap(14) : h_flex2().gap(24).items_start()).child(columns(t, a, ui, colorOf)).child(a.empty ? div2().w(PIE_PX * 2).text_size(12).text_color(t.dim).child(a.empty) : pieAndLegend(t, a, ui, colorOf))).child(tokensBlock(t, a, colorOf))).when(!a && !v.others.length, (el) => el.child(div2().text_size(12).text_color(t.dim).child("No quota readings yet. They come from the Quotas panel.")));
 }
 
 // src/mods/dock-overview/main.js
