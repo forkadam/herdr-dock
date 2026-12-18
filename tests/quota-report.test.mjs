@@ -4,7 +4,7 @@ process.env.TZ = "Asia/Taipei";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_RATES } from "../src/shared/antigravity-payg.js";
-import { alertStep, alertToast, budgetAlerts, dayReport, limitText, modelOrder, monthReport, monthsWithSpend, parseLimit, periodSpend, pieKey, pieNeedsWrite, pieSlices, pieSvg, reportShare, saveLimitWith, shareDue, withLimit } from "../src/shared/quota-report.js";
+import { alertStep, alertToast, budgetAlerts, dayReport, limitText, modelOrder, monthReport, monthsWithSpend, monthsWithUse, parseLimit, periodTokens, periodSpend, pieKey, pieNeedsWrite, pieSlices, pieSvg, reportShare, saveLimitWith, shareDue, withLimit } from "../src/shared/quota-report.js";
 
 const NOW = Date.parse("2026-12-17T02:00:00Z"); // 10:00 on 17 Dec in Taipei
 const close = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
@@ -80,11 +80,35 @@ test("modelOrder: by total $ over every day, unpriced last (a model keeps its co
   assert.deepEqual(modelOrder(DAYS, DEFAULT_RATES, "global"), ["gemini-4-neon", "gemini-4-hydrogen", "claude-x"]);
 });
 
-test("reportShare: what Quotas shares for the report: the days' Google Cloud side only", () => {
+test("reportShare: what Quotas shares for the report: both sides of each day", () => {
   const usage = { fetchedMs: NOW, days: DAYS };
   const settings = { rates: DEFAULT_RATES, budgetUsd: 300, problem: null };
-  const cloudOnly = Object.fromEntries(Object.entries(DAYS).map(([d, s]) => [d, { cloud: s.cloud }]));
-  assert.deepEqual(reportShare(usage, settings, "global"), { days: cloudOnly, rates: DEFAULT_RATES, budgetUsd: 300, location: "global", fetchedMs: NOW, problem: null });
+  const both = Object.fromEntries(Object.entries(DAYS).map(([d, s]) => [d, { cloud: s.cloud, other: s.other }]));
+  assert.deepEqual(reportShare(usage, settings, "global"), { days: both, rates: DEFAULT_RATES, budgetUsd: 300, location: "global", fetchedMs: NOW, problem: null });
+  assert.deepEqual(reportShare({ fetchedMs: NOW, days: { d: { cloud: {} } } }, settings, "global").days, { d: { cloud: {}, other: {} } });
+});
+
+test("periodTokens: both plans summed, a row per model and plan, most tokens first", () => {
+  const days = { a: { cloud: { "gemini-4-neon": T(2, 10, 1) }, other: { "gemini-4-neon": T(1, 2, 0), "gemini-4-hydrogen": T(0, 0, 3) } } };
+  const p = periodTokens(days, ["a"]);
+  assert.deepEqual([p.in, p.cached, p.out, p.total], [3, 12, 4, 19]);
+  assert.deepEqual(p.rows.map((r) => [r.family, r.plan, r.tokens]), [["gemini-4-neon", "cloud", 13], ["gemini-4-hydrogen", "other", 3], ["gemini-4-neon", "other", 3]]);
+  close(p.rows[0].share, 13 / 19);
+});
+
+test("periodTokens: junk counts are 0, empty rows left out, a missing day or side is nothing", () => {
+  const days = { a: { cloud: { x: { in: "x", cached: null }, y: T(0, 0, 0) } }, b: {} };
+  assert.deepEqual(periodTokens(days, ["a", "b", "c"]), { in: 0, cached: 0, out: 0, total: 0, rows: [] });
+});
+
+test("monthsWithUse: months with tokens on either plan, newest first", () => {
+  assert.deepEqual(monthsWithUse(DAYS), ["2026-12", "2026-11", "2026-10"]);
+  assert.deepEqual(monthsWithUse({}), []);
+});
+
+test("modelOrder: subscription-only models come after the Google Cloud ones, by tokens", () => {
+  const days = { ...DAYS, "2026-10-04": { cloud: {}, other: { "gemini-4-flash": T(5, 0, 0) } } };
+  assert.deepEqual(modelOrder(days, DEFAULT_RATES, "global"), ["gemini-4-neon", "gemini-4-hydrogen", "claude-x", "gemini-4-flash"]);
 });
 
 test("shareDue: a changed share at once; the same one again only every 5 minutes (so its age stays fresh)", () => {

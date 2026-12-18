@@ -1,6 +1,7 @@
 // Overview's quota report (pure; no host imports, node --test runs it): Antigravity's estimated Google Cloud spend by
 // month, day and model, from the agy usage helper's per-day sums (herdr-agy-usage.mjs `days`), priced with costOf.
-// Only the "cloud" side counts: turns on the subscription are not billed. Every amount is an estimate.
+// Only the "cloud" side counts for $: turns on the subscription are not billed. Every amount is an estimate. The
+// tokens (periodTokens) count both sides.
 import { costOf } from "./antigravity-payg.js";
 
 export const REPORT_THRESHOLDS = [80, 100];
@@ -61,6 +62,32 @@ export function dayReport(days, day, rates, location) {
   return { day, label: dayLabel(day), ...periodSpend(days, [day], rates, location) };
 }
 
+// A period's tokens on both plans: { in, cached, out, total, rows: [{ family, plan: "cloud" | "other", in, cached, out,
+// tokens, share (of total) }] }, rows with tokens only, most first (ties: by family, then cloud before other).
+export function periodTokens(days, dayKeys) {
+  const rows = new Map();
+  for (const key of dayKeys) {
+    for (const plan of ["cloud", "other"]) {
+      for (const [family, t] of Object.entries(days?.[key]?.[plan] ?? {})) {
+        const r = rows.get(`${plan}\u0000${family}`) ?? { family, plan, in: 0, cached: 0, out: 0, tokens: 0, share: 0 };
+        r.in += Number(t?.in) || 0; r.cached += Number(t?.cached) || 0; r.out += Number(t?.out) || 0;
+        rows.set(`${plan}\u0000${family}`, r);
+      }
+    }
+  }
+  const list = [...rows.values()].map((r) => ({ ...r, tokens: r.in + r.cached + r.out })).filter((r) => r.tokens > 0);
+  const sum = (k) => list.reduce((s, r) => s + r[k], 0);
+  const total = sum("tokens");
+  for (const r of list) r.share = r.tokens / total;
+  list.sort((a, b) => b.tokens - a.tokens || a.family.localeCompare(b.family) || (a.plan === "cloud" ? -1 : 1));
+  return { in: sum("in"), cached: sum("cached"), out: sum("out"), total, rows: list };
+}
+
+// The months ("YYYY-MM") with any tokens on either plan, newest first.
+export function monthsWithUse(days) {
+  return [...new Set(Object.keys(days ?? {}).filter((d) => periodTokens(days, [d]).total > 0).map((d) => d.slice(0, 7)))].sort().reverse();
+}
+
 // The months ("YYYY-MM") with any Google Cloud tokens, newest first.
 export function monthsWithSpend(days) {
   const months = new Set();
@@ -70,16 +97,19 @@ export function monthsWithSpend(days) {
   return [...months].sort().reverse();
 }
 
-// Every model ever used on Google Cloud, by total $ over all days (unpriced last, by tokens): a model's place here is
-// its colour, the same in every month and day.
+// Every model ever used on Google Cloud, by total $ over all days (unpriced last, by tokens), then those used only on
+// the subscription, by tokens: a model's place here is its colour, the same in every month and day.
 export function modelOrder(days, rates, location) {
-  return periodSpend(days, Object.keys(days ?? {}), rates, location).models.map((m) => m.family);
+  const keys = Object.keys(days ?? {});
+  const cloud = periodSpend(days, keys, rates, location).models.map((m) => m.family);
+  const rest = periodTokens(days, keys).rows.filter((r) => r.plan === "other" && !cloud.includes(r.family)).map((r) => r.family);
+  return [...cloud, ...new Set(rest)];
 }
 
-// What Quotas shares for the report (shared dock.quotas.agyReport): the helper's days (their Google Cloud side only:
-// the report prices nothing else) and the rates file's settings.
+// What Quotas shares for the report (shared dock.quotas.agyReport): the helper's days (both sides, numbers only: $
+// prices the Google Cloud side, the tokens count both) and the rates file's settings.
 export function reportShare(usage, settings, location) {
-  const days = Object.fromEntries(Object.entries(usage.days ?? {}).map(([d, sides]) => [d, { cloud: sides?.cloud ?? {} }]));
+  const days = Object.fromEntries(Object.entries(usage.days ?? {}).map(([d, sides]) => [d, { cloud: sides?.cloud ?? {}, other: sides?.other ?? {} }]));
   return { days, rates: settings.rates, budgetUsd: settings.budgetUsd ?? null, location: location ?? null, fetchedMs: usage.fetchedMs, problem: settings.problem ?? null };
 }
 
