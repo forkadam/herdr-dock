@@ -104,15 +104,34 @@ function monthReport(days, month, rates, location, budgetUsd, nowMs) {
 function dayReport(days, day, rates, location) {
   return { day, label: dayLabel(day), ...periodSpend(days, [day], rates, location) };
 }
-function monthsWithSpend(days) {
-  const months = /* @__PURE__ */ new Set();
-  for (const [day, sides] of Object.entries(days ?? {})) {
-    if (Object.values(sides?.cloud ?? {}).some((t) => tokenTotal(t) > 0)) months.add(day.slice(0, 7));
+function periodTokens(days, dayKeys) {
+  const rows = /* @__PURE__ */ new Map();
+  for (const key of dayKeys) {
+    for (const plan of ["cloud", "other"]) {
+      for (const [family, t] of Object.entries(days?.[key]?.[plan] ?? {})) {
+        const r = rows.get(`${plan}\0${family}`) ?? { family, plan, in: 0, cached: 0, out: 0, tokens: 0, share: 0 };
+        r.in += Number(t?.in) || 0;
+        r.cached += Number(t?.cached) || 0;
+        r.out += Number(t?.out) || 0;
+        rows.set(`${plan}\0${family}`, r);
+      }
+    }
   }
-  return [...months].sort().reverse();
+  const list = [...rows.values()].map((r) => ({ ...r, tokens: r.in + r.cached + r.out })).filter((r) => r.tokens > 0);
+  const sum = (k) => list.reduce((s, r) => s + r[k], 0);
+  const total = sum("tokens");
+  for (const r of list) r.share = r.tokens / total;
+  list.sort((a, b) => b.tokens - a.tokens || a.family.localeCompare(b.family) || (a.plan === "cloud" ? -1 : 1));
+  return { in: sum("in"), cached: sum("cached"), out: sum("out"), total, rows: list };
+}
+function monthsWithUse(days) {
+  return [...new Set(Object.keys(days ?? {}).filter((d) => periodTokens(days, [d]).total > 0).map((d) => d.slice(0, 7)))].sort().reverse();
 }
 function modelOrder(days, rates, location) {
-  return periodSpend(days, Object.keys(days ?? {}), rates, location).models.map((m) => m.family);
+  const keys = Object.keys(days ?? {});
+  const cloud = periodSpend(days, keys, rates, location).models.map((m) => m.family);
+  const rest = periodTokens(days, keys).rows.filter((r) => r.plan === "other" && !cloud.includes(r.family)).map((r) => r.family);
+  return [...cloud, ...new Set(rest)];
 }
 var REPORT_SHARE_REFRESH_MS = 5 * 6e4;
 function parseLimit(input) {
@@ -412,8 +431,11 @@ var money = (usd) => `$${usd.toFixed(2)}`;
 var defaultSel = () => ({ month: null, mode: "month", day: null });
 function dayFor(month, days, nowMs) {
   if (month === currentMonth(nowMs)) return dayOf2(new Date(nowMs));
-  const withSpend = Object.keys(days ?? {}).filter((d) => d.startsWith(month) && Object.keys(days[d]?.cloud ?? {}).length).sort();
+  const inMonth = Object.keys(days ?? {}).filter((d) => d.startsWith(month)).sort();
+  const withSpend = inMonth.filter((d) => Object.keys(days[d]?.cloud ?? {}).length);
   if (withSpend.length) return withSpend[withSpend.length - 1];
+  const used = inMonth.filter((d) => periodTokens(days, [d]).total > 0);
+  if (used.length) return used[used.length - 1];
   const [y, m] = month.split("-").map(Number);
   return `${month}-${pad2(new Date(y, m, 0).getDate())}`;
 }
@@ -434,7 +456,7 @@ function reportView(share, readings, sel, nowMs) {
   if (!share?.days) return { others, agy: null };
   const { days, rates, location, budgetUsd } = share;
   const cur = currentMonth(nowMs);
-  const months = [.../* @__PURE__ */ new Set([cur, ...monthsWithSpend(days)])].sort().reverse();
+  const months = [.../* @__PURE__ */ new Set([cur, ...monthsWithUse(days)])].sort().reverse();
   const shown = sel.month ?? cur;
   const month = monthReport(days, shown, rates, location, budgetUsd, nowMs);
   const picked = sel.day && sel.day.startsWith(shown) ? sel.day : null;
@@ -442,6 +464,8 @@ function reportView(share, readings, sel, nowMs) {
   const focus = day ? { label: day.label, usd: day.usd, models: day.models } : { label: month.label, usd: month.usd, models: month.models };
   const limit = budgetUsd ? { usd: budgetUsd, text: `${money(month.usd)} of ${limitText(budgetUsd)}` } : { usd: null, text: "Set a monthly limit" };
   const empty = month.models.length ? null : `No Google Cloud spend in ${monthLabel(shown)}`;
+  const used = periodTokens(days, day ? [day.day] : month.columns.map((c) => c.day));
+  const tokens2 = { label: focus.label, ...used, empty: used.total ? null : `No Antigravity tokens in ${focus.label}` };
   const [y, m] = shown.split("-").map(Number);
   const from = new Date(y, m - 1, 1).getTime(), to = new Date(y, m, 1).getTime();
   const pace = month.current ? (nowMs - from) / (to - from) : null;
@@ -451,7 +475,7 @@ function reportView(share, readings, sel, nowMs) {
   const i = months.indexOf(shown);
   const canOlder = i >= 0 && i < months.length - 1;
   const canNewer = i > 0;
-  return { others, agy: { months, canOlder, canNewer, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
+  return { others, agy: { months, canOlder, canNewer, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, tokens: tokens2, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
 }
 function reportCommand(sel, cmd, months, nowMs) {
   if (cmd === "report-older") return { sel: stepMonth(sel, months, -1, nowMs) };
@@ -508,7 +532,7 @@ function stepButton(t, id, label, can, tip, off, on) {
 function header(t, v, ui) {
   const a = v.agy;
   const shown = a ? a.month.month : null;
-  return h_flex2().flex_none().gap(8).items_center().child(div2().text_size(14).font_semibold().child("Quota report")).child(div2().flex_1()).when(Boolean(a), (el) => el.child(stepButton(t, "qr-older", "\u2039", a.canOlder, "Previous month", "No earlier month with Google Cloud spend", (cx) => ui.on.step(-1, cx))).child(div2().min_w(72).flex().justify_center().text_size(12.5).text_color(t.foreground).child(monthLabel(shown))).child(stepButton(t, "qr-newer", "\u203A", a.canNewer, "Next month", "No later month", (cx) => ui.on.step(1, cx))).child(div2().w(8)).child(textButton(t, "qr-month", "Month", (cx) => ui.on.mode("month", cx), !a.day)).child(textButton(t, "qr-day", "Day", (cx) => ui.on.mode("day", cx), Boolean(a.day))));
+  return h_flex2().flex_none().gap(8).items_center().child(div2().text_size(14).font_semibold().child("Quota report")).child(div2().flex_1()).when(Boolean(a), (el) => el.child(stepButton(t, "qr-older", "\u2039", a.canOlder, "Previous month", "No earlier month with Antigravity use", (cx) => ui.on.step(-1, cx))).child(div2().min_w(72).flex().justify_center().text_size(12.5).text_color(t.foreground).child(monthLabel(shown))).child(stepButton(t, "qr-newer", "\u203A", a.canNewer, "Next month", "No later month", (cx) => ui.on.step(1, cx))).child(div2().w(8)).child(textButton(t, "qr-month", "Month", (cx) => ui.on.mode("month", cx), !a.day)).child(textButton(t, "qr-day", "Day", (cx) => ui.on.mode("day", cx), Boolean(a.day))));
 }
 function otherLines2(t, v) {
   if (!v.others.length) return null;
@@ -539,11 +563,23 @@ function pieAndLegend(t, a, ui, colorOf) {
   const total = priced.reduce((s, x) => s + x.usd, 0);
   return v_flex().flex_none().gap(6).child(div2().text_size(11.5).text_color(t.dim).child(`share of ${f.label} \xB7 ${money2(f.usd)}`)).child(h_flex2().gap(14).items_center().child(ui.pieFile ? image2(ui.pieFile).size(PIE_PX) : div2().size(PIE_PX).rounded(PIE_PX / 2).border_1().border_color(t.border).flex().items_center().justify_center().text_size(11).text_color(t.dim).child(priced.length ? "\u2026" : "no $")).child(v_flex().gap(4).children(f.models.map((x) => h_flex2().gap(8).items_center().child(div2().size(8).rounded(4).bg(x.usd != null ? colorOf(x.family) : t.border)).child(div2().w(80).truncate().text_size(12).text_color(t.foreground).child(short(x.family))).child(div2().w(64).flex().justify_end().text_size(12).text_color(t.foreground).child(x.usd != null ? money2(x.usd) : `${tokens(x.tokens)} tok`)).child(div2().w(36).flex().justify_end().text_size(12).text_color(t.dim).child(x.usd != null && total > 0 ? `${Math.round(x.usd / total * 100)}%` : ""))))));
 }
+var TOKEN_BAR_PX = 240;
+var PLAN = { cloud: "Google Cloud", other: "subscription" };
+var percentText = (share) => share > 0 && Math.round(share * 100) === 0 ? "<1%" : `${Math.round(share * 100)}%`;
+function tokensBlock(t, a, colorOf) {
+  const k = a.tokens;
+  const head = h_flex2().id("qr-tokens").gap(8).items_center().child(div2().text_size(11.5).text_color(t.dim).child(`Tokens \xB7 ${k.label}`)).child(div2().flex_1()).when(!k.empty, (el) => el.child(div2().text_size(12).text_color(t.foreground).child(tokens(k.total))));
+  if (k.empty) return v_flex().gap(6).child(head).child(div2().text_size(12).text_color(t.dim).child(k.empty));
+  const parts = [["in", t.accent], ["cached", t.muted], ["out", t.done]];
+  const bar = h_flex2().flex_none().w(TOKEN_BAR_PX).h(8).rounded(4).overflow_hidden().bg(t.border).children(parts.filter(([key]) => k[key] > 0).map(([key, tone]) => div2().flex_none().h_full().w(Math.max(1, Math.round(k[key] / k.total * TOKEN_BAR_PX))).bg(tone)));
+  const legend = h_flex2().gap(10).children(parts.map(([key, tone]) => h_flex2().gap(4).items_center().child(div2().size(6).rounded(3).bg(tone)).child(div2().text_size(12).text_color(t.dim).child(`${key} ${tokens(k[key])}`))));
+  return v_flex().gap(6).child(head).child(h_flex2().gap(12).items_center().flex_wrap().child(bar).child(legend)).child(v_flex().gap(4).children(k.rows.map((r, i) => h_flex2().id(`qr-tok-${i}`).gap(8).items_center().tooltip(`in ${tokens(r.in)} \xB7 cached ${tokens(r.cached)} \xB7 out ${tokens(r.out)}${r.plan === "other" ? " \xB7 counted outside the Google Cloud spans the status line recorded" : ""}`).child(div2().size(8).rounded(4).bg(colorOf(r.family))).child(div2().w(80).truncate().text_size(12).text_color(t.foreground).child(short(r.family))).child(div2().w(96).truncate().text_size(12).text_color(t.dim).child(PLAN[r.plan] ?? r.plan)).child(div2().w(64).flex().justify_end().text_size(12).text_color(t.foreground).child(tokens(r.tokens))).child(div2().w(36).flex().justify_end().text_size(12).text_color(t.dim).child(percentText(r.share))))));
+}
 function reportEl(t, v, ui) {
   const a = v.agy;
   const colorOf = a ? modelColors(t, a.order) : null;
   const narrow = (ui.width ?? 1e3) < REPORT_NARROW_PX;
-  return v_flex().id("quota-report").flex_none().mx(24).mb(16).p(14).gap(12).rounded(10).bg(t.surface ?? t.chrome).border_1().border_color(t.border).child(header(t, v, ui)).when(v.others.length > 0, (el) => el.child(otherLines2(t, v))).when(Boolean(a), (el) => el.child(h_flex2().gap(8).items_center().child(div2().text_size(12.5).font_medium().text_color(t.muted).child("Antigravity \xB7 Google Cloud \xB7 est.")).when(a.stale, (h) => h.child(div2().text_size(11).text_color(t.working).tooltip("Quotas hasn't summed Antigravity's transcripts for a while; these figures may be behind").child(`stale \xB7 as of ${a.asOf}`))).when(Boolean(a.problem), (h) => h.child(div2().text_size(11).text_color(t.working).tooltip(a.problem).child("rates problem")))).child(limitLine(t, a, ui)).child(a.empty ? div2().text_size(12).text_color(t.dim).child(a.empty) : (narrow ? v_flex().gap(14) : h_flex2().gap(24).items_start()).child(columns(t, a, ui, colorOf)).child(pieAndLegend(t, a, ui, colorOf)))).when(!a && !v.others.length, (el) => el.child(div2().text_size(12).text_color(t.dim).child("No quota readings yet. They come from the Quotas panel.")));
+  return v_flex().id("quota-report").flex_none().mx(24).mb(16).p(14).gap(12).rounded(10).bg(t.surface ?? t.chrome).border_1().border_color(t.border).child(header(t, v, ui)).when(v.others.length > 0, (el) => el.child(otherLines2(t, v))).when(Boolean(a), (el) => el.child(h_flex2().gap(8).items_center().child(div2().text_size(12.5).font_medium().text_color(t.muted).child("Antigravity \xB7 Google Cloud \xB7 est.")).when(a.stale, (h) => h.child(div2().text_size(11).text_color(t.working).tooltip("Quotas hasn't summed Antigravity's transcripts for a while; these figures may be behind").child(`stale \xB7 as of ${a.asOf}`))).when(Boolean(a.problem), (h) => h.child(div2().text_size(11).text_color(t.working).tooltip(a.problem).child("rates problem")))).child(limitLine(t, a, ui)).child(a.empty ? div2().text_size(12).text_color(t.dim).child(a.empty) : (narrow ? v_flex().gap(14) : h_flex2().gap(24).items_start()).child(columns(t, a, ui, colorOf)).child(pieAndLegend(t, a, ui, colorOf))).child(tokensBlock(t, a, colorOf))).when(!a && !v.others.length, (el) => el.child(div2().text_size(12).text_color(t.dim).child("No quota readings yet. They come from the Quotas panel.")));
 }
 
 // src/mods/dock-overview/main.js

@@ -774,7 +774,7 @@ function monthReport(days, month, rates, location, budgetUsd, nowMs) {
   };
 }
 function reportShare(usage, settings, location) {
-  const days = Object.fromEntries(Object.entries(usage.days ?? {}).map(([d, sides]) => [d, { cloud: sides?.cloud ?? {} }]));
+  const days = Object.fromEntries(Object.entries(usage.days ?? {}).map(([d, sides]) => [d, { cloud: sides?.cloud ?? {}, other: sides?.other ?? {} }]));
   return { days, rates: settings.rates, budgetUsd: settings.budgetUsd ?? null, location: location ?? null, fetchedMs: usage.fetchedMs, problem: settings.problem ?? null };
 }
 var REPORT_SHARE_REFRESH_MS = 5 * 6e4;
