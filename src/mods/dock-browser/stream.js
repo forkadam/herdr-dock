@@ -142,8 +142,15 @@ export class Stream {
     return clearFolder(this.framesRel);
   }
 
-  // A message to the page (input). Typed input goes here only: never logged.
+  // A message to the page (input). Typed input goes here only: never logged. One write at a time, each after the
+  // last has finished: Herdr's socket refuses a write once its few-slot command queue is full, so a paste's burst
+  // sent at once lost all but its first letters. A write queued for a socket since replaced or gone is dropped.
   send(msg) {
-    this.ws?.write(JSON.stringify(msg)).catch(() => {});
+    const ws = this.ws;
+    if (!ws) return;
+    const data = JSON.stringify(msg);
+    this.sending = (this.sending ?? Promise.resolve())
+      .then(() => (this.ws === ws ? ws.write(data) : undefined))
+      .catch(() => {});
   }
 }

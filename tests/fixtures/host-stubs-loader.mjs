@@ -47,6 +47,8 @@ export const v_flex = () => chain();
     export const pickFolder = async () => d().pickFolder ?? null; export const knownAgents = async () => { const k = d().knownAgents; if (k instanceof Error) throw k; return k ?? []; }; // a test sets herdr.data.knownAgents (an Error rejects)
     export const pickFiles = async () => d().pickFiles ?? null;
     export const notify = noop; export const playSound = noop; export const nextCommand = () => new Promise(() => {});`,
+  // No sockets in tests: a test hands a Stream its fake socket (stream.ws) instead of connecting.
+  websocket: `export const WebSocket = { connect: async () => { throw new Error("no websocket in tests"); } };`,
 };
 export async function resolve(specifier, context, next) {
   if (specifier in STUBS) return { url: `stub:${specifier}`, shortCircuit: true };
