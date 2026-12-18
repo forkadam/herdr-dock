@@ -101,6 +101,11 @@ test("periodTokens: junk counts are 0, empty rows left out, a missing day or sid
   assert.deepEqual(periodTokens(days, ["a", "b", "c"]), { in: 0, cached: 0, out: 0, total: 0, rows: [] });
 });
 
+test("periodTokens: a negative count is 0", () => {
+  const p = periodTokens({ a: { cloud: { x: { in: -5, cached: 0, out: 10 } } } }, ["a"]);
+  assert.deepEqual([p.in, p.out, p.total, p.rows[0].tokens], [0, 10, 10, 10]);
+});
+
 test("monthsWithUse: months with tokens on either plan, newest first", () => {
   assert.deepEqual(monthsWithUse(DAYS), ["2026-12", "2026-11", "2026-10"]);
   assert.deepEqual(monthsWithUse({}), []);

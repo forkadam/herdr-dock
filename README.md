@@ -187,7 +187,7 @@ time, for the whole window (not per space or tab), so a page is never open twice
   **Quota report**: Claude and Codex in a line each (their windows' %), and Antigravity's estimated Google Cloud
   spend for a month (‹ › steps between months; the last 13 are kept): the month's spend against your monthly limit
   with its bar and "on pace for" the month-end amount, a column per day stacked by model (hover for the day's $ per
-  model; click one for that day), and a pie with a legend of each model's $ and % for the month or, with **Day**, the
+  model and its tokens; a dot marks a day with tokens but no $; click one for that day), and a pie with a legend of each model's $ and % for the month or, with **Day**, the
   day. Under them, **Tokens**: the same month or day's Antigravity tokens on both plans, split in / cached / out,
   with a row per model and plan (Google Cloud or subscription). Click the limit (or "Set a monthly limit") to type it; it is saved as `monthlyBudgetUsd` in
   `<app home>/herdr-dock/antigravity.json`, which the Quotas month row uses too. A toast warns once a month at 80%

@@ -62,6 +62,9 @@ export function dayReport(days, day, rates, location) {
   return { day, label: dayLabel(day), ...periodSpend(days, [day], rates, location) };
 }
 
+// A token count as the helper wrote it: junk and negatives are 0.
+const count = (v) => Math.max(0, Number(v) || 0);
+
 // A period's tokens on both plans: { in, cached, out, total, rows: [{ family, plan: "cloud" | "other", in, cached, out,
 // tokens, share (of total) }] }, rows with tokens only, most first (ties: by family, then cloud before other).
 export function periodTokens(days, dayKeys) {
@@ -70,7 +73,7 @@ export function periodTokens(days, dayKeys) {
     for (const plan of ["cloud", "other"]) {
       for (const [family, t] of Object.entries(days?.[key]?.[plan] ?? {})) {
         const r = rows.get(`${plan}\u0000${family}`) ?? { family, plan, in: 0, cached: 0, out: 0, tokens: 0, share: 0 };
-        r.in += Number(t?.in) || 0; r.cached += Number(t?.cached) || 0; r.out += Number(t?.out) || 0;
+        r.in += count(t?.in); r.cached += count(t?.cached); r.out += count(t?.out);
         rows.set(`${plan}\u0000${family}`, r);
       }
     }

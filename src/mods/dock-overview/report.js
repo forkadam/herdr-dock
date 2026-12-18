@@ -7,6 +7,7 @@ import { v_flex, h_flex, Input } from "gpui-base";
 import { quotaBar, levelColor } from "../dock-quotas/draw.js";
 import { barLevel } from "../dock-quotas/view.js";
 import { monthLabel } from "../../shared/quota-report.js";
+import { columnTip, shortModel as short, tokenText as tokens } from "./report-view.js";
 
 // Below this width the pie and its legend go under the columns.
 export const REPORT_NARROW_PX = 680;
@@ -18,10 +19,7 @@ export const modelColors = (t, order) => {
   const tones = [t.accent, t.done, t.working, t.blocked, t.muted];
   return (family) => tones[Math.max(0, order.indexOf(family)) % tones.length] ?? t.muted;
 };
-// "gemini-4-neon" -> "neon"; any other name as it is.
-const short = (family) => family.replace(/^gemini-4-/, "");
 const money = (usd) => `$${usd.toFixed(2)}`;
-const tokens = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
 
 function textButton(t, id, label, on, active = false) {
   return div().id(id).px(8).py(2).rounded(5).text_size(12).cursor_pointer()
@@ -87,19 +85,20 @@ function columns(t, a, ui, colorOf) {
   const picked = a.day?.day ?? null;
   const axis = (n) => div().text_size(10.5).text_color(t.dim).child(String(n));
   return v_flex().flex_1().min_w(0).gap(4)
-    .child(div().text_size(11.5).text_color(t.dim).child(`per day, by model · tallest ${money(max)}`))
+    .child(div().text_size(11.5).text_color(t.dim).child(max > 0 ? `per day, by model · tallest ${money(max)}` : "per day, by model"))
     .child(h_flex().id("qr-columns").h(COLUMNS_PX).gap(2).items_end().children(cols.map((c) => {
       const h = max > 0 ? Math.round((c.usd / max) * (COLUMNS_PX - 4)) : 0;
       const priced = c.models.filter((x) => x.usd != null && x.usd > 0);
-      const tip = c.models.length
-        ? [`${c.day.slice(8, 10).replace(/^0/, "")} ${a.month.label.slice(0, 3)} · ${money(c.usd)}`, ...c.models.map((x) => `${short(x.family)} ${x.usd != null ? money(x.usd) : `${tokens(x.tokens)} tok`}`)].join(" · ")
-        : `${c.day} · nothing`;
+      const tip = columnTip(c, a.dayTokens[c.n - 1] ?? 0);
       return v_flex().id(`qr-col-${c.n}`).flex_1().min_w(2).h_full().justify_end().cursor_pointer().rounded(2)
         // Day mode: the picked day stands out, the others dimmed (a tall bar would hide a background).
         .when(picked === c.day, (el) => el.bg(t.border)).when(picked != null && picked !== c.day, (el) => el.opacity(0.4))
         .hover((st) => st.bg(t.hover)).tooltip(tip).on_click((_e, cx) => ui.on.column(c.day, cx))
         .children([...priced].reverse().map((x) => div().flex_none().h(Math.max(1, Math.round((x.usd / c.usd) * h))).bg(colorOf(x.family))));
     })))
+    // A dot under a day with tokens but no Google Cloud spend (no bar to show it), so it can be found and clicked.
+    .child(h_flex().h(4).gap(2).children(cols.map((c) => div().flex_1().min_w(2).flex().justify_center()
+      .when(c.usd === 0 && (a.dayTokens[c.n - 1] ?? 0) > 0, (el) => el.child(div().size(4).rounded(2).bg(t.dim))))))
     // Day numbers under their own columns (1, 10, 20 and the last).
     .child(h_flex().gap(2).children(cols.map((c) => div().flex_1().min_w(2)
       .when([1, 10, 20, cols.length].includes(c.n), (el) => el.child(axis(c.n))))));
@@ -166,16 +165,15 @@ export function reportEl(t, v, ui) {
     .when(v.others.length > 0, (el) => el.child(otherLines(t, v)))
     .when(Boolean(a), (el) => el
       .child(h_flex().gap(8).items_center()
-        .child(div().text_size(12.5).font_medium().text_color(t.muted).child("Antigravity · Google Cloud · est."))
+        .child(div().text_size(12.5).font_medium().text_color(t.muted).child("Antigravity · Google Cloud $, est. · tokens on both plans"))
         .when(a.stale, (h) => h.child(div().text_size(11).text_color(t.working).tooltip("Quotas hasn't summed Antigravity's transcripts for a while; these figures may be behind")
           .child(`stale · as of ${a.asOf}`)))
         .when(Boolean(a.problem), (h) => h.child(div().text_size(11).text_color(t.working).tooltip(a.problem).child("rates problem"))))
       .child(limitLine(t, a, ui))
-      .child(a.empty
-        ? div().text_size(12).text_color(t.dim).child(a.empty)
-        : (narrow ? v_flex().gap(14) : h_flex().gap(24).items_start())
-          .child(columns(t, a, ui, colorOf))
-          .child(pieAndLegend(t, a, ui, colorOf)))
+      // No Google Cloud spend: the columns stay (their dots pick a day with tokens), the empty line takes the pie's place.
+      .child((narrow ? v_flex().gap(14) : h_flex().gap(24).items_start())
+        .child(columns(t, a, ui, colorOf))
+        .child(a.empty ? div().w(PIE_PX * 2).text_size(12).text_color(t.dim).child(a.empty) : pieAndLegend(t, a, ui, colorOf)))
       .child(tokensBlock(t, a, colorOf)))
     .when(!a && !v.others.length, (el) => el.child(div().text_size(12).text_color(t.dim).child("No quota readings yet. They come from the Quotas panel.")));
 }

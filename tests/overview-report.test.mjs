@@ -4,7 +4,7 @@ process.env.TZ = "Asia/Taipei";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { DEFAULT_RATES } from "../src/shared/antigravity-payg.js";
-import { columnSel, defaultSel, reportCommand, reportView, stepMonth } from "../src/mods/dock-overview/report-view.js";
+import { columnSel, columnTip, defaultSel, reportCommand, reportView, stepMonth } from "../src/mods/dock-overview/report-view.js";
 
 const NOW = Date.parse("2026-12-17T02:00:00Z"); // 17 Dec, Taipei
 const JAN1 = Date.parse("2026-12-31T16:30:00Z"); // 1 Jan 2027, Taipei
@@ -155,4 +155,20 @@ test("reportView: nothing used → the tokens' empty line; an old share without 
   assert.equal(reportView(share(), READINGS, defaultSel(), JAN1).agy.tokens.empty, "No Antigravity tokens in Jan 2027");
   const old = Object.fromEntries(Object.entries(DAYS).map(([d, s]) => [d, { cloud: s.cloud }]));
   assert.equal(reportView(share({ days: old }), READINGS, defaultSel(), NOW).agy.tokens.total, 2e6);
+});
+
+test("reportView: each day column's tokens (both plans), also in a month with no Google Cloud spend", () => {
+  const dec = reportView(share({ days: SUB }), READINGS, defaultSel(), NOW).agy;
+  assert.equal(dec.dayTokens.length, 31);
+  assert.deepEqual([dec.dayTokens[0], dec.dayTokens[1], dec.dayTokens[16]], [1e6, 0, 1e6 + 4]);
+  const oct = reportView(share({ days: SUB }), READINGS, { month: "2026-10", mode: "month", day: null }, NOW).agy;
+  assert.equal(oct.empty, "No Google Cloud spend in Oct 2026");
+  assert.deepEqual([oct.dayTokens.length, oct.dayTokens[19]], [31, 6]);
+});
+
+test("columnTip: a day's $ by model and its tokens; tokens only; nothing", () => {
+  const col = { day: "2026-12-17", usd: 15, models: [{ family: "gemini-4-neon", usd: 15, tokens: 1e6 }, { family: "claude-x", usd: null, tokens: 5e5 }] };
+  assert.equal(columnTip(col, 1.5e6 + 4), "17 Dec · $15.00 · neon $15.00 · claude-x 500k tok · 1.5M tokens");
+  assert.equal(columnTip({ day: "2026-10-20", usd: 0, models: [] }, 4.5e6), "20 Oct · no Google Cloud spend · 4.5M tokens");
+  assert.equal(columnTip({ day: "2026-10-03", usd: 0, models: [] }, 0), "3 Oct · nothing");
 });
