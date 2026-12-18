@@ -1,8 +1,9 @@
 // What Overview's quota report shows (pure; no host imports: node --test runs it). Its inputs: Quotas' shared
 // dock.quotas.agyReport (quota-report.js reportShare) and dock.quotas.readings, and the page's selection
 // sel = { month: "YYYY-MM" or null (follow the current month), mode: "month" | "day", day: "YYYY-MM-DD" or null
-// (today in the current month, else the month's last day with spend) }.
-import { dayReport, limitText, modelOrder, monthLabel, monthReport, monthsWithSpend } from "../../shared/quota-report.js";
+// (today in the current month, else the month's last day with spend) }. Beside the $, the focus period's tokens on
+// both plans (quota-report.js periodTokens).
+import { dayReport, limitText, modelOrder, monthLabel, monthReport, monthsWithUse, periodTokens } from "../../shared/quota-report.js";
 import { quotaGroups, stripItems } from "../dock-quotas/view.js";
 import { SPEND_IDLE_STALE_MS } from "../../shared/antigravity-payg.js";
 
@@ -13,12 +14,15 @@ const money = (usd) => `$${usd.toFixed(2)}`;
 
 export const defaultSel = () => ({ month: null, mode: "month", day: null });
 
-// The day Day mode shows when none was picked: today in the current month, else the month's last day with spend (its
-// last day when none).
+// The day Day mode shows when none was picked: today in the current month, else the month's last day with spend, else
+// its last day with any tokens (a month on the subscription only), else its last day.
 function dayFor(month, days, nowMs) {
   if (month === currentMonth(nowMs)) return dayOf(new Date(nowMs));
-  const withSpend = Object.keys(days ?? {}).filter((d) => d.startsWith(month) && Object.keys(days[d]?.cloud ?? {}).length).sort();
+  const inMonth = Object.keys(days ?? {}).filter((d) => d.startsWith(month)).sort();
+  const withSpend = inMonth.filter((d) => Object.keys(days[d]?.cloud ?? {}).length);
   if (withSpend.length) return withSpend[withSpend.length - 1];
+  const used = inMonth.filter((d) => periodTokens(days, [d]).total > 0);
+  if (used.length) return used[used.length - 1];
   const [y, m] = month.split("-").map(Number);
   return `${month}-${pad(new Date(y, m, 0).getDate())}`;
 }
@@ -45,13 +49,14 @@ function otherLines(readings, nowMs) {
 }
 
 // -> { others, agy: null (no share) | { months, canOlder, canNewer (a month that way), month, day, focus: { label, usd, models }, order, limit: { usd, text },
-// pace (0..1 or null), empty, stale, asOf ("HH:MM" of the sums), fetchedMs, problem } }. months: newest first, the current month always in.
+// pace (0..1 or null), empty, tokens: { label, in, cached, out, total, rows, empty }, stale, asOf ("HH:MM" of the sums), fetchedMs, problem } }.
+// months: those with any Antigravity use (either plan), newest first, the current month always in.
 export function reportView(share, readings, sel, nowMs) {
   const others = otherLines(readings, nowMs);
   if (!share?.days) return { others, agy: null };
   const { days, rates, location, budgetUsd } = share;
   const cur = currentMonth(nowMs);
-  const months = [...new Set([cur, ...monthsWithSpend(days)])].sort().reverse();
+  const months = [...new Set([cur, ...monthsWithUse(days)])].sort().reverse();
   const shown = sel.month ?? cur;
   const month = monthReport(days, shown, rates, location, budgetUsd, nowMs);
   // A picked day outside the month shown (the followed month moved on) gives way to that month's own day.
@@ -60,6 +65,8 @@ export function reportView(share, readings, sel, nowMs) {
   const focus = day ? { label: day.label, usd: day.usd, models: day.models } : { label: month.label, usd: month.usd, models: month.models };
   const limit = budgetUsd ? { usd: budgetUsd, text: `${money(month.usd)} of ${limitText(budgetUsd)}` } : { usd: null, text: "Set a monthly limit" };
   const empty = month.models.length ? null : `No Google Cloud spend in ${monthLabel(shown)}`;
+  const used = periodTokens(days, day ? [day.day] : month.columns.map((c) => c.day));
+  const tokens = { label: focus.label, ...used, empty: used.total ? null : `No Antigravity tokens in ${focus.label}` };
   // The limit bar's pace tick: how much of the current month has passed (local time); none for another month.
   const [y, m] = shown.split("-").map(Number);
   const from = new Date(y, m - 1, 1).getTime(), to = new Date(y, m, 1).getTime();
@@ -72,7 +79,7 @@ export function reportView(share, readings, sel, nowMs) {
   const i = months.indexOf(shown);
   const canOlder = i >= 0 && i < months.length - 1;
   const canNewer = i > 0;
-  return { others, agy: { months, canOlder, canNewer, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
+  return { others, agy: { months, canOlder, canNewer, month, day, focus, order: modelOrder(days, rates, location), limit, pace, empty, tokens, stale, asOf, fetchedMs: share.fetchedMs, problem: share.problem ?? null } };
 }
 
 // Overview's report commands (herdr-app do dock-overview.<name>; keys.json can bind them) -> { sel } (the new

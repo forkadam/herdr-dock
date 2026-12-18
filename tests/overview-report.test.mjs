@@ -130,3 +130,29 @@ test("reportView: which way the month can step (‹ older, › newer)", () => {
   const only = reportView(share({ days: { "2026-12-01": DAYS["2026-12-01"] } }), READINGS, defaultSel(), NOW).agy;
   assert.deepEqual([only.canOlder, only.canNewer], [false, false]);
 });
+
+const SUB = { ...DAYS, "2026-12-17": { cloud: DAYS["2026-12-17"].cloud, other: { "gemini-4-neon": T(4, 0, 0) } },
+  "2026-10-20": { cloud: {}, other: { "gemini-4-hydrogen": T(0, 6, 0) } } };
+
+test("reportView: tokens for the month or the picked day, both plans", () => {
+  const m = reportView(share({ days: SUB }), READINGS, defaultSel(), NOW).agy.tokens;
+  assert.deepEqual([m.label, m.total, m.empty], ["Dec 2026", 2e6 + 4, null]);
+  assert.deepEqual(m.rows.map((r) => [r.family, r.plan]), [["gemini-4-neon", "cloud"], ["gemini-4-neon", "other"]]);
+  const d = reportView(share({ days: SUB }), READINGS, { month: null, mode: "day", day: "2026-12-01" }, NOW).agy.tokens;
+  assert.deepEqual([d.label, d.total], ["1 Dec", 1e6]);
+});
+
+test("reportView: a subscription-only month is listed, has no $ but has tokens, and Day lands on its used day", () => {
+  const v = reportView(share({ days: SUB }), READINGS, { month: "2026-10", mode: "day", day: null }, NOW);
+  assert.deepEqual(v.agy.months, ["2026-12", "2026-11", "2026-10"]);
+  assert.equal(v.agy.empty, "No Google Cloud spend in Oct 2026");
+  assert.equal(v.agy.day.day, "2026-10-20");
+  assert.equal(v.agy.tokens.total, 6);
+  assert.deepEqual(v.agy.order, ["gemini-4-neon", "gemini-4-hydrogen"]);
+});
+
+test("reportView: nothing used → the tokens' empty line; an old share without `other` still counts Google Cloud", () => {
+  assert.equal(reportView(share(), READINGS, defaultSel(), JAN1).agy.tokens.empty, "No Antigravity tokens in Jan 2027");
+  const old = Object.fromEntries(Object.entries(DAYS).map(([d, s]) => [d, { cloud: s.cloud }]));
+  assert.equal(reportView(share({ days: old }), READINGS, defaultSel(), NOW).agy.tokens.total, 2e6);
+});
