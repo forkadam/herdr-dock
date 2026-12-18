@@ -1,6 +1,7 @@
 // Overview's quota report, drawn (report-view.js says what): a header with the month switcher and Month | Day, Claude
 // and Codex as one line each, then Antigravity's estimated Google Cloud spend: the limit line (click to edit), a
-// column per day stacked by model, and the pie (an SVG file, quota-report.js pieSvg) with its legend.
+// column per day stacked by model, and the pie (an SVG file, quota-report.js pieSvg) with its legend; then the same
+// month or day's tokens on both plans: an in / cached / out bar and a row per model and plan.
 import { div, image } from "gpui-kit";
 import { v_flex, h_flex, Input } from "gpui-base";
 import { quotaBar, levelColor } from "../dock-quotas/draw.js";
@@ -44,7 +45,7 @@ function header(t, v, ui) {
     .child(div().text_size(14).font_semibold().child("Quota report"))
     .child(div().flex_1())
     .when(Boolean(a), (el) => el
-      .child(stepButton(t, "qr-older", "‹", a.canOlder, "Previous month", "No earlier month with Google Cloud spend", (cx) => ui.on.step(-1, cx)))
+      .child(stepButton(t, "qr-older", "‹", a.canOlder, "Previous month", "No earlier month with Antigravity use", (cx) => ui.on.step(-1, cx)))
       .child(div().min_w(72).flex().justify_center().text_size(12.5).text_color(t.foreground).child(monthLabel(shown)))
       .child(stepButton(t, "qr-newer", "›", a.canNewer, "Next month", "No later month", (cx) => ui.on.step(1, cx)))
       .child(div().w(8))
@@ -122,6 +123,38 @@ function pieAndLegend(t, a, ui, colorOf) {
         .child(div().w(36).flex().justify_end().text_size(12).text_color(t.dim).child(x.usd != null && total > 0 ? `${Math.round((x.usd / total) * 100)}%` : ""))))));
 }
 
+const TOKEN_BAR_PX = 240;
+const PLAN = { cloud: "Google Cloud", other: "subscription" };
+const percentText = (share) => (share > 0 && Math.round(share * 100) === 0 ? "<1%" : `${Math.round(share * 100)}%`);
+
+// The focus period's tokens (report-view.js tokens): a header with the total, the in / cached / out bar with its
+// figures, and a row per model and plan (hover: its in / cached / out).
+function tokensBlock(t, a, colorOf) {
+  const k = a.tokens;
+  const head = h_flex().id("qr-tokens").gap(8).items_center()
+    .child(div().text_size(11.5).text_color(t.dim).child(`Tokens · ${k.label}`))
+    .child(div().flex_1())
+    .when(!k.empty, (el) => el.child(div().text_size(12).text_color(t.foreground).child(tokens(k.total))));
+  if (k.empty) return v_flex().gap(6).child(head).child(div().text_size(12).text_color(t.dim).child(k.empty));
+  const parts = [["in", t.accent], ["cached", t.muted], ["out", t.done]];
+  const bar = h_flex().flex_none().w(TOKEN_BAR_PX).h(8).rounded(4).overflow_hidden().bg(t.border)
+    .children(parts.filter(([key]) => k[key] > 0).map(([key, tone]) => div().flex_none().h_full()
+      .w(Math.max(1, Math.round((k[key] / k.total) * TOKEN_BAR_PX))).bg(tone)));
+  const legend = h_flex().gap(10).children(parts.map(([key, tone]) => h_flex().gap(4).items_center()
+    .child(div().size(6).rounded(3).bg(tone))
+    .child(div().text_size(12).text_color(t.dim).child(`${key} ${tokens(k[key])}`))));
+  return v_flex().gap(6)
+    .child(head)
+    .child(h_flex().gap(12).items_center().flex_wrap().child(bar).child(legend))
+    .child(v_flex().gap(4).children(k.rows.map((r, i) => h_flex().id(`qr-tok-${i}`).gap(8).items_center()
+      .tooltip(`in ${tokens(r.in)} · cached ${tokens(r.cached)} · out ${tokens(r.out)}${r.plan === "other" ? " · counted outside the Google Cloud spans the status line recorded" : ""}`)
+      .child(div().size(8).rounded(4).bg(colorOf(r.family)))
+      .child(div().w(80).truncate().text_size(12).text_color(t.foreground).child(short(r.family)))
+      .child(div().w(96).truncate().text_size(12).text_color(t.dim).child(PLAN[r.plan] ?? r.plan))
+      .child(div().w(64).flex().justify_end().text_size(12).text_color(t.foreground).child(tokens(r.tokens)))
+      .child(div().w(36).flex().justify_end().text_size(12).text_color(t.dim).child(percentText(r.share))))));
+}
+
 // The whole section. ui: { width, editing, limitInput, limitError, pieFile, on: { step, mode, column, editLimit,
 // cancelLimit } }.
 export function reportEl(t, v, ui) {
@@ -142,6 +175,7 @@ export function reportEl(t, v, ui) {
         ? div().text_size(12).text_color(t.dim).child(a.empty)
         : (narrow ? v_flex().gap(14) : h_flex().gap(24).items_start())
           .child(columns(t, a, ui, colorOf))
-          .child(pieAndLegend(t, a, ui, colorOf))))
+          .child(pieAndLegend(t, a, ui, colorOf)))
+      .child(tokensBlock(t, a, colorOf)))
     .when(!a && !v.others.length, (el) => el.child(div().text_size(12).text_color(t.dim).child("No quota readings yet. They come from the Quotas panel.")));
 }

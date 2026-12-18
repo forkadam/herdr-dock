@@ -188,7 +188,8 @@ time, for the whole window (not per space or tab), so a page is never open twice
   spend for a month (‹ › steps between months; the last 13 are kept): the month's spend against your monthly limit
   with its bar and "on pace for" the month-end amount, a column per day stacked by model (hover for the day's $ per
   model; click one for that day), and a pie with a legend of each model's $ and % for the month or, with **Day**, the
-  day. Click the limit (or "Set a monthly limit") to type it; it is saved as `monthlyBudgetUsd` in
+  day. Under them, **Tokens**: the same month or day's Antigravity tokens on both plans, split in / cached / out,
+  with a row per model and plan (Google Cloud or subscription). Click the limit (or "Set a monthly limit") to type it; it is saved as `monthlyBudgetUsd` in
   `<app home>/herdr-dock/antigravity.json`, which the Quotas month row uses too. A toast warns once a month at 80%
   and again at 100% of it (remembered in `herdr-dock/agy-budget-alerts.json`; a new limit starts them again).
 - **Notes** (`dock-notes`) keeps quick notes and a to-do list as Markdown files in a folder you pick, for you and
